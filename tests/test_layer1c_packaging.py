@@ -68,7 +68,7 @@ def test_no_fluxion_leak_in_rhodawk_package_tree():
     assert hits == [], f"stale FLUXION references remain: {hits}"
 
 
-# ── Version parity gate (all four manifests stay 2.0.5) ──────────────────────
+# ── Version parity gate (all four manifests stay 2.0.6) ──────────────────────
 
 def test_version_parity_across_manifests():
     pyproject = (REPO / "pyproject.toml").read_text(encoding="utf-8")
@@ -87,7 +87,7 @@ def test_version_parity_across_manifests():
             (REPO / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
         )["version"],
     }
-    assert set(versions.values()) == {"2.0.5"}, \
+    assert set(versions.values()) == {"2.0.6"}, \
         f"version drift across manifests: {versions}"
 
 

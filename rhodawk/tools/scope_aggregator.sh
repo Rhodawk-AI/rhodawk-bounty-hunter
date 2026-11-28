@@ -48,7 +48,10 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-CACHE_DIR="${RHODAWK_CACHE_DIR:-$HOME/.cache/bbhunt/scope}"
+# B-9: the default cache lives under the RhodawkAI home (~/.rhodawk/cache/scope,
+# movable via RHODAWK_HOME) — the retired pre-2.0 dot-cache location under the
+# old package name is gone. RHODAWK_CACHE_DIR still wins as the explicit override.
+CACHE_DIR="${RHODAWK_CACHE_DIR:-${RHODAWK_HOME:-$HOME/.rhodawk}/cache/scope}"
 mkdir -p "$CACHE_DIR"
 
 # shellcheck source=banner.sh

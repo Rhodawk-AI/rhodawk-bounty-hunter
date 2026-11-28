@@ -41,7 +41,7 @@ runs in two strategies:
    public dump of every public program. No auth needed; fallback if bbscope
    returns nothing.
 
-Output: `~/.cache/bbhunt/scope/<program>.scope.txt` (one host per line, with
+Output: `~/.rhodawk/cache/scope/<program>.scope.txt` (one host per line, with
 wildcards stripped to bare domains). This raw list is **not** integrity-verified —
 treat it as a seed for `/scope` review and list-mode recon only. If you have a
 genuine bbscope `-o tu` table cache (not this text dump), reconcile it into a
