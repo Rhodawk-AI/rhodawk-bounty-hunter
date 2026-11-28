@@ -72,9 +72,21 @@ class TestWheelCleanliness:
         in_tree_build = REPO_ROOT / "build"
         in_tree_egg_info = REPO_ROOT / "rhodawk_bounty_hunter.egg-info"
         try:
+            # B-14: `python -m build` (isolated mode, the default) creates a
+            # build venv, which needs ensurepip (python3-venv). On minimal
+            # hosts without it, fall back to --no-isolation ONLY here —
+            # build deps are already present in the current venv (the
+            # skipif above proves `build`, the editable install proves
+            # setuptools). Hosts WITH ensurepip keep the isolated default.
+            build_cmd = [sys.executable, "-m", "build", "--wheel",
+                         "--outdir", str(out_dir), str(REPO_ROOT)]
+            if importlib.util.find_spec("ensurepip") is None:
+                if importlib.util.find_spec("setuptools") is None:
+                    pytest.skip("ensurepip/python3-venv not installed on "
+                                "host and setuptools absent — cannot build")
+                build_cmd.insert(2, "--no-isolation")
             proc = subprocess.run(
-                [sys.executable, "-m", "build", "--wheel",
-                 "--outdir", str(out_dir), str(REPO_ROOT)],
+                build_cmd,
                 cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=600,
             )
             assert proc.returncode == 0, \

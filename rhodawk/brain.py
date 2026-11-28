@@ -1946,7 +1946,14 @@ Do NOT fabricate hypothetical chains using invented endpoints or made-up evidenc
         val_files = _glob.glob(os.path.join(findings_dir, "**", "validation.json"),
                                recursive=True)
         if not val_files:
-            if os.environ.get("RHODAWK_ALLOW_UNVALIDATED_REPORT") == "1":
+            # B-7: route through _compat.get_env so the pre-2.0 legacy aliases
+            # (BBHUNT_ALLOW_UNVALIDATED_REPORT / BUGHUNTER_ALLOW_UNVALIDATED_REPORT)
+            # keep working — a bare os.environ.get() silently broke that
+            # compatibility contract.
+            if get_env("RHODAWK_ALLOW_UNVALIDATED_REPORT",
+                       "BBHUNT_ALLOW_UNVALIDATED_REPORT",
+                       "BUGHUNTER_ALLOW_UNVALIDATED_REPORT",
+                       default="") == "1":
                 return True, ""
             return False, (
                 "NO_REPORTS\nReport gate blocked: no validation.json found. Run the "

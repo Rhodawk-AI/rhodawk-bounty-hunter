@@ -3,6 +3,78 @@
 All notable changes to RhodawkAI Bounty Hunter are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [2.0.6] — 2026-11-29
+
+Closes the final blind-audit findings (B-1, B-3, B-7, B-9, B-10, B-14) on
+top of Track 1 (B-1..B-12, merged via PR #13/#14) and bumps version parity
+to 2.0.6. No fail-closed security gate is weakened; `agent.py`,
+`verifiers/*`, the `recon_truth.json` schema and `contracts/scope.py` are
+untouched.
+
+### Fixed
+
+- **Track 1 (B-1..B-12) released here** (unreleased since PR #13): unified
+  scanner-subprocess env redaction (`safe_scanner_env`), MCP serverInfo
+  version parity, PreToolUse hook hardening (nc/openssl/python one-liners
+  classify ACTIVE; unscoped non-loopback curl/wget fails closed with the
+  `RHODAWK_HOOK_ALLOW_UNSCOPED_FETCH` opt-in; CWD manifests trusted only
+  inside the data home), no `os.environ` mutation in `cmd_hunt`,
+  `RHODAWK_HOME`-aware scope/config resolution, quoted `js_crawl.py` argv
+  array, `rhodawk_get_finding` vault containment, explicit legacy-alias
+  constants, H1 auth `UNREACHABLE` verdict, wheel-cleanliness `build/`
+  droppings guard.
+- **OpenCode uninstall orphan** (`uninstall.sh`): `uninstall_opencode()`
+  still globbed the nonexistent root `$SCRIPT_DIR/agents`, orphaning every
+  installed OpenCode agent file on uninstall. It now resolves the
+  package-aware agent source (`$SCRIPT_DIR/rhodawk/agents`) exactly like
+  `uninstall_claude()` — installed agents are removed, unrelated user
+  agent files are preserved.
+- **reconFTW install cost & opt-out** (`install.sh`): the full-history
+  `git clone` on every fresh install is replaced by a shallow fetch of the
+  exact pinned commit (`git init` + `git fetch --depth 1 origin <pin>` +
+  `checkout FETCH_HEAD`, clean full-fetch fallback when the remote rejects
+  direct-SHA fetches), with `git rev-parse HEAD` verified against the pin
+  immediately after checkout. New `--no-rtw` flag (documented in
+  `--help`) and `RHODAWK_SKIP_RTW=1` env var let offline / air-gapped
+  installs skip the external reconFTW clone cleanly (gap-fill stays
+  disabled, never fatal).
+- **`rhodawk/brain.py` legacy env alias**: the report gate read
+  `RHODAWK_ALLOW_UNVALIDATED_REPORT` with a bare `os.environ.get()`,
+  silently breaking the `BBHUNT_ALLOW_UNVALIDATED_REPORT` /
+  `BUGHUNTER_ALLOW_UNVALIDATED_REPORT` compatibility contract — the read
+  now routes through `_compat.get_env(...)`.
+- **Retired `.cache/bbhunt` cache path** (`rhodawk/tools/scope_aggregator.sh`):
+  the default cache dir is now `${RHODAWK_HOME:-$HOME/.rhodawk}/cache/scope`
+  (explicit `RHODAWK_CACHE_DIR` override preserved); the stale doc
+  reference in `commands/scope-aggregate.md` is updated.
+- **Hook empty-stdin contract audited & documented**
+  (`rhodawk/tools/hook_scope_guard.py`): empty stdin stays an intentional
+  Claude Code no-op (nothing to classify → exit 0, mandated by
+  `tests/test_prompts_and_hooks.py::TestHookScopeGuard::
+  test_unparseable_stdin_treated_as_non_target`); non-empty unparseable
+  JSON still fails closed (exit 2 + `SCOPE_HOOK_BLOCK`). The contract is
+  now spelled out in-source and locked by regression tests.
+- **Minimal-host test resilience (B-14)**: venv-spawning tests
+  (`test_layer1_polish.py`, `test_layer1b_plugin_mcp_tools.py`) skip
+  cleanly with `ensurepip/python3-venv not installed on host` when
+  `ensurepip` is absent instead of dying with `CalledProcessError`;
+  `test_wheel_cleanliness.py` falls back to `python -m build
+  --no-isolation` ONLY when `ensurepip` is missing (isolated builds stay
+  the default on every host that has it).
+
+### Changed
+
+- Version parity bumped to **2.0.6** across `pyproject.toml`,
+  `rhodawk/__init__.py`, `npm/package.json` and
+  `.claude-plugin/plugin.json`.
+
+### Added
+
+- `tests/test_v206_blind_audit_fixes.py` — regression coverage for the
+  OpenCode uninstall, the `--no-rtw` / `RHODAWK_SKIP_RTW` opt-out, the
+  `brain.py` legacy env alias, the scope-aggregator cache path, and the
+  locked hook empty-stdin contract.
+
 ## [2.0.5] — 2026-11-27
 
 Post-PR-#6 verification pass (fresh clone of `af8e88b`): ships PR #6's
