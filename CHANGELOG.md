@@ -3,6 +3,97 @@
 All notable changes to RhodawkAI Bounty Hunter are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [2.0.7] — 2026-11-29
+
+Fixes the scope-compile → recon → vuln-scanner manifest handoff (P0) plus the
+wiring and doc-accuracy findings from the independent teardown (§4, §6, §7,
+§8, §10). No fail-closed security gate is weakened; `contracts/scope.py`
+schema fields and `.github/workflows/*` are untouched.
+
+### Fixed
+
+- **Scope-compile → recon → vuln_scanner manifest handoff (P0)**: a new
+  shared resolver `resolve_scope_manifest()` in `tools/scope_checker.py`
+  (CLI: `--resolve-manifest <target>`) gives every entrypoint one
+  deterministic precedence — explicit `--scope-manifest`, then
+  `$RHODAWK_SCOPE_MANIFEST` (both fail closed when missing/tampered, never
+  falling back), then the target-derived path, then a unique
+  program-handle auto-match under `$RHODAWK_HOME` (tampered candidates
+  ignored unless they are the only match; ambiguity fails closed naming the
+  matching handles; duplicates deduplicated by `manifest_sha256`, preferring
+  the primary `recon/<handle>/scope` copy over the mirror).
+  `rhodawk scope-compile acme` → `rhodawk recon acme.example` now works out
+  of the box. `rhodawk recon` / `rhodawk hunt` gained `--scope-manifest`
+  and forward the resolved path via argv plus `RHODAWK_SCOPE_MANIFEST` in
+  the child env; `recon_engine.sh` honors the env var and the resolver
+  fallback; `_scope_gate.sh` (all 10 scanners incl. `vuln_scanner.sh`) uses
+  the same resolver; `hook_scope_guard.py` honors handle-to-target
+  auto-matching under the data home (target-derived path only authoritative
+  while it exists; >1 manifests disambiguated by unique hash-verified
+  target membership; ambiguity still blocks; `Path.cwd()` is never a
+  trust root outside the data home).
+- **`/recon` command path** (`commands/recon.md`): the installed CLI
+  (`rhodawk recon ...`) is the primary invocation; the direct-script
+  fallback resolves the engine through the installed package (works outside
+  repo checkouts). Output-path claims now match what `recon_engine.sh`
+  actually writes (`urls/api_endpoints.txt`, `nuclei/findings.jsonl`,
+  `recon_truth.json`, `delta.json`) and phantom tool steps were removed.
+- **`katana` install** (`install_tools.sh`): added to the Homebrew list and
+  the no-brew `go install` fallback, matching the engine's Phase 4 crawler
+  and the `/recon` doc.
+- **`rhodawk hunt --quick` / `rhodawk recon --quick`** (`engine.py`, revised
+  after an external review of the first 2.0.7 candidate): `--quick` is now
+  forwarded as a plain argv flag to `recon_engine.sh` and `vuln_scanner.sh`,
+  which natively define quick mode (skip amass, shrink ffuf/dalfox budgets).
+  The first candidate delegated the whole pipeline to `tools/hunt.py --quick`
+  with only `--target`; that dropped `--scope-domain`, `--scope-exclude`,
+  `--no-scope-check` and `--js-crawl`, ran httpx WITH `-follow-redirects`
+  (an in-scope host could 302 the probe out of scope), skipped AI analysis,
+  and exited 0 even when the run had been scope-blocked. The forwarded-flag
+  design keeps the scope gates, the redirect suppression (`SCOPE_ENFORCED=1`)
+  and the AI phases on; a scope-blocked hunt now aborts with `exit 3` in BOTH
+  phases (the vuln-scan phase previously never checked the gate's verdict).
+  `rhodawk recon` also gained the previously missing `--quick` argparse flag
+  (the `/recon` doc advertised it; argparse exited 2 "unrecognized
+  arguments").
+- **Default Claude install links the `rhodawk` CLI** (`install.sh`): the CLI
+  symlink + PATH-check block moved into a shared `install_cli_commands()`
+  that every mode now calls — the default Claude install used to copy
+  skills/commands but never link `rhodawk`, so the documented primary
+  command was "command not found" for Claude-only users.
+- **`/recon` command path** (`commands/recon.md`): the installed CLI
+  (`rhodawk recon ...`) is the primary invocation; the direct-script
+  fallback resolves the engine through the installed package (works outside
+  repo checkouts) — preferring the managed-venv interpreter
+  (`${RHODAWK_HOME:-$HOME/.rhodawk}/venv/bin/python`) because the system
+  `python3` usually cannot import the private package. Runnable examples now
+  expand `${RHODAWK_HOME:-$HOME/.rhodawk}` instead of breaking to `/recon/...`
+  when `RHODAWK_HOME` is unset. Output-path claims now match what
+  `recon_engine.sh` actually writes (`urls/api_endpoints.txt`,
+  `nuclei/findings.jsonl`, `recon_truth.json`, `delta.json`) and phantom tool
+  steps were removed.
+- **Scanner-env redaction** (`tools/credentials.py`): the stripped-secret
+  set now covers common developer/VCS/cloud/registry tokens —
+  `GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_PAT`, `AWS_ACCESS_KEY_ID`,
+  `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `NPM_TOKEN`,
+  `PYPI_API_TOKEN`, `TWINE_PASSWORD` — while keeping the recon-provider
+  allowlist (`PDCP_API_KEY`, `CHAOS_API_KEY`) and `RHODAWK_AUTH_*` intact.
+- **Doc & prompt truthfulness**: `README.md` limitation lines updated to
+  current behavior (manifest-less shell gate fails closed with `exit 3`
+  unless `RHODAWK_SCOPE_UNSAFE=1`; unscoped non-loopback `curl`/`wget`
+  blocked unless `RHODAWK_HOOK_ALLOW_UNSCOPED_FETCH=1`; the `PreToolUse`
+  hook described as a command-level guardrail, not a network boundary;
+  `safe_scanner_env()` coverage stated). Per the external review, the
+  limitations now name the hook's KNOWN classifier bypasses concretely
+  (scheme-less `curl`, `node -e fetch(...)`, write-a-script-then-run-it,
+  variable-built `curl` URLs, the agent setting its own unsafe-scope env
+  vars) and state plainly that the MCP policy accepts caller-supplied scope
+  with approval (audited, not independently verified). No path in this
+  release should be described as fully fail-closed. `rhodawk/prompts/kernel.md`
+  header says honestly that it is the shared prompt specification
+  referenced by the coding-agent harnesses rather than claiming every
+  Python runtime loads it dynamically.
+
 ## [2.0.6] — 2026-11-29
 
 Closes the final blind-audit findings (B-1, B-3, B-7, B-9, B-10, B-14) on

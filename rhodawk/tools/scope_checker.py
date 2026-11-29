@@ -33,6 +33,7 @@ Hardening (see docs/phase2-scope-hardening.md):
 """
 from __future__ import annotations  # PEP 604 union syntax on Python 3.9 (system /usr/bin/python3)
 
+import os
 import sys
 import argparse
 import ipaddress
@@ -584,6 +585,202 @@ class ScopeChecker:
         return len(in_scope), len(out_of_scope)
 
 
+# ── Shared manifest resolver (v2.0.7 P0) ─────────────────────────────────
+# scope-compile keys the compiled manifest by PROGRAM HANDLE
+# (<data_home>/recon/<handle>/scope/compiled_scope.json, mirrored at
+# <data_home>/scope/<handle>_compiled_scope.json) while recon/scanner
+# sessions key by TARGET. This resolver is the single deterministic bridge
+# used verbatim by engine.py, recon_engine.sh and _scope_gate.sh (via the
+# --resolve-manifest CLI) so no shell script re-implements the path logic.
+
+class ScopeManifestResolutionError(ValueError):
+    """Fail-closed manifest resolution — explicit/env path missing or
+    tampered, or an ambiguous auto-match. Callers must abort the run,
+    never silently fall back to a weaker scope source."""
+
+
+def _resolver_data_home(data_home) -> Path:
+    if data_home is not None:
+        return Path(data_home).expanduser()
+    env = (os.environ.get("RHODAWK_HOME") or "").strip()
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".rhodawk"
+
+
+def _resolver_recon_dirname(target: str):
+    """tools.target_normalize.recon_dirname under either import style."""
+    try:
+        from tools.target_normalize import recon_dirname
+        return recon_dirname
+    except ImportError:
+        pass
+    here = Path(__file__).resolve().parent
+    if str(here) not in sys.path:
+        sys.path.insert(0, str(here))
+    from target_normalize import recon_dirname
+    return recon_dirname
+
+
+def _resolver_load_manifest(path):
+    """Load a manifest with require_valid_hash=True (tamper detection).
+
+    Raises ScopeManifestResolutionError on any failure so an authoritative
+    path that is missing/tampered fails closed instead of falling back."""
+    try:
+        from contracts.scope import CompiledScopeManifest
+    except ImportError:
+        pkg_parent = Path(__file__).resolve().parent.parent
+        if str(pkg_parent) not in sys.path:
+            sys.path.insert(0, str(pkg_parent))
+        from contracts.scope import CompiledScopeManifest
+    try:
+        return CompiledScopeManifest.load(str(path), require_valid_hash=True)
+    except FileNotFoundError:
+        raise ScopeManifestResolutionError(
+            f"scope manifest not found: {path}") from None
+    except ValueError as exc:
+        raise ScopeManifestResolutionError(
+            f"scope manifest failed SHA-256 integrity validation: {path} "
+            f"({exc})") from None
+    except OSError as exc:
+        raise ScopeManifestResolutionError(
+            f"scope manifest unreadable: {path} ({exc})") from None
+
+
+def _prefers_primary(a: Path, b: Path) -> bool:
+    """True when a is the primary recon/<handle>/scope/... copy and b is not
+    (the mirror under <data_home>/scope/*_compiled_scope.json loses)."""
+    a_primary = "recon" in a.parts and a.name == "compiled_scope.json"
+    b_primary = "recon" in b.parts and b.name == "compiled_scope.json"
+    if a_primary != b_primary:
+        return a_primary
+    return len(a.parts) <= len(b.parts)  # shallower path wins as tiebreak
+
+
+def resolve_scope_manifest(target: str, explicit_manifest: str | None = None,
+                           data_home=None) -> "tuple[Path | None, str]":
+    """Deterministically resolve the compiled scope manifest for a target.
+
+    Precedence (fail closed — a listed authority is never silently skipped):
+      (a) explicit_manifest (--scope-manifest): missing/tampered raises
+          ScopeManifestResolutionError immediately, never falls back;
+      (b) $RHODAWK_SCOPE_MANIFEST: same fail-closed contract;
+      (c) target-derived <data_home>/recon/<recon_dirname(target)>/scope/
+          compiled_scope.json when it exists (integrity enforced);
+      (d) program-handle auto-match: every manifest under
+          <data_home>/recon/*/scope/ and <data_home>/scope/*_compiled_scope.json
+          is loaded with require_valid_hash=True (tampered candidates are
+          ignored — unless ONLY tampered candidates exist, which fails
+          closed) and matched via ScopeChecker.from_manifest(m).is_in_scope(target).
+          Exactly one unique manifest (deduplicated by manifest_sha256,
+          preferring the primary recon copy over the mirror) is returned
+          cleanly; more than one distinct manifest raises an actionable
+          ambiguity error naming the matching paths.
+
+    Returns (path_or_None, note). (None, "no matching manifest found")
+    means no authority applied — callers keep their fail-closed default.
+    """
+    home = _resolver_data_home(data_home)
+    target = str(target or "").strip()
+
+    # (a) explicit flag
+    if explicit_manifest:
+        p = Path(str(explicit_manifest)).expanduser()
+        if not p.is_file():
+            raise ScopeManifestResolutionError(
+                f"--scope-manifest not found: {p} (fail-closed, never falls back)")
+        _resolver_load_manifest(p)
+        return p, "explicit --scope-manifest"
+
+    # (b) environment variable
+    env_manifest = (os.environ.get("RHODAWK_SCOPE_MANIFEST") or "").strip()
+    if env_manifest:
+        p = Path(env_manifest).expanduser()
+        if not p.is_file():
+            raise ScopeManifestResolutionError(
+                f"$RHODAWK_SCOPE_MANIFEST not found: {p} "
+                "(fail-closed, never falls back)")
+        _resolver_load_manifest(p)
+        return p, "$RHODAWK_SCOPE_MANIFEST"
+
+    if not target:
+        return None, "no matching manifest found (empty target)"
+
+    # (c) target-derived default location
+    try:
+        recon_dirname = _resolver_recon_dirname(target)
+    except ImportError:
+        recon_dirname = None
+    if recon_dirname is not None:
+        dirname = recon_dirname(target)
+        if dirname:
+            derived = home / "recon" / dirname / "scope" / "compiled_scope.json"
+            if derived.is_file():
+                _resolver_load_manifest(derived)
+                return derived, f"target-derived ({dirname})"
+
+    # (d) program-handle auto-match under the data home
+    candidates: list = []
+    seen: set = set()
+    for pattern in ("recon/*/scope/compiled_scope.json",
+                    "scope/*_compiled_scope.json"):
+        try:
+            for found in sorted(home.glob(pattern)):
+                try:
+                    key = str(found.resolve())
+                except OSError:
+                    key = str(found)
+                if key not in seen:
+                    seen.add(key)
+                    candidates.append(found)
+        except OSError:
+            continue
+    if not candidates:
+        return None, "no matching manifest found"
+
+    matches: list = []
+    tampered: list = []
+    for cand in candidates:
+        try:
+            manifest = _resolver_load_manifest(cand)
+        except ScopeManifestResolutionError:
+            tampered.append(str(cand))
+            continue
+        try:
+            if ScopeChecker.from_manifest(manifest).is_in_scope(target):
+                matches.append((cand, manifest))
+        except (ValueError, ScopeError):
+            # unusable/tampered-at-construction manifest: not a match
+            tampered.append(str(cand))
+            continue
+
+    if not matches:
+        if tampered:
+            raise ScopeManifestResolutionError(
+                "candidate scope manifest(s) failed SHA-256 integrity "
+                "validation: " + ", ".join(sorted(tampered)))
+        return None, "no matching manifest found"
+
+    # Deduplicate by manifest_sha256; the primary recon/<handle>/scope copy
+    # wins over its mirror so the returned path is the canonical artifact.
+    by_hash: dict = {}
+    for cand, manifest in matches:
+        h = manifest.manifest_sha256
+        keep = by_hash.get(h)
+        if keep is None or _prefers_primary(cand, keep):
+            by_hash[h] = cand
+    unique = sorted(by_hash.values(), key=str)
+
+    if len(unique) == 1:
+        return unique[0], "auto-matched unique manifest covering target"
+
+    raise ScopeManifestResolutionError(
+        f"{len(unique)} distinct compiled scope manifests cover '{target}': "
+        + ", ".join(str(p) for p in unique)
+        + " — pass --scope-manifest <path> to disambiguate (fail-closed)")
+
+
 def _split_patterns(values: list[str]) -> list[str]:
     """Expand comma-separated CLI pattern args while preserving order."""
     patterns: list[str] = []
@@ -608,6 +805,19 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="same as the positional asset (scripting-friendly form: "
              "--manifest <path> --check <target>)",
+    )
+    parser.add_argument(
+        "--resolve-manifest",
+        dest="resolve_manifest",
+        default=None,
+        metavar="TARGET",
+        help="resolve the compiled scope manifest for TARGET (explicit "
+             "--manifest flag, $RHODAWK_SCOPE_MANIFEST, the target-derived "
+             "path, then a unique program-handle auto-match under "
+             "$RHODAWK_HOME) and print the resolved path. Exit codes: "
+             "0 = resolved, 2 = no matching manifest, 3 = fail closed "
+             "(missing/tampered authority or ambiguous match). This is the "
+             "single resolver recon_engine.sh and _scope_gate.sh call.",
     )
     parser.add_argument(
         "--manifest",
@@ -663,6 +873,31 @@ def main(argv: list[str] | None = None) -> int:
         if args.input_file:
             parser.error("--input-file and --filter-file are the same option; pass one")
         args.input_file = args.filter_file
+
+    if args.resolve_manifest is not None:
+        try:
+            resolved_path, resolved_note = resolve_scope_manifest(
+                args.resolve_manifest,
+                explicit_manifest=args.manifest or None,
+            )
+        except ScopeManifestResolutionError as exc:
+            print(f"SCOPE BLOCK: {exc}", file=sys.stderr)
+            return 3
+        if resolved_path is None:
+            if args.json:
+                print(json.dumps({"resolved": None, "note": resolved_note}))
+            return 2
+        if args.json:
+            print(json.dumps({
+                "resolved": str(resolved_path),
+                "note": resolved_note,
+                "target": args.resolve_manifest,
+            }))
+        else:
+            print(str(resolved_path))
+            print(f"[*] scope manifest resolved via {resolved_note}",
+                  file=sys.stderr)
+        return 0
 
     domains = _split_patterns(args.domain)
     excluded_domains = _split_patterns(args.exclude_domain)

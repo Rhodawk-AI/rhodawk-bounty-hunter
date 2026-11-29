@@ -395,6 +395,15 @@ install_claude() {
         ensure_managed_venv "$SCRIPT_DIR"
     fi
     register_pretooluse_scope_guard "$root"
+    # v2.0.7 review fix: the default Claude install never linked the rhodawk
+    # CLI, so the documented `rhodawk recon ...` primary command
+    # (commands/recon.md) was "command not found" for every Claude-only user.
+    # Link it here too — non-fatal: the skills/commands above are still
+    # useful, and /recon's fallback resolves the engine through the managed
+    # venv's interpreter when the CLI is unreachable.
+    if ! install_cli_commands; then
+        echo "[!] rhodawk CLI not linked — /recon needs the engine fallback (see commands/recon.md)"
+    fi
     echo "Done: $root"
 
     if [ "$SETUP_BURP" = "ask" ]; then
@@ -577,30 +586,25 @@ ensure_managed_venv() {
     fi
 }
 
-install_standalone() {
-    echo ""
-    echo "════════════════════════════════════════════════════"
-    echo "  RhodawkAI Bounty Hunter Standalone Engine (no subscription)"
-    echo "════════════════════════════════════════════════════"
-    echo ""
-
+install_cli_commands() {
+    # v2.0.7 review fix: shared by --agent standalone AND the default Claude
+    # install. The default Claude mode used to copy skills/commands and
+    # register the PreToolUse guard but never link the `rhodawk` CLI — so the
+    # documented `rhodawk recon ...` primary command (commands/recon.md) died
+    # with "command not found" until the user ran --agent standalone by hand.
+    # Link the CLI in every mode; prefer updating the currently active managed
+    # installation (an old /usr/local/bin entry must not shadow a new
+    # ~/.local/bin symlink).
     local repo_dir engine existing_cmd bin_dir target action
     local -a install_cmd
     repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     engine="$repo_dir/rhodawk/engine.py"
-
-    # Make engine.py executable
     chmod +x "$engine"
+    # set -u safety: ensure_managed_venv may never have run in this mode
+    # (RHODAWK_SKIP_DEPS=1) — default the globals it normally sets.
+    venv_ok="${venv_ok:-0}"
+    venv_dir="${venv_dir:-${RHODAWK_HOME:-$HOME/.rhodawk}/venv}"
 
-    # ── Dedicated isolated venv (PEP 668-safe) ────────────────────────────────
-    # Shared helper (Layer 1B Issue #4): the SAME venv that --agent mcp uses
-    # and validates. Sets the globals venv_dir + venv_ok so the link/fallback
-    # logic below can keep referencing them verbatim.
-    ensure_managed_venv "$repo_dir"
-
-    # ── Install rhodawk + rhodawk-agent system commands ──────────────────────
-    # Prefer updating the currently active managed installation. This prevents
-    # an old /usr/local/bin entry from shadowing a new ~/.local/bin symlink.
     existing_cmd="$(command -v rhodawk 2>/dev/null || true)"
     if [ -n "${RHODAWK_BIN_DIR:-}" ]; then
         bin_dir="$RHODAWK_BIN_DIR"
@@ -696,6 +700,44 @@ install_standalone() {
         else
             echo "    echo 'export PATH=\"$bin_dir:\$PATH\"' >> ~/.bashrc && source ~/.bashrc"
         fi
+    fi
+}
+
+install_standalone() {
+    echo ""
+    echo "════════════════════════════════════════════════"
+    echo "  RhodawkAI Bounty Hunter Standalone Engine (no subscription)"
+    echo "════════════════════════════════════════════════"
+    echo ""
+
+    local repo_dir engine
+    repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    engine="$repo_dir/rhodawk/engine.py"
+
+    # Make engine.py executable
+    chmod +x "$engine"
+
+    # ── Dedicated isolated venv (PEP 668-safe) ────────────────────────────────
+    # Shared helper (Layer 1B Issue #4): the SAME venv that --agent mcp uses
+    # and validates. Sets the globals venv_dir + venv_ok so the link/fallback
+    # logic in install_cli_commands can keep referencing them verbatim.
+    ensure_managed_venv "$repo_dir"
+
+    # ── Install rhodawk + rhodawk-agent system commands ──────────────────────
+    install_cli_commands
+
+    # v2.0.7 review fix: record that THIS install owns the CLI links + the
+    # managed venv, so `uninstall.sh --agent claude` can tell a SHARED
+    # installation (keep the links; the standalone uninstall removes them)
+    # from a Claude-only fallback install (reclaim them). 0600, no secrets —
+    # install provenance only.
+    local standalone_marker="${RHODAWK_HOME:-$HOME/.rhodawk}/.standalone-installed"
+    mkdir -p "${RHODAWK_HOME:-$HOME/.rhodawk}" 2>/dev/null || true
+    if printf 'installed_by=install.sh --agent standalone\n' > "$standalone_marker" 2>/dev/null; then
+        chmod 0600 "$standalone_marker" 2>/dev/null || true
+        echo "[+] Standalone install marker written: $standalone_marker"
+    else
+        echo "[!] Could not write the standalone install marker: $standalone_marker" >&2
     fi
 
     # ── Optional: Ollama ──────────────────────────────────────────────────────
