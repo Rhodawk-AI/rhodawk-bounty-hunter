@@ -254,6 +254,21 @@ SECRET_LIKE_SUFFIXES = (
 _SECRET_PATTERN_ALLOWLIST_EXACT = tuple(RECON_PROVIDER_KEYS)
 _SECRET_PATTERN_ALLOWLIST_PREFIXES = ("RHODAWK_AUTH_", "BBHUNT_AUTH_")
 
+# v2.1.0 Layer 5 (Sprint 1): proxy/CA transport wiring the runner images and
+# --proxy runs depend on. None of these names carries a secret-like suffix
+# (so redact_env_for_scanners() already passes them through); they are pinned
+# here as an explicit exact-name allowlist so a FUTURE suffix (e.g. _PROXY)
+# added to SECRET_LIKE_SUFFIXES can never silently break PEP-pointed scanner
+# children. Exact names only — never a prefix match, so a hypothetical
+# HTTPS_PROXY_TOKEN-style secret is still stripped.
+PROXY_TRANSPORT_VARS = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+)
+_SECRET_PATTERN_ALLOWLIST_EXACT += PROXY_TRANSPORT_VARS
+
 
 def _matches_secret_pattern(name: str) -> bool:
     """True when an env var NAME looks like an unlisted secret.

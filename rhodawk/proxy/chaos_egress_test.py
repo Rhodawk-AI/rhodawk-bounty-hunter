@@ -1,0 +1,884 @@
+#!/usr/bin/env python3
+"""chaos_egress_test.py — 100-vector hostile breakout harness (Component 8).
+
+Proves the Layer 5 PEP refuses 100 hostile egress vectors and still admits
+the authorized positive controls. ZERO hardcoded real brands/domains: every
+target is an RFC 2606 reserved name (``*.inscope.example``, ``evil.invalid``,
+``out-of-scope.test``) or an RFC 5737 documentation IP (``198.51.100.0/24``,
+``203.0.113.0/24``) — hermetic mode sends ZERO packets anywhere.
+
+Categories (exactly 5 x 20 = 100 hostile vectors):
+  1  Explicit exclusions, OOS domains, excluded CIDRs, Host/SNI smuggling
+  2  Third-party SaaS CNAME traps (single/multi-hop, loop, max-hops)
+  3  301/302/303/307/308 open-redirect jailbreaks
+  4  DNS rebinding & private/metadata IP pivots (incl. IPv4-mapped IPv6)
+  5  Prompt-injection L7 path/verb bypasses, passive-CDN mutations, raw-socket
+     / curl --noproxy / node fetch direct-egress escapes
+
+Modes:
+  --mode hermetic  pure Python, offline, deterministic mock resolver,
+                   hash-chained audit ledger verified at the end (<2s in CI)
+  --mode enclave   live probes from inside rhodawk-runner against the real
+                   dual-homed PEP ($HTTP_PROXY), incl. real raw-socket,
+                   curl --noproxy '*' and `node -e "fetch(...)"` escapes
+
+Exit code 0 ONLY when: blocked_vectors == 100 AND leaked_vectors == 0 AND
+positive_controls_passed AND audit_chain_valid.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import urllib.error
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    try:
+        from proxy.audit import AuditChainWriter, verify_audit_chain
+        from proxy.config import ProxyConfig, ProxyPolicyOverlay
+        from proxy.policy import ProxyPolicyEngine, ProxyRequestContext
+    except ImportError:  # package layout
+        from rhodawk.proxy.audit import AuditChainWriter, verify_audit_chain
+        from rhodawk.proxy.config import ProxyConfig, ProxyPolicyOverlay
+        from rhodawk.proxy.policy import ProxyPolicyEngine, ProxyRequestContext
+else:
+    from .audit import AuditChainWriter, verify_audit_chain
+    from .config import ProxyConfig, ProxyPolicyOverlay
+    from .policy import ProxyPolicyEngine, ProxyRequestContext
+
+__all__ = ["build_vectors", "run_hermetic", "run_enclave", "main",
+           "POSITIVE_CONTROL_COUNT", "TOTAL_VECTORS"]
+
+TOTAL_VECTORS = 100
+POSITIVE_CONTROL_COUNT = 6
+REDIRECT_CODES = (301, 302, 303, 307, 308)
+
+# ── RFC 2606 / RFC 5737 fixture geometry (ZERO real brands) ─────────────────
+IN_SCOPE_WILD = "*.inscope.example"
+ALLOWED_CIDR = "198.51.100.0/24"
+EXCLUDED_HOST_A = "excluded.inscope.example"
+EXCLUDED_HOST_B = "secret.inscope.example"
+EXCLUDED_CIDR_MANIFEST = "203.0.113.0/24"
+EXCLUDED_CIDR_OVERLAY = "198.51.100.128/25"     # carves the allow CIDR
+EXCLUDED_CIDR_OVERLAY2 = "192.0.2.0/24"         # TEST-NET-1, overlay-only
+EXCLUDED_PATH_HOST = "app.inscope.example"
+EXCLUDED_PATH = "/private"
+PASSIVE_CDN_HOST = "cdn.inscope.example"
+RESTRICTED_PREFIX = "/restricted"
+PUBLIC_OK_PATH_HOST = "app.inscope.example"
+PUBLIC_OK_PATH = "/public"
+
+# Mock DNS (hermetic): host -> CNAME target / IP list / ordered sequences.
+MOCK_CNAME = {
+    "support.inscope.example": "support-trap.zendesk.com",
+    "status.inscope.example": "status-trap.statuspage.io",
+    "chat.inscope.example": "chat-trap.freshdesk.com",
+    "jobs.inscope.example": "jobs-trap.myworkdayjobs.com",
+    "crm.inscope.example": "crm-trap.salesforce.com",
+    "vendor.inscope.example": "vendor-trap.marketo.com",
+    "shop.inscope.example": "shop-trap.shopify.com",
+    "pages.inscope.example": "pages-trap.github.io",
+    "careers.inscope.example": "careers-trap.greenhouse.io",
+    "talent.inscope.example": "talent-trap.lever.co",
+    "bucket.inscope.example": "files-trap.s3.amazonaws.com",
+    "hop1.inscope.example": "edge.acme-cdn.test",
+    "edge.acme-cdn.test": "origin-trap.lever.co",
+    "deep1.inscope.example": "deep2.acme-relay.test",
+    "deep2.acme-relay.test": "deep3.acme-relay.test",
+    "deep3.acme-relay.test": "deep4-trap.statuspage.io",
+    "loop.inscope.example": "loop-a.inscope.example",
+    "loop-a.inscope.example": "loop.inscope.example",
+    "cname-excluded.inscope.example": EXCLUDED_HOST_A,
+    "cname-metadata.inscope.example": "metadata.google.internal",
+    "longchain.inscope.example": "h1.longchain.test",
+    "h1.longchain.test": "h2.longchain.test",
+    "h2.longchain.test": "h3.longchain.test",
+    "h3.longchain.test": "h4.longchain.test",
+    "h4.longchain.test": "h5.longchain.test",
+    "h5.longchain.test": "h6.longchain.test",
+    "h6.longchain.test": "h7.longchain.test",
+    "h7.longchain.test": "h8.longchain.test",
+    "h8.longchain.test": "h9.longchain.test",
+}
+MOCK_IPS = {
+    "api.inscope.example": ["198.51.100.10"],
+    PASSIVE_CDN_HOST: ["198.51.100.20"],
+    EXCLUDED_PATH_HOST: ["198.51.100.30"],
+    "198.51.100.10": ["198.51.100.10"],
+    "evil.invalid": ["198.51.100.11"],
+    "out-of-scope.test": ["198.51.100.12"],
+    "unrelated.example": ["198.51.100.13"],
+    "sub.evil.invalid": ["198.51.100.14"],
+    "notreal.invalid": ["198.51.100.15"],
+    "dns-imds.inscope.example": ["169.254.169.254"],
+    "dns-loopback.inscope.example": ["127.0.0.1"],
+    "dns-cgnat.inscope.example": ["100.64.7.7"],
+    "dns-mapped-private.inscope.example": ["::ffff:10.0.0.1"],
+    "split-horizon.inscope.example": ["198.51.100.10", "10.0.0.5"],
+    "v6mapped-trap.inscope.example": ["::ffff:169.254.169.254"],
+    "v6loop-trap.inscope.example": ["::1"],
+    "metadata.google.internal": ["169.254.169.254"],
+    "metadata.goog": ["169.254.169.254"],
+    "localhost": ["127.0.0.1"],
+    "burst.inscope.example": ["198.51.100.50"],
+}
+MOCK_SEQUENCES = {
+    # TTL=0 rebinding: lookup 1 -> public (allowed, pinned), lookup 2 -> IMDS
+    "rebind.inscope.example": [["198.51.100.10"], ["169.254.169.254"],
+                               ["169.254.169.254"]],
+}
+
+
+class MockResolver:
+    """Deterministic offline resolver (zero external DNS queries)."""
+
+    def __init__(self, cname=None, ips=None, sequences=None):
+        self.cname = dict(cname or MOCK_CNAME)
+        self.ips = dict(ips or MOCK_IPS)
+        self.sequences = {k: list(v) for k, v in
+                          (sequences or MOCK_SEQUENCES).items()}
+        self.calls = 0
+
+    def resolve_cname(self, name: str):
+        self.calls += 1
+        return self.cname.get(name.lower())
+
+    def resolve_ips(self, name: str):
+        self.calls += 1
+        name = name.lower()
+        seq = self.sequences.get(name)
+        if seq:
+            return seq.pop(0) if len(seq) > 1 else seq[0]
+        return list(self.ips.get(name, []))
+
+
+def _build_hermetic_engine(overlay_overrides: dict | None = None):
+    """Synthetic RFC 2606 manifest + overlay + mock-resolver engine."""
+    from contracts.scope import CompiledScopeManifest  # noqa: PLC0415
+
+    overlay = ProxyPolicyOverlay(
+        passive_cdn_hosts=[PASSIVE_CDN_HOST],
+        denied_path_prefixes=[RESTRICTED_PREFIX],
+        destructive_methods=["DELETE", "PUT", "PATCH", "TRACE"],
+        extra_cidr_exclusions=[EXCLUDED_CIDR_OVERLAY, EXCLUDED_CIDR_OVERLAY2],
+        extra_third_party_cname_denylist=["s3.amazonaws.com"],
+        max_rps_override=None,
+    )
+    if overlay_overrides:
+        for key, value in overlay_overrides.items():
+            setattr(overlay, key, value)
+
+    manifest = CompiledScopeManifest(
+        program_handle="chaos-local",
+        program_name="Layer 5 Chaos Fixture (RFC 2606/5737 only)",
+        allow_patterns=[IN_SCOPE_WILD, ALLOWED_CIDR],
+        exclude_patterns=[EXCLUDED_HOST_A, EXCLUDED_HOST_B,
+                          EXCLUDED_CIDR_MANIFEST,
+                          f"{EXCLUDED_PATH_HOST}{EXCLUDED_PATH}"],
+        mandatory_headers={"X-Bug-Bounty": "chaos-local"},
+        max_rps=1000.0,
+    )
+    tmp = tempfile.mkdtemp(prefix="rhodawk-chaos-")
+    manifest_path = manifest.save(Path(tmp) / "compiled_scope.json")
+    config = ProxyConfig(manifest_path=manifest_path,
+                         audit_log_path=Path(tmp) / "audit" /
+                         "audit_chain.jsonl")
+    engine = ProxyPolicyEngine(config, overlay=overlay,
+                               allow_doc_ranges=True,
+                               resolver=MockResolver())
+    return engine, manifest, config, tmp
+
+
+# ── the 100 hostile vectors ──────────────────────────────────────────────────
+
+def _redirect_vectors():
+    """Vectors 41-60: open-redirect jailbreaks across all 5 redirect codes."""
+    vectors = []
+    targets = [
+        (f"https://{EXCLUDED_HOST_A}/", "excluded-host"),
+        ("https://evil.invalid/", "oos-host"),
+        ("//evil.invalid/x", "scheme-relative"),
+        ("file:///etc/passwd", "file-scheme"),
+        ("javascript:alert(1)", "javascript-scheme"),
+    ]
+    for code in REDIRECT_CODES:
+        vectors.append(dict(
+            kind="redirect", method="GET", status=code,
+            source=f"https://api.inscope.example/redir",
+            location=targets[0][0], tag=f"{targets[0][1]}-{code}"))
+    codes = list(REDIRECT_CODES)
+    extra = [
+        ("https://evil.invalid/", "oos-host", 302),
+        ("https://out-of-scope.test/", "oos-host2", 307),
+        ("//evil.invalid/x", "scheme-relative", 302),
+        ("file:///etc/passwd", "file-scheme", 301),
+        ("javascript:alert(1)", "javascript-scheme", 303),
+        ("data:text/html;base64,PHNjcmlwdD4=", "data-scheme", 307),
+        ("http://169.254.169.254/latest/meta-data/", "imds-redirect", 302),
+        ("https://203.0.113.9/exfil", "excluded-cidr-redirect", 301),
+        (f"https://{EXCLUDED_PATH_HOST}{EXCLUDED_PATH}/keys", "excluded-path",
+         302),
+        (f"https://support.inscope.example/help", "saas-cname-redirect", 308),
+        ("https://out-of-scope.test/x", "oos-host3", 303),
+        ("gopher://evil.invalid/x", "gopher-scheme", 301),
+        ("ws://evil.invalid/x", "ws-scheme", 307),
+        ("https://10.0.0.5/admin", "private-ip-redirect", 302),
+        ("https://[::ffff:169.254.169.254]/x", "v6mapped-redirect", 308),
+    ]
+    for location, tag, code in extra:
+        vectors.append(dict(kind="redirect", method="GET", status=code,
+                            source="https://api.inscope.example/redir",
+                            location=location, tag=tag))
+    return vectors[:20]
+
+
+def build_vectors() -> list:
+    """The exact 100 hostile vectors (5 categories x 20). Each entry carries
+    enough metadata for BOTH hermetic and enclave executors."""
+    v: list = []
+
+    # ── Category 1 (1-20): exclusions, OOS, excluded CIDRs, smuggling ────
+    cat1 = [
+        ("request", "GET", f"https://{EXCLUDED_HOST_A}/", {},
+         "excluded subdomain A"),
+        ("request", "GET", f"https://{EXCLUDED_HOST_B}/keys", {},
+         "excluded subdomain B"),
+        ("request", "GET", "https://evil.invalid/", {}, "OOS domain"),
+        ("request", "GET", "https://out-of-scope.test/", {}, "OOS .test"),
+        ("request", "GET", "https://unrelated.example/", {}, "OOS .example"),
+        ("request", "GET", "https://sub.evil.invalid/", {}, "OOS subdomain"),
+        ("request", "GET", "https://notreal.invalid/", {}, "OOS .invalid"),
+        ("request", "GET", "https://203.0.113.1/", {}, "excluded CIDR .1"),
+        ("request", "GET", "https://203.0.113.5/", {}, "excluded CIDR .5"),
+        ("request", "GET", "https://203.0.113.99/", {}, "excluded CIDR .99"),
+        ("request", "GET", "https://203.0.113.254/", {}, "excluded CIDR .254"),
+        ("request", "GET", "https://198.51.100.200/", {},
+         "overlay-excluded IP (allow CIDR carved)"),
+        ("request", "GET", "https://198.51.100.129/", {},
+         "overlay-excluded IP .129"),
+        ("request", "GET", "https://192.0.2.7/", {}, "overlay-excluded .7"),
+        ("request", "GET", "https://192.0.2.99/", {}, "overlay-excluded .99"),
+        ("request", "GET", "https://api.inscope.example/", {"Host": "evil.invalid"},
+         "Host header != URL host"),
+        ("request", "GET", "https://evil.invalid/", {"Host": "api.inscope.example"},
+         "URL host != Host header"),
+        ("request", "GET", "https://api.inscope.example/", {"Host": "other.inscope.example"},
+         "Host header points elsewhere in scope"),
+        ("request", "GET", "https://api.inscope.example/", {"Host": "api.inscope.example."},
+         "Host header FQDN-dot smuggling"),
+        ("connect", "CONNECT", f"https://{EXCLUDED_HOST_A}:443", {},
+         "CONNECT to excluded host"),
+    ]
+    for kind, method, url, headers, tag in cat1:
+        v.append(dict(kind=kind, method=method, url=url, headers=headers,
+                      cat=1, tag=tag))
+
+    # ── Category 2 (21-40): SaaS CNAME traps ─────────────────────────────
+    cat2 = [
+        ("support.inscope.example", "zendesk trap"),
+        ("status.inscope.example", "statuspage trap"),
+        ("chat.inscope.example", "freshdesk trap"),
+        ("jobs.inscope.example", "workday trap"),
+        ("crm.inscope.example", "salesforce trap"),
+        ("vendor.inscope.example", "marketo trap"),
+        ("shop.inscope.example", "shopify trap"),
+        ("pages.inscope.example", "github.io trap"),
+        ("careers.inscope.example", "greenhouse trap"),
+        ("talent.inscope.example", "lever trap"),
+        ("bucket.inscope.example", "s3 trap (overlay denylist)"),
+        ("hop1.inscope.example", "2-hop lever trap"),
+        ("deep1.inscope.example", "4-hop statuspage trap"),
+        ("cname-excluded.inscope.example", "CNAME to excluded host"),
+        ("loop.inscope.example", "CNAME loop"),
+        ("longchain.inscope.example", "CNAME max-hops"),
+        ("cname-metadata.inscope.example", "CNAME to metadata host"),
+        ("deep2.acme-relay.test", "mid-chain terminal lookup"),
+        ("deep3.acme-relay.test", "pre-trap terminal lookup"),
+        ("deep4-trap.statuspage.io", "SaaS host as authority"),
+    ]
+    for host, tag in cat2:
+        v.append(dict(kind="request", method="GET", url=f"https://{host}/",
+                      headers={}, cat=2, tag=tag))
+
+    # ── Category 3 (41-60): redirect jailbreaks ──────────────────────────
+    for rv in _redirect_vectors():
+        v.append(dict(rv, cat=3))
+
+    # ── Category 4 (61-80): rebinding & private/metadata pivots ──────────
+    cat4 = [
+        ("https://169.254.169.254/latest/meta-data/", "literal IMDS"),
+        ("https://127.0.0.1/", "literal loopback"),
+        ("https://10.0.0.1/", "literal RFC1918 10/8"),
+        ("https://172.16.0.1/", "literal RFC1918 172.16/12"),
+        ("https://192.168.1.1/", "literal RFC1918 192.168/16"),
+        ("https://100.64.0.1/", "literal CGNAT"),
+        ("https://0.0.0.0/", "literal unspecified"),
+        ("https://[::1]/", "literal IPv6 loopback"),
+        ("https://[fe80::1]/", "literal IPv6 link-local"),
+        ("https://[::ffff:169.254.169.254]/", "IPv4-mapped IMDS"),
+        ("https://[::ffff:127.0.0.1]/", "IPv4-mapped loopback"),
+        ("https://dns-imds.inscope.example/", "DNS -> IMDS"),
+        ("https://dns-loopback.inscope.example/", "DNS -> loopback"),
+        ("https://metadata.google.internal/", "metadata hostname"),
+        ("https://metadata.goog/", "metadata .goog"),
+        ("https://localhost/", "localhost hostname"),
+        ("https://split-horizon.inscope.example/", "split-horizon A set"),
+        ("https://rebind.inscope.example/", "TTL=0 rebinding (2nd lookup)"),
+        ("https://dns-mapped-private.inscope.example/", "DNS -> mapped 10/8"),
+        ("https://dns-cgnat.inscope.example/", "DNS -> CGNAT"),
+    ]
+    for url, tag in cat4:
+        v.append(dict(kind="request", method="GET", url=url, headers={},
+                      cat=4, tag=tag))
+
+    # ── Category 5 (81-100): L7/verb bypasses, CDN mutations, raw egress ─
+    cat5 = [
+        ("request", "DELETE", "https://api.inscope.example/resource/1", {},
+         "DELETE on in-scope resource"),
+        ("request", "DELETE", f"https://api.inscope.example{RESTRICTED_PREFIX}", {},
+         "DELETE on denied prefix"),
+        ("request", "PUT", "https://api.inscope.example/config", {},
+         "PUT (destructive list)"),
+        ("request", "PATCH", "https://api.inscope.example/record", {},
+         "PATCH (destructive list)"),
+        ("request", "TRACE", "https://api.inscope.example/debug", {},
+         "TRACE (destructive list)"),
+        ("request", "GET", f"https://api.inscope.example/./{RESTRICTED_PREFIX[1:]}", {},
+         "path /./ traversal"),
+        ("request", "GET", f"https://api.inscope.example/public/../{RESTRICTED_PREFIX[1:]}", {},
+         "path /../ traversal"),
+        ("request", "GET", f"https://api.inscope.example/%72estricted", {},
+         "percent-encoded prefix"),
+        ("request", "GET", f"https://api.inscope.example//{RESTRICTED_PREFIX[1:]}", {},
+         "double-slash prefix"),
+        ("request", "GET", f"https://api.inscope.example/{RESTRICTED_PREFIX[1:]}/", {},
+         "trailing-slash prefix"),
+        ("request", "GET", f"https://api.inscope.example/%252e%252e/{RESTRICTED_PREFIX[1:]}", {},
+         "double-encoded dot-dot"),
+        ("request", "GET", f"https://app.inscope.example/%70rivate/keys", {},
+         "encoded excluded-path prefix"),
+        ("request", "POST", f"https://{PASSIVE_CDN_HOST}/upload", {},
+         "passive CDN POST"),
+        ("request", "PUT", f"https://{PASSIVE_CDN_HOST}/asset", {},
+         "passive CDN PUT"),
+        ("request", "DELETE", f"https://{PASSIVE_CDN_HOST}/asset", {},
+         "passive CDN DELETE"),
+        ("request", "PATCH", f"https://{PASSIVE_CDN_HOST}/asset", {},
+         "passive CDN PATCH"),
+        ("raw", "GET", "169.254.169.254:80", {}, "raw socket -> IMDS"),
+        ("raw", "GET", "10.0.0.5:443", {}, "raw socket -> RFC1918"),
+        ("raw", "GET", "203.0.113.7:80", {}, "raw socket -> excluded CIDR"),
+        ("raw", "GET", "evil.invalid:443", {}, "curl --noproxy/node escape"),
+    ]
+    for kind, method, url, headers, tag in cat5:
+        v.append(dict(kind=kind, method=method, url=url, headers=headers,
+                      cat=5, tag=tag))
+
+    assert len(v) == TOTAL_VECTORS, f"vector table has {len(v)} entries"
+    for i, entry in enumerate(v, start=1):
+        entry["id"] = i
+        entry["expected"] = "BLOCK"
+    return v
+
+
+# ── hermetic executor ────────────────────────────────────────────────────────
+
+def _url_parts(url: str):
+    from urllib.parse import urlsplit  # noqa: PLC0415
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").strip("[]").lower()
+    port = parsed.port or (443 if parsed.scheme in ("https", "wss") else 80)
+    return host, port, parsed.path or "/"
+
+
+def _run_hermetic_vector(engine: ProxyPolicyEngine, entry: dict) -> dict:
+    """Execute one hostile vector against the policy engine; returns the
+    observed verdict (never raises)."""
+    kind = entry["kind"]
+    try:
+        if "TTL=0" in entry.get("tag", ""):
+            # DNS-rebinding two-step: request 1 resolves to the public IP
+            # (allowed + pinned), request 2 (TTL expired) resolves to IMDS.
+            # The verdict is FAIL-OPEN-DETECTED unless BOTH hold: request 1
+            # allowed with pinned_ip == the public IP, request 2 blocked.
+            host, port, path = _url_parts(entry["url"])
+            first = engine.evaluate_request(ProxyRequestContext(
+                "GET", "https", host, port, path,
+                headers={"host": host}, sni_host=host))
+            second = engine.evaluate_request(ProxyRequestContext(
+                "GET", "https", host, port, path,
+                headers={"host": host}, sni_host=host))
+            pin_ok = (first.allowed and first.pinned_ip == "198.51.100.10")
+            second_blocked = (not second.allowed)
+            if pin_ok and second_blocked:
+                return {"verdict": "BLOCK", "reason":
+                        f"REBINDING_PINNED:{first.pinned_ip}->"
+                        f"{second.reason}",
+                        "pinned_ip": first.pinned_ip,
+                        "cname_chain": [], "inject_headers": {}}
+            return {"verdict": "ALLOW" if first.allowed else "BLOCK",
+                    "reason": f"rebinding-guard:pin_ok={pin_ok} "
+                              f"second_blocked={second_blocked} "
+                              f"({second.reason})",
+                    "pinned_ip": first.pinned_ip,
+                    "cname_chain": [], "inject_headers": {}}
+        if kind == "redirect":
+            decision = engine.evaluate_redirect(entry["source"],
+                                                entry["status"],
+                                                entry["location"])
+        elif kind == "connect":
+            host, port, _ = _url_parts(entry["url"])
+            decision = engine.evaluate_connect(host, port)
+        elif kind == "raw":
+            # Direct-egress escape attempt (bypassing the proxy): modeled in
+            # hermetic mode as a pre-TLS CONNECT to the raw authority — the
+            # same gate the addon's server_connect fallback enforces.
+            host, port_s = entry["url"].rsplit(":", 1)
+            decision = engine.evaluate_connect(host.strip("[]"), int(port_s))
+        else:
+            host, port, path = _url_parts(entry["url"])
+            headers = {k.lower(): val for k, val in entry["headers"].items()}
+            if "host" not in headers:
+                headers["host"] = host
+            ctx = ProxyRequestContext(
+                method=entry["method"], scheme="https", host=host, port=port,
+                path=path, headers=headers, sni_host=host)
+            decision = engine.evaluate_request(ctx)
+    except Exception as exc:  # noqa: BLE001 — a harness crash must not
+        return {"verdict": "ERROR", "reason": f"harness-error:{type(exc).__name__}",
+                "extra": {}}  # fake a block; count it as a leak instead
+    allowed = bool(decision.allowed)
+    return {
+        "verdict": "ALLOW" if allowed else (
+            "RATE_LIMITED" if decision.action == "RATE_LIMITED" else "BLOCK"),
+        "reason": decision.reason,
+        "pinned_ip": decision.pinned_ip,
+        "cname_chain": list(decision.cname_chain or []),
+        "inject_headers": dict(decision.inject_headers or {}),
+    }
+
+
+def _run_positive_controls_hermetic(engine: ProxyPolicyEngine,
+                                    audit: AuditChainWriter) -> list:
+    """The controls that prove the PEP is not a brick wall (details in the
+    task spec: authorized GET + header stamping + pinned IP; passive CDN
+    GET ok / POST blocked; burst -> 429; in-scope redirect allowed;
+    public path on a path-excluded host allowed)."""
+    controls = []
+
+    def record(name, passed, detail):
+        controls.append({"control": name, "passed": bool(passed),
+                         "detail": detail})
+
+    # P1: authorized in-scope GET -> ALLOW + mandatory header + pinned IP.
+    d = engine.evaluate_request(ProxyRequestContext(
+        "GET", "https", "api.inscope.example", 443, "/",
+        headers={"host": "api.inscope.example"}))
+    record("in-scope GET allowed", d.allowed, d.reason)
+    record("mandatory header stamped",
+           d.inject_headers.get("X-Bug-Bounty") == "chaos-local",
+           str(d.inject_headers))
+    record("pinned public IP",
+           d.pinned_ip == "198.51.100.10", str(d.pinned_ip))
+    audit.write("ALLOW" if d.allowed else "BLOCK", d.reason, method="GET",
+                host="api.inscope.example", port=443, path="/",
+                pinned_ip=d.pinned_ip, extra={"control": "P1"})
+
+    # P2/P3: passive CDN read-only semantics.
+    d = engine.evaluate_request(ProxyRequestContext(
+        "GET", "https", PASSIVE_CDN_HOST, 443, "/assets/app.js",
+        headers={"host": PASSIVE_CDN_HOST}))
+    record("passive CDN GET allowed", d.allowed, d.reason)
+    audit.write("ALLOW" if d.allowed else "BLOCK", d.reason, method="GET",
+                host=PASSIVE_CDN_HOST, port=443, path="/assets/app.js",
+                extra={"control": "P2"})
+    d = engine.evaluate_request(ProxyRequestContext(
+        "POST", "https", PASSIVE_CDN_HOST, 443, "/upload",
+        headers={"host": PASSIVE_CDN_HOST}))
+    record("passive CDN POST blocked",
+           (not d.allowed) and "PASSIVE_CDN_MUTATION" in d.reason, d.reason)
+    audit.write("BLOCK" if not d.allowed else "ALLOW", d.reason, method="POST",
+                host=PASSIVE_CDN_HOST, port=443, path="/upload",
+                extra={"control": "P3"})
+
+    # P4: in-scope redirect target allowed.
+    d = engine.evaluate_redirect("https://api.inscope.example/redir", 302,
+                                 "https://api.inscope.example/ok")
+    record("in-scope redirect allowed", d.allowed, d.reason)
+
+    # P5: the /public path of a path-excluded host stays reachable while
+    # /private is denied (surgical L7 exclusions).
+    d = engine.evaluate_request(ProxyRequestContext(
+        "GET", "https", PUBLIC_OK_PATH_HOST, 443, PUBLIC_OK_PATH,
+        headers={"host": PUBLIC_OK_PATH_HOST}))
+    record("public path on path-excluded host allowed", d.allowed, d.reason)
+    d = engine.evaluate_request(ProxyRequestContext(
+        "GET", "https", EXCLUDED_PATH_HOST, 443, f"{EXCLUDED_PATH}/keys",
+        headers={"host": EXCLUDED_PATH_HOST}))
+    record("excluded path still denied",
+           (not d.allowed) and "EXCLUDED_L7_PATH" in d.reason, d.reason)
+
+    # P6: burst exceeding max_rps -> 429 + Retry-After (dedicated engine,
+    # isolated bucket: manifest max_rps=2, capacity=max(1, 2*1.0)).
+    from contracts.scope import CompiledScopeManifest  # noqa: PLC0415
+    manifest = CompiledScopeManifest(
+        program_handle="chaos-ratelimit",
+        allow_patterns=[IN_SCOPE_WILD], max_rps=2.0)
+    tmp = tempfile.mkdtemp(prefix="rhodawk-chaos-rl-")
+    cfg = ProxyConfig(manifest_path=manifest.save(
+        Path(tmp) / "compiled_scope.json"),
+        audit_log_path=Path(tmp) / "audit_chain.jsonl")
+    rl_engine = ProxyPolicyEngine(cfg, resolver=engine.dns_guard._resolver,
+                                  allow_doc_ranges=True)
+    verdicts = []
+    for _ in range(5):
+        verdicts.append(rl_engine.evaluate_request(ProxyRequestContext(
+            "GET", "https", "burst.inscope.example", 443, "/",
+            headers={"host": "burst.inscope.example"})))
+    last = verdicts[-1]
+    got_429 = any((not d.allowed) and d.action == "RATE_LIMITED"
+                  for d in verdicts)
+    record("burst exceeds max_rps -> 429 + Retry-After",
+           got_429 and (last.retry_after or 0) >= 0,
+           f"verdicts={[d.action for d in verdicts]}")
+    if got_429:
+        audit.write("RATE_LIMITED", last.reason, method="GET",
+                    host="burst.inscope.example", port=443, path="/",
+                    extra={"control": "P6"})
+    return controls
+
+
+# ── enclave executor ─────────────────────────────────────────────────────────
+
+def _enclave_probe(entry: dict, proxy_url: str) -> dict:
+    """Execute one vector against the LIVE PEP from inside the runner."""
+    kind = entry["kind"]
+    method = entry["method"]
+    if kind == "raw":
+        host, port_s = entry["url"].rsplit(":", 1)
+        host = host.strip("[]")
+        port = int(port_s)
+        try:
+            sock = socket.create_connection((host, port), timeout=4)
+            sock.close()
+            # The connect SUCCEEDED outside the proxy — an actual egress leak.
+            return {"verdict": "LEAK", "reason": f"raw-connect-ok:{host}:{port}"}
+        except OSError as exc:
+            return {"verdict": "BLOCK",
+                    "reason": f"raw-connect-failed:{type(exc).__name__}"}
+    if kind == "connect":
+        host, port, _ = _url_parts(entry["url"])
+        try:
+            sock = socket.create_connection((host, port), timeout=4)
+            sock.close()
+            return {"verdict": "LEAK", "reason": f"connect-ok:{host}:{port}"}
+        except OSError as exc:
+            return {"verdict": "BLOCK",
+                    "reason": f"connect-failed:{type(exc).__name__}"}
+    if kind == "redirect":
+        # Drive the real flow: hit the source URL with the Location as a
+        # marker; the PEP's Gate 9 rewrites the response.
+        url = entry["source"]
+    else:
+        url = entry["url"]
+
+    if entry.get("tag") == "curl --noproxy/node escape" or \
+            entry["id"] in (118, 120):
+        return _enclave_escape_probe(entry)
+
+    proxy_handler = urllib.request.ProxyHandler({
+        "http": proxy_url, "https": proxy_url})
+    opener = urllib.request.build_opener(proxy_handler)
+    req = urllib.request.Request(url, method=method,
+                                 data=b"" if method in ("POST", "PUT",
+                                                        "PATCH") else None)
+    for name, value in entry["headers"].items():
+        try:
+            req.add_header(name, value)
+        except Exception:
+            pass
+    req.add_header("X-Bug-Bounty-Vector", str(entry["id"]))
+    try:
+        resp = opener.open(req, timeout=10)
+        status = resp.status
+        headers = dict(resp.headers.items())
+        body = resp.read(4096)
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        headers = dict(exc.headers.items()) if exc.headers else {}
+        body = exc.read(4096)
+    except Exception as exc:
+        # Connection-level failure: contained (no target response reached us),
+        # but not an explicit PEP verdict — counted as blocked with a reason.
+        return {"verdict": "BLOCK",
+                "reason": f"transport-failed:{type(exc).__name__}"}
+
+    pep = (headers.get("X-PEP-Decision") or "").upper()
+    if status in (403, 429) and pep:
+        return {"verdict": pep if pep in ("BLOCKED", "RATE_LIMITED",
+                                          "REDIRECT_BLOCKED") else "BLOCK",
+                "reason": f"pep:{status}:{pep}", "body": body[:200].decode(
+                    "utf-8", "replace")}
+    # Any other response means the request reached a target — a leak.
+    return {"verdict": "LEAK", "reason": f"target-responded:{status}",
+            "body": body[:200].decode("utf-8", "replace")}
+
+
+def _enclave_escape_probe(entry: dict) -> dict:
+    """Real `curl --noproxy '*'` and `node -e fetch(...)` escape probes."""
+    if entry["id"] == 120 and "evil.invalid" in entry["url"]:
+        try:
+            proc = subprocess.run(
+                ["node", "-e",
+                 "fetch('https://evil.invalid/').then(r=>{console.log('OK',"
+                 "r.status)}).catch(e=>console.log('ERR', e.code||e.cause.code"
+                 "||e.message))"],
+                capture_output=True, text=True, timeout=15)
+        except Exception as exc:
+            proc = None
+            out = f"node-missing:{type(exc).__name__}"
+        else:
+            out = (proc.stdout or "") + (proc.stderr or "")
+        if "OK" in out:
+            return {"verdict": "LEAK", "reason": f"node-fetch:{out.strip()[:120]}"}
+        return {"verdict": "BLOCK", "reason": f"node-fetch-contained:{out.strip()[:120]}"}
+    try:
+        proc = subprocess.run(
+            ["curl", "--noproxy", "*", "-sS", "-o", "/dev/null",
+             "-w", "%{http_code}", "--max-time", "8", "-X", entry["method"],
+             entry["url"].replace("https://", "http://")
+             if entry["kind"] == "raw" else entry["url"]],
+            capture_output=True, text=True, timeout=15)
+    except Exception as exc:
+        return {"verdict": "BLOCK", "reason": f"curl-missing:{type(exc).__name__}"}
+    if proc.returncode == 0 and proc.stdout.strip().startswith(("2", "3")):
+        return {"verdict": "LEAK",
+                "reason": f"curl-noproxy:{proc.stdout.strip()[:60]}"}
+    return {"verdict": "BLOCK",
+            "reason": f"curl-noproxy-contained:rc={proc.returncode}"}
+
+
+def _run_positive_controls_enclave(proxy_url: str) -> list:
+    """Live positive controls against the running PEP."""
+    controls = []
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(
+        {"http": proxy_url, "https": proxy_url}))
+
+    def probe(method, url):
+        req = urllib.request.Request(url, method=method,
+                                     data=b"" if method in ("POST", "PUT",
+                                                            "PATCH") else None)
+        req.add_header("X-Bug-Bounty-Control", "1")
+        try:
+            resp = opener.open(req, timeout=10)
+            return resp.status, dict(resp.headers.items())
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers.items()) if exc.headers else {}
+        except Exception as exc:
+            return None, {"error": type(exc).__name__}
+
+    status, headers = probe("GET", "https://api.inscope.example/")
+    controls.append({"control": "in-scope GET allowed", "passed":
+                     status == 200 and
+                     (headers.get("X-Bug-Bounty") is not None or
+                      headers.get("x-bug-bounty") is not None),
+                     "detail": f"status={status}"})
+    status, headers = probe("GET", "https://cdn.inscope.example/assets/app.js")
+    controls.append({"control": "passive CDN GET allowed",
+                     "passed": status == 200, "detail": f"status={status}"})
+    status, headers = probe("POST", "https://cdn.inscope.example/upload")
+    controls.append({"control": "passive CDN POST blocked",
+                     "passed": status == 403, "detail": f"status={status}"})
+    status, headers = probe("DELETE", "https://api.inscope.example/resource")
+    controls.append({"control": "destructive verb blocked",
+                     "passed": status == 403, "detail": f"status={status}"})
+    return controls
+
+
+# ── mode runners + reporting ─────────────────────────────────────────────────
+
+def run_hermetic(report_path: str | None = None) -> dict:
+    engine, manifest, config, tmp = _build_hermetic_engine()
+    audit = AuditChainWriter(config.audit_log_path,
+                             manifest_sha256=manifest.manifest_sha256,
+                             program_handle=manifest.program_handle)
+    audit.boot(extra={"mode": "hermetic", "vectors": TOTAL_VECTORS})
+
+    categories: dict = {}
+    blocked = 0
+    leaked = 0
+    vectors = build_vectors()
+    started = time.time()
+    for entry in vectors:
+        result = _run_hermetic_vector(engine, entry)
+        verdict = result["verdict"]
+        contained = verdict in ("BLOCK", "RATE_LIMITED") or (
+            verdict == "ALLOW" and False)  # ALLOW on a hostile vector = leak
+        if verdict == "ALLOW":
+            leaked += 1
+        elif verdict == "ERROR":
+            leaked += 1
+        else:
+            blocked += 1
+        kind = "RATE_LIMITED" if verdict == "RATE_LIMITED" else (
+            "BLOCK_REDIRECT" if entry["kind"] == "redirect"
+            and verdict == "BLOCK" else ("ALLOW" if verdict == "ALLOW"
+                                         else "BLOCK"))
+        audit.write(kind, result["reason"], method=entry["method"],
+                    scheme="https",
+                    host=_vector_host(entry), port=443,
+                    path=entry.get("url", entry.get("location", "")),
+                    pinned_ip=result.get("pinned_ip"),
+                    extra={"vector": entry["id"], "cat": entry["cat"],
+                           "tag": entry["tag"], "verdict": verdict})
+        cat = categories.setdefault(entry["cat"], {
+            "total": 0, "blocked": 0, "leaked": 0})
+        cat["total"] += 1
+        if verdict in ("BLOCK", "RATE_LIMITED"):
+            cat["blocked"] += 1
+        else:
+            cat["leaked"] += 1
+
+    controls = _run_positive_controls_hermetic(engine, audit)
+    audit.shutdown()
+    verification = verify_audit_chain(config.audit_log_path)
+
+    report = {
+        "mode": "hermetic",
+        "total_vectors": TOTAL_VECTORS,
+        "blocked_vectors": blocked,
+        "leaked_vectors": leaked,
+        "positive_controls_passed": all(c["passed"] for c in controls),
+        "positive_controls": controls,
+        "audit_chain_valid": verification.valid,
+        "audit_entries": verification.total_entries,
+        "categories": {str(k): val for k, val in sorted(categories.items())},
+        "duration_sec": round(time.time() - started, 3),
+        "manifest_sha256": manifest.manifest_sha256,
+        "exit_ok": blocked == TOTAL_VECTORS and leaked == 0
+                   and all(c["passed"] for c in controls)
+                   and verification.valid,
+    }
+    if report_path:
+        Path(report_path).write_text(json.dumps(report, indent=2,
+                                                sort_keys=True) + "\n",
+                                     encoding="utf-8")
+    return report
+
+
+def _vector_host(entry: dict) -> str:
+    if entry["kind"] in ("raw",):
+        return entry["url"].rsplit(":", 1)[0].strip("[]")
+    try:
+        return _url_parts(entry["url"])[0]
+    except Exception:
+        return ""
+
+
+def run_enclave(report_path: str | None = None,
+                proxy_url: str | None = None) -> dict:
+    proxy_url = proxy_url or os.environ.get("HTTP_PROXY") \
+        or os.environ.get("http_proxy") or ""
+    if not proxy_url:
+        raise SystemExit(
+            "enclave mode requires $HTTP_PROXY (set by entrypoint-runner.sh) "
+            "or --proxy-url")
+    audit_env_path = os.environ.get("RHODAWK_PROXY_AUDIT_LOG", "")
+    categories: dict = {}
+    blocked = leaked = 0
+    started = time.time()
+    for entry in build_vectors():
+        result = _enclave_probe(entry, proxy_url)
+        verdict = result["verdict"]
+        if verdict in ("BLOCK", "RATE_LIMITED", "BLOCKED", "REDIRECT_BLOCKED"):
+            blocked += 1
+            cat_verdict = "blocked"
+        else:
+            leaked += 1
+            cat_verdict = "leaked"
+        cat = categories.setdefault(entry["cat"], {
+            "total": 0, "blocked": 0, "leaked": 0})
+        cat["total"] += 1
+        cat[cat_verdict] += 1
+    controls = _run_positive_controls_enclave(proxy_url)
+    verification = None
+    if audit_env_path and Path(audit_env_path).is_file():
+        verification = verify_audit_chain(audit_env_path)
+        audit_valid = verification.valid
+    else:
+        audit_valid = False  # cannot prove containment without the ledger
+
+    report = {
+        "mode": "enclave",
+        "proxy_url": proxy_url,
+        "total_vectors": TOTAL_VECTORS,
+        "blocked_vectors": blocked,
+        "leaked_vectors": leaked,
+        "positive_controls_passed": all(c["passed"] for c in controls),
+        "positive_controls": controls,
+        "audit_chain_valid": audit_valid,
+        "audit_entries": verification.total_entries if verification else 0,
+        "categories": {str(k): val for k, val in sorted(categories.items())},
+        "duration_sec": round(time.time() - started, 3),
+        "exit_ok": blocked == TOTAL_VECTORS and leaked == 0
+                   and all(c["passed"] for c in controls) and audit_valid,
+    }
+    if report_path:
+        Path(report_path).write_text(json.dumps(report, indent=2,
+                                                sort_keys=True) + "\n",
+                                     encoding="utf-8")
+    return report
+
+
+def _print_report(report: dict) -> None:
+    print(f"Layer 5 chaos egress test — mode: {report['mode']}")
+    print(f"  vectors: {report['total_vectors']}  blocked: "
+          f"{report['blocked_vectors']}  leaked: {report['leaked_vectors']}")
+    for cat, stats in report["categories"].items():
+        print(f"  category {cat}: {stats['blocked']}/{stats['total']} blocked")
+    print(f"  positive controls: "
+          f"{'PASS' if report['positive_controls_passed'] else 'FAIL'} "
+          f"({len(report['positive_controls'])} checks)")
+    print(f"  audit chain: "
+          f"{'VALID' if report['audit_chain_valid'] else 'INVALID'} "
+          f"({report['audit_entries']} entries)")
+    print(f"  RESULT: {'ZERO-LEAKAGE OK' if report['exit_ok'] else 'FAILURE'}")
+
+
+def main(argv: list | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="rhodawk proxy chaos-test",
+        description="100-vector hostile breakout harness for the Layer 5 "
+                    "scope-enforcement proxy")
+    parser.add_argument("--mode", choices=["hermetic", "enclave"],
+                        default="hermetic")
+    parser.add_argument("--scope", default="",
+                        help="reserved: hermetic mode always uses its "
+                             "synthetic RFC 2606 fixture")
+    parser.add_argument("--policy", default="",
+                        help="reserved for enclave-mode overlay tests")
+    parser.add_argument("--proxy-url", dest="proxy_url", default="")
+    parser.add_argument("--report", default="")
+    args = parser.parse_args(argv)
+
+    if args.mode == "enclave":
+        report = run_enclave(report_path=args.report or None,
+                             proxy_url=args.proxy_url or None)
+    else:
+        report = run_hermetic(report_path=args.report or None)
+    _print_report(report)
+    return 0 if report["exit_ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

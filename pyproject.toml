@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rhodawk-bounty-hunter"
-version = "2.0.8"
+version = "2.1.0"
 description = "RhodawkAI Bounty Hunter — AI-powered bug bounty hunting, recon to report, in your terminal."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,6 +26,14 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=8.4.2"]
+# Layer 5 (v2.1.0): mitmproxy + dnspython power the air-gapped scope
+# enforcement proxy. Deliberately OPTIONAL — core `pipx install
+# rhodawk-bounty-hunter` stays lightweight and tests/check_wheel_clean.py
+# stays clean; only the Docker PEP image and `rhodawk proxy start` pay for
+# them. The proxy's pure-Python core (config/policy/dns_guard/audit/
+# enclave/chaos_egress_test) runs fine WITHOUT this extra (dnspython
+# degrades to socket.getaddrinfo; mitmproxy is lazy-imported in addon.py).
+proxy = ["mitmproxy>=10.0.0", "dnspython>=2.6.0"]
 
 [project.urls]
 Homepage = "https://github.com/Rhodawk-AI/rhodawk-bounty-hunter"
