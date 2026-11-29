@@ -722,6 +722,12 @@ def _add_scope_args(parser) -> None:
                         help="Out-of-scope pattern for reconFTW gap-fill (repeat or comma-separate).")
     parser.add_argument("--no-scope-check", action="store_true",
                         help="Opt out of the gap-fill scope gate (local demo testing only).")
+    parser.add_argument("--scope-manifest", dest="scope_manifest", default="",
+                        help="Path to a compiled_scope.json manifest (v2.0.7): the "
+                             "explicit scope authority, forwarded to recon_engine.sh "
+                             "and exported as RHODAWK_SCOPE_MANIFEST for the scanner "
+                             "children. Missing/tampered authority fails closed "
+                             "immediately — it never falls back to auto-match.")
 
 
 def _scope_flag_args(args) -> list[str]:
@@ -745,6 +751,38 @@ def _js_crawl_args(args) -> list[str]:
     return ["--js-crawl"] if getattr(args, "js_crawl", False) else []
 
 
+def _resolve_scope_manifest_for(args, target) -> "tuple[str, str]":
+    """Resolve the compiled scope manifest for recon/hunt (v2.0.7 P0).
+
+    Uses the shared deterministic resolver in tools/scope_checker.py:
+      (a) explicit --scope-manifest (missing/tampered -> fail closed),
+      (b) $RHODAWK_SCOPE_MANIFEST (missing/tampered -> fail closed),
+      (c) target-derived <RHODAWK_HOME>/recon/<dir>/scope/compiled_scope.json,
+      (d) unique program-handle auto-match (prefers the primary copy over
+          the mirror; ambiguity -> fail closed with an actionable message).
+
+    Returns (manifest_path_or_"", block_message_or_""). A non-empty block
+    message means the caller must abort BEFORE spawning anything — this is
+    the fail-closed contract, never a fallback trigger.
+    """
+    explicit = (getattr(args, "scope_manifest", "") or "").strip()
+    try:
+        try:
+            from rhodawk.tools.scope_checker import (
+                resolve_scope_manifest, ScopeManifestResolutionError)
+        except ImportError:  # flat / script execution layout
+            tools_dir = Path(__file__).resolve().parent / "tools"
+            if str(tools_dir) not in sys.path:
+                sys.path.insert(0, str(tools_dir))
+            from scope_checker import (
+                resolve_scope_manifest, ScopeManifestResolutionError)
+        path, _note = resolve_scope_manifest(
+            target, explicit_manifest=explicit or None)
+    except ScopeManifestResolutionError as exc:
+        return "", str(exc)
+    return (str(path) if path else ""), ""
+
+
 def cmd_recon(args):
     """Run recon pipeline then AI surface analysis."""
     from tools.target_normalize import recon_dirname
@@ -764,6 +802,16 @@ def cmd_recon(args):
     recon_dir = RECON / host
     header(f"Recon: {host}")
 
+    # v2.0.7 P0: resolve the compiled scope manifest (explicit flag, env var,
+    # target-derived path, or unique program-handle auto-match). A missing or
+    # tampered explicit/env authority fails closed HERE — exit 3 before any
+    # spawn, never a silent fallback to a weaker scope source.
+    manifest_path, manifest_block = _resolve_scope_manifest_for(args, target)
+    if manifest_block:
+        err(f"SCOPE BLOCK: {manifest_block}")
+        sys.exit(3)
+    manifest_argv = ["--scope-manifest", manifest_path] if manifest_path else []
+
     script = TOOLS / "recon_engine.sh"
     if script.exists():
         info("Running recon pipeline...")
@@ -775,10 +823,12 @@ def cmd_recon(args):
         # full_env=True + redaction: vault/platform/LLM secrets never reach
         # scanner subprocesses (mission fix 4); RECON_OUT_DIR still pinned.
         child_env = safe_scanner_env({"RECON_OUT_DIR": str(recon_dir)})
+        if manifest_path:
+            child_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path
         if not getattr(args, "no_scope_check", False):
             child_env["SCOPE_ENFORCED"] = "1"
         success, output = _run_shell(["bash", str(script), target, *_scope_flag_args(args),
-                                      *_js_crawl_args(args)],
+                                      *manifest_argv, *_js_crawl_args(args)],
                                      env=child_env, full_env=True)
         if "SCOPE BLOCK" in output:
             # Live-run fix: the pre-flight scope gate fired — 0 packets sent,
@@ -814,6 +864,32 @@ def cmd_hunt(args):
 
     recon_dir = RECON / host
 
+    # v2.0.7 P0: resolve the scope manifest exactly like cmd_recon so the
+    # whole hunt (recon engine, vuln scanner, quick pipeline) enforces the
+    # same authority. Fail closed on missing/tampered explicit or env
+    # authority before anything spawns.
+    manifest_path, manifest_block = _resolve_scope_manifest_for(args, target)
+    if manifest_block:
+        err(f"SCOPE BLOCK: {manifest_block}")
+        sys.exit(3)
+    manifest_argv = ["--scope-manifest", manifest_path] if manifest_path else []
+
+    # v2.0.7 (§7): `--quick` was accepted by argparse but silently dropped —
+    # quick mode is defined by tools/hunt.py (fewer checks in run_recon and
+    # run_vuln_scan). Delegate the pipeline to hunt.py so the flag actually
+    # reaches it; the resolved manifest travels in the child env so hunt.py's
+    # own spawns enforce the same scope authority.
+    if getattr(args, "quick", False):
+        hunt_script = TOOLS / "hunt.py"
+        if hunt_script.exists():
+            info("Quick mode: delegating pipeline to tools/hunt.py --quick")
+            quick_env = safe_scanner_env(
+                {"RHODAWK_SCOPE_MANIFEST": manifest_path}
+                if manifest_path else None)
+            _run_shell([sys.executable, str(hunt_script), "--target", target,
+                        "--quick"], env=quick_env, full_env=True)
+            return
+
     # Run recon
     script = TOOLS / "recon_engine.sh"
     if script.exists():
@@ -822,11 +898,13 @@ def cmd_hunt(args):
         # full_env=True + redaction: vault/platform/LLM secrets never reach
         # scanner subprocesses (mission fix 4); RECON_OUT_DIR still pinned.
         child_env = safe_scanner_env({"RECON_OUT_DIR": str(recon_dir)})
+        if manifest_path:
+            child_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path
         if not getattr(args, "no_scope_check", False):
             child_env["SCOPE_ENFORCED"] = "1"
         _rc_success, _rc_output = _run_shell(
             ["bash", str(script), target, *_scope_flag_args(args),
-             *_js_crawl_args(args)],
+             *manifest_argv, *_js_crawl_args(args)],
             env=child_env, full_env=True)
         if "SCOPE BLOCK" in _rc_output:
             # Live-run fix: never let the hunt continue (the vuln scanner
@@ -851,6 +929,8 @@ def cmd_hunt(args):
         vuln_env = safe_scanner_env(
             {"RHODAWK_SCOPE_UNSAFE": "1"}
             if getattr(args, "no_scope_check", False) else None)
+        if manifest_path:
+            vuln_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path
         _run_shell(["bash", str(vuln_script), str(recon_dir)],
                    env=vuln_env, full_env=True)
 

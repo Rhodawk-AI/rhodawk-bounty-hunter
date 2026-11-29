@@ -276,6 +276,7 @@ BREW_TOOLS=(
     "subfinder"
     "httpx"
     "nuclei"
+    "katana"
     "ffuf"
     "amass"
 )
@@ -328,10 +329,11 @@ else
             "github.com/projectdiscovery/subfinder/v2/cmd/subfinder"
             "github.com/projectdiscovery/httpx/cmd/httpx"
             "github.com/projectdiscovery/nuclei/v2/cmd/nuclei"
+            "github.com/projectdiscovery/katana/cmd/katana"
             "github.com/ffuf/ffuf/v2"
             "github.com/owasp-amass/amass/v4/cmd/amass"
         )
-        GO_FALLBACK_NAMES=(subfinder httpx nuclei ffuf amass)
+        GO_FALLBACK_NAMES=(subfinder httpx nuclei katana ffuf amass)
         for i in "${!GO_FALLBACK_TOOLS[@]}"; do
             tool_name="${GO_FALLBACK_NAMES[$i]}"
             if command -v "$tool_name" &>/dev/null; then

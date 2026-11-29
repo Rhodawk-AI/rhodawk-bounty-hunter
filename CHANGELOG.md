@@ -3,6 +3,64 @@
 All notable changes to RhodawkAI Bounty Hunter are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [2.0.7] — 2026-11-29
+
+Fixes the scope-compile → recon → vuln-scanner manifest handoff (P0) plus the
+wiring and doc-accuracy findings from the independent teardown (§4, §6, §7,
+§8, §10). No fail-closed security gate is weakened; `contracts/scope.py`
+schema fields and `.github/workflows/*` are untouched.
+
+### Fixed
+
+- **Scope-compile → recon → vuln_scanner manifest handoff (P0)**: a new
+  shared resolver `resolve_scope_manifest()` in `tools/scope_checker.py`
+  (CLI: `--resolve-manifest <target>`) gives every entrypoint one
+  deterministic precedence — explicit `--scope-manifest`, then
+  `$RHODAWK_SCOPE_MANIFEST` (both fail closed when missing/tampered, never
+  falling back), then the target-derived path, then a unique
+  program-handle auto-match under `$RHODAWK_HOME` (tampered candidates
+  ignored unless they are the only match; ambiguity fails closed naming the
+  matching handles; duplicates deduplicated by `manifest_sha256`, preferring
+  the primary `recon/<handle>/scope` copy over the mirror).
+  `rhodawk scope-compile acme` → `rhodawk recon acme.example` now works out
+  of the box. `rhodawk recon` / `rhodawk hunt` gained `--scope-manifest`
+  and forward the resolved path via argv plus `RHODAWK_SCOPE_MANIFEST` in
+  the child env; `recon_engine.sh` honors the env var and the resolver
+  fallback; `_scope_gate.sh` (all 10 scanners incl. `vuln_scanner.sh`) uses
+  the same resolver; `hook_scope_guard.py` honors handle-to-target
+  auto-matching under the data home (target-derived path only authoritative
+  while it exists; >1 manifests disambiguated by unique hash-verified
+  target membership; ambiguity still blocks; `Path.cwd()` is never a
+  trust root outside the data home).
+- **`/recon` command path** (`commands/recon.md`): the installed CLI
+  (`rhodawk recon ...`) is the primary invocation; the direct-script
+  fallback resolves the engine through the installed package (works outside
+  repo checkouts). Output-path claims now match what `recon_engine.sh`
+  actually writes (`urls/api_endpoints.txt`, `nuclei/findings.jsonl`,
+  `recon_truth.json`, `delta.json`) and phantom tool steps were removed.
+- **`katana` install** (`install_tools.sh`): added to the Homebrew list and
+  the no-brew `go install` fallback, matching the engine's Phase 4 crawler
+  and the `/recon` doc.
+- **`rhodawk hunt --quick`** (`engine.py`): the flag was accepted by
+  argparse but never forwarded; `cmd_hunt()` now delegates the pipeline to
+  `tools/hunt.py --quick` (with the resolved manifest in the child env) so
+  quick mode actually engages.
+- **Scanner-env redaction** (`tools/credentials.py`): the stripped-secret
+  set now covers common developer/VCS/cloud/registry tokens —
+  `GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_PAT`, `AWS_ACCESS_KEY_ID`,
+  `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `NPM_TOKEN`,
+  `PYPI_API_TOKEN`, `TWINE_PASSWORD` — while keeping the recon-provider
+  allowlist (`PDCP_API_KEY`, `CHAOS_API_KEY`) and `RHODAWK_AUTH_*` intact.
+- **Doc & prompt truthfulness**: `README.md` limitation lines updated to
+  current behavior (manifest-less shell gate fails closed with `exit 3`
+  unless `RHODAWK_SCOPE_UNSAFE=1`; unscoped non-loopback `curl`/`wget`
+  blocked unless `RHODAWK_HOOK_ALLOW_UNSCOPED_FETCH=1`; the `PreToolUse`
+  hook described as a command-level guardrail, not a network boundary;
+  `safe_scanner_env()` coverage stated). `rhodawk/prompts/kernel.md`
+  header now says honestly that it is the shared prompt specification
+  referenced by the coding-agent harnesses rather than claiming every
+  Python runtime loads it dynamically.
+
 ## [2.0.6] — 2026-11-29
 
 Closes the final blind-audit findings (B-1, B-3, B-7, B-9, B-10, B-14) on

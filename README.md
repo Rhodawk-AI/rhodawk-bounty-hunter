@@ -84,7 +84,7 @@ first hunt.
 | **7-Question Gate verdict** | Questions live in prompt text; code parses and persists the `VERDICT:` line — SUBMIT/CHAIN/DROP is the model's judgment, with the deterministic gates above as backstop |
 | **Data-plane isolation** | `<untrusted_target_data>` wrapping is declared in the agent prompts (`rhodawk/prompts/kernel.md`); it constrains the model's interpretation, not the kernel |
 | **Session scope reminders** | SessionStart/Stop hooks are echo-only reinforcement |
-| **Arbitrary Bash** | The `PreToolUse` hook classifies unknown commands as read-only — a bare `curl` to an out-of-scope host is **not** blocked by the hook |
+| **Arbitrary Bash beyond fetch/scanner shapes** | The `PreToolUse` hook is a command-level guardrail, not a network security boundary: it classifies command shapes (curl/wget fetches, direct scanner invocations, active recon tools) and blocks out-of-scope ones, but it cannot see inside obfuscated one-liners and it never inspects the traffic itself |
 
 ![Architecture](assets/architecture.png)
 
@@ -262,15 +262,20 @@ few caveats are structural.
 
 **Limitations:**
 
-- **Authorized targets only.** The scope gate is fail-closed when a manifest or
-  `--scope-domain` patterns are provided — but a manifest-less run leaves the
-  shell gate inactive by design, and IP/CIDR targets self-scope. **You are the
-  authorization layer of last resort.**
+- **Authorized targets only.** The scope gate is fail-closed: a manifest-less
+  `_scope_gate.sh` run blocks with `exit 3` before any probe (unless
+  `RHODAWK_SCOPE_UNSAFE=1` is set explicitly for authorized local testing), and
+  non-loopback `curl`/`wget` without a resolvable manifest are blocked by the
+  `PreToolUse` hook unless `RHODAWK_HOOK_ALLOW_UNSCOPED_FETCH=1`. IP/CIDR
+  targets self-scope. **You are the authorization layer of last resort.**
 - **Scope manifests are tamper-evident, not signed.** The SHA-256 detects
   modification, not authorship: whoever can write `compiled_scope.json` (a
   0700/0600 home) can authorize that scope. Protect your `RHODAWK_HOME`.
-- **The `PreToolUse` hook does not cover arbitrary Bash.** Unknown commands
-  (e.g. a raw `curl`) pass the hook; only the bundled scripts/CLI paths are gated.
+- **The `PreToolUse` hook is a command-level guardrail, not a network
+  security boundary.** It fails closed on out-of-scope/unscoped `curl`/`wget`
+  targets and direct scanner invocations, and blocks active recon/hunt tools
+  without a verified manifest — but it classifies command text; obfuscated
+  equivalents may evade classification. It does not inspect packets.
 - **HTTP guard caveats (both editions):** no scheme allowlist (`file://`), no
   port allowlist, and a DNS-rebinding TOCTOU window in the shared HTTP guard;
   the fuzzer's target check is pre-flight, not a connection pin.
@@ -280,9 +285,12 @@ few caveats are structural.
 - **7-Question Gate verdicts are model-judged** (SUBMIT/CHAIN/DROP); the
   deterministic kill/chain/identity/evidence gates in `validate_core.py` are
   the backstop. Never submit without reading the evidence yourself.
-- **Secrets reach scanner child processes** (vault-exported env vars); only the
-  exploit-exec path runs with a stripped env allowlist. Assume any subprocess
-  can see vault-exported variables.
+- **Secret stripping is allowlist-shaped, not absolute.** The main scanner
+  spawns (`rhodawk recon` / `rhodawk hunt` children) run through
+  `safe_scanner_env()`, which strips known vault, LLM, VCS and cloud tokens
+  (GitHub/AWS/npm/PyPI credentials included); the exploit-exec path runs with a
+  stricter env allowlist. Tools you launch yourself outside those entrypoints
+  still see your full interactive environment.
 - **Platform coverage:** scope compilation is HackerOne-only today;
   Bugcrowd/Intigriti/YesWeHack are vault-only. No official Docker image.
 - **Benchmarks are environment-specific** (5 authorized vulnweb/scanme domains,
