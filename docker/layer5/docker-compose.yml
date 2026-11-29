@@ -1,0 +1,142 @@
+# docker-compose.yml — Layer 5 air-gapped enclave topology.
+#
+#   pentest_net (internal: true)  ← rhodawk-runner ONLY (no egress route)
+#                                 ← scope-proxy (dual-homed, static IP)
+#   egress_net                    ← scope-proxy ONLY (the lone gateway)
+#
+# ALL parameters come from the environment (see .env.example); nothing is
+# hardcoded — subnets, IPs, ports, host paths and the manifest all flow in
+# via ${...} interpolation set by rhodawk/proxy/enclave.py.
+#
+# UID mapping (bind-mount writability WITHOUT ever running as root and
+# WITHOUT chmod 777): enclave.py exports
+#   RHODAWK_PROXY_USER  — uid:gid the PEP container runs as
+#                         (root host: fixed 10001:10001 + chown'ed data
+#                          dirs; non-root host: the invoking uid:gid)
+#   RHODAWK_RUNNER_USER — uid:gid the runner container runs as
+#                         (root host: fixed 10002:10002; non-root: uid:gid)
+#
+# Validate: docker compose -f docker/layer5/docker-compose.yml config -q
+name: ${RHODAWK_ENCLAVE_PROJECT:-rhodawk-layer5}
+
+networks:
+  pentest_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        # 10.208.0.0/24 sits OUTSIDE Docker's default auto-IPAM address pool
+        # (172.17.0.0/16 .. 172.31.0.0/16): on hosts that already run many
+        # Docker networks the old 172.28.0.0/16 default collided with
+        # existing pools ("invalid pool request: Pool overlaps with other
+        # one on this address space"). Still 100% configurable via
+        # $RHODAWK_PROXY_SUBNET / $RHODAWK_PROXY_IP / --subnet.
+        - subnet: ${RHODAWK_PROXY_SUBNET:-10.208.0.0/24}
+  egress_net:
+    driver: bridge
+
+services:
+  scope-proxy:
+    build:
+      context: ${RHODAWK_BUILD_CONTEXT:-../..}
+      dockerfile: docker/layer5/Dockerfile.proxy
+    image: ${RHODAWK_PROXY_IMAGE:-rhodawk-layer5-scope-proxy:latest}
+    container_name: ${RHODAWK_ENCLAVE_PROJECT:-rhodawk-layer5}-scope-proxy
+    user: "${RHODAWK_PROXY_USER:-10001:10001}"
+    environment:
+      HOME: "/tmp"
+      RHODAWK_PROXY_PORT: "${RHODAWK_PROXY_PORT:-8080}"
+      RHODAWK_PROXY_BIND_HOST: "0.0.0.0"
+      RHODAWK_SCOPE_MANIFEST: "/etc/rhodawk/compiled_scope.json"
+      RHODAWK_PROXY_POLICY_FILE: ""
+      RHODAWK_PROXY_POLICY_DIR: "/etc/rhodawk/policy"
+      RHODAWK_PROXY_AUDIT_LOG: "/var/log/rhodawk-proxy/audit_chain.jsonl"
+      RHODAWK_PROXY_CA_DIR: "/var/lib/rhodawk-proxy/ca"
+      RHODAWK_PROXY_CA_PUB_DIR: "/var/lib/rhodawk-proxy/ca-pub"
+      RHODAWK_PROXY_DNS_TIMEOUT: "${RHODAWK_PROXY_DNS_TIMEOUT:-2.0}"
+      RHODAWK_PROXY_MAX_CNAME_HOPS: "${RHODAWK_PROXY_MAX_CNAME_HOPS:-8}"
+    volumes:
+      # Scope authority (SHA-256 verified by the addon at boot — fail-closed).
+      - ${RHODAWK_SCOPE_MANIFEST}:/etc/rhodawk/compiled_scope.json:ro
+      # Optional policy overlay: mounted :ro when provided, else an empty
+      # dir (enclave.py always stages it; the addon reads overlay.json from
+      # inside when present).
+      - ${RHODAWK_PROXY_POLICY_MOUNT:-/tmp/rhodawk-empty-policy}:/etc/rhodawk/policy:ro
+      # Private CA key material — readable ONLY by the PEP container.
+      - ${RHODAWK_PROXY_CA_PRIV_DIR}:/var/lib/rhodawk-proxy/ca:rw
+      # Public-cert export dir — the ONLY CA material the runner ever sees.
+      - ${RHODAWK_PROXY_CA_PUB_DIR}:/var/lib/rhodawk-proxy/ca-pub:rw
+      # Tamper-evident audit chain (hash-chained JSONL, 0600).
+      - ${RHODAWK_PROXY_AUDIT_DIR}:/var/log/rhodawk-proxy:rw
+    networks:
+      pentest_net:
+        ipv4_address: ${RHODAWK_PROXY_IP:-10.208.0.2}
+      egress_net: {}
+    expose:
+      - "${RHODAWK_PROXY_PORT:-8080}"
+    # Fail-closed health gate: Healthy ONLY when (1) the proxy TCP port is
+    # listening, (2) the PUBLIC CA cert exists and is non-empty, AND (3) the
+    # hash-chained audit ledger exists and is non-empty — i.e. the
+    # ScopeEnforcementAddon actually initialized and flushed its BOOT entry
+    # (a bare mitmdump running without the enforcement addon must never
+    # pass). Any socket/OSError or zero-byte file exits non-zero.
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import socket,sys,os; s=socket.create_connection(('127.0.0.1', int(os.environ.get('RHODAWK_PROXY_PORT','8080'))), timeout=3); s.close(); pub=os.environ.get('RHODAWK_PROXY_CA_PUB_DIR','/var/lib/rhodawk-proxy/ca-pub')+'/mitmproxy-ca-cert.pem'; audit=os.environ.get('RHODAWK_PROXY_AUDIT_LOG','/var/log/rhodawk-proxy/audit_chain.jsonl'); sys.exit(0 if (os.path.isfile(pub) and os.path.getsize(pub)>0 and os.path.isfile(audit) and os.path.getsize(audit)>0) else 1)"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    restart: "no"
+
+  rhodawk-runner:
+    build:
+      context: ${RHODAWK_BUILD_CONTEXT:-../..}
+      dockerfile: docker/layer5/Dockerfile.runner
+    image: ${RHODAWK_RUNNER_IMAGE:-rhodawk-layer5-runner:latest}
+    container_name: ${RHODAWK_ENCLAVE_PROJECT:-rhodawk-layer5}-runner
+    user: "${RHODAWK_RUNNER_USER:-10002:10002}"
+    # `docker compose exec` does NOT run ENTRYPOINT, so every proxy/CA env
+    # var is set HERE (live-Docker Fix 1): every `rhodawk proxy exec -- <cmd>`
+    # inherits them automatically. All values derive from the same
+    # $RHODAWK_PROXY_IP / $RHODAWK_PROXY_PORT knobs as scope-proxy above.
+    init: true
+    command: ["sleep", "infinity"]
+    environment:
+      HOME: "/home/hunter"
+      RHODAWK_PROXY_IP: "${RHODAWK_PROXY_IP:-10.208.0.2}"
+      RHODAWK_PROXY_PORT: "${RHODAWK_PROXY_PORT:-8080}"
+      RHODAWK_PROXY_CA_PUB_DIR: "/etc/rhodawk/ca"
+      RHODAWK_SCOPE_MANIFEST: "/etc/rhodawk/compiled_scope.json"
+      RHODAWK_HOME: "/home/hunter/.rhodawk"
+      HTTP_PROXY: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:${RHODAWK_PROXY_PORT:-8080}"
+      HTTPS_PROXY: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:${RHODAWK_PROXY_PORT:-8080}"
+      ALL_PROXY: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:${RHODAWK_PROXY_PORT:-8080}"
+      http_proxy: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:${RHODAWK_PROXY_PORT:-8080}"
+      https_proxy: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:${RHODAWK_PROXY_PORT:-8080}"
+      all_proxy: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:${RHODAWK_PROXY_PORT:-8080}"
+      NO_PROXY: "localhost,127.0.0.1,${RHODAWK_PROXY_IP:-10.208.0.2}"
+      no_proxy: "localhost,127.0.0.1,${RHODAWK_PROXY_IP:-10.208.0.2}"
+      SSL_CERT_FILE: "/etc/rhodawk/ca/mitmproxy-ca-cert.pem"
+      REQUESTS_CA_BUNDLE: "/etc/rhodawk/ca/mitmproxy-ca-cert.pem"
+      CURL_CA_BUNDLE: "/etc/rhodawk/ca/mitmproxy-ca-cert.pem"
+      NODE_EXTRA_CA_CERTS: "/etc/rhodawk/ca/mitmproxy-ca-cert.pem"
+    depends_on:
+      scope-proxy:
+        condition: service_healthy
+    volumes:
+      # PUBLIC CA cert ONLY, read-only — the runner can NEVER forge certs
+      # (the private CA key is never mounted here).
+      - ${RHODAWK_PROXY_CA_PUB_DIR}:/etc/rhodawk/ca:ro
+      # Isolated recon/findings output — NEVER the proxy's audit chain or
+      # private CA material.
+      - ${RHODAWK_RUNNER_DATA_DIR}:/home/hunter/.rhodawk:rw
+      # The same verified scope authority, read-only.
+      - ${RHODAWK_SCOPE_MANIFEST}:/etc/rhodawk/compiled_scope.json:ro
+    networks:
+      - pentest_net          # ONLY this network: zero direct internet gateway
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: "no"

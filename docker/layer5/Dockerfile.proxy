@@ -1,0 +1,45 @@
+# Dockerfile.proxy — Layer 5 air-gapped Policy Enforcement Point (PEP).
+#
+# Runs mitmdump as non-root `pep`, with the scope-enforcement addon as the
+# ONLY egress decision-maker. Every knob is environment-driven (zero
+# hardcoded paths, handles, subnets or brands):
+#   RHODAWK_PROXY_PORT          (default 8080)
+#   RHODAWK_PROXY_CA_DIR        (default /var/lib/rhodawk-proxy/ca)
+#   RHODAWK_PROXY_CA_PUB_DIR    (default /var/lib/rhodawk-proxy/ca-pub)
+#
+# Build context MUST be the repository root:
+#   docker build -f docker/layer5/Dockerfile.proxy .
+FROM python:3.12-slim
+
+ARG PEP_UID=10001
+ENV RHODAWK_PROXY_PORT=8080 \
+    RHODAWK_PROXY_CA_DIR=/var/lib/rhodawk-proxy/ca \
+    RHODAWK_PROXY_CA_PUB_DIR=/var/lib/rhodawk-proxy/ca-pub
+
+RUN groupadd -g "${PEP_UID}" pep && \
+    useradd -m -u "${PEP_UID}" -g pep -s /usr/sbin/nologin pep && \
+    mkdir -p /app /var/lib/rhodawk-proxy/ca /var/lib/rhodawk-proxy/ca-pub && \
+    chown -R pep:pep /app /var/lib/rhodawk-proxy
+
+WORKDIR /app
+
+# Install the package WITH the proxy extra (mitmproxy + dnspython). The
+# [proxy] extra keeps core `pipx install rhodawk-bounty-hunter` lightweight;
+# only this image pays for it.
+COPY pyproject.toml README.md LICENSE NOTICE MANIFEST.in /app/build-src/
+COPY rhodawk /app/build-src/rhodawk
+RUN python -m pip install --no-cache-dir '/app/build-src[proxy]' && \
+    rm -rf /app/build-src
+
+COPY docker/layer5/entrypoint-proxy.sh /usr/local/bin/entrypoint-proxy.sh
+RUN chmod 0755 /usr/local/bin/entrypoint-proxy.sh && \
+    chmod 0750 /var/lib/rhodawk-proxy/ca && \
+    chmod 0755 /var/lib/rhodawk-proxy/ca-pub
+
+# mitmdump generates the CA on first boot into $RHODAWK_PROXY_CA_DIR
+# (private key 0600, owned by pep). entrypoint-proxy.sh exports ONLY the
+# public cert (0644) into $RHODAWK_PROXY_CA_PUB_DIR — the runner mounts
+# ca-pub read-only and NEVER sees the private key.
+USER pep
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/entrypoint-proxy.sh"]

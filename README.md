@@ -73,6 +73,7 @@ first hunt.
 | **Tool-call hooks** | Deterministic `PreToolUse` scope guard (`SCOPE_HOOK_BLOCK`) wired through `hooks/hooks.json` — unparseable input or missing/tampered manifest blocks |
 | **SSRF / hop-0** | `initial_host_blocked` gates verifier fetches, PoC capture and the fuzzer before any socket or browser launch (metadata/private/loopback always blocked) |
 | **CDN quarantine** | Pre-probe dnsx 3rd-party SaaS CNAME quarantine drops `*.zendesk.com`-style edge hosts before any packet leaves |
+| **Layer 5 egress PEP** | `rhodawk.proxy` 9-gate policy engine: every outbound request/CONNECT/redirect authorized against the SHA-256-verified manifest + `ProxyPolicyOverlay`; DNS-rebinding-resistant CNAME/IP gate with IP pinning; hash-chained audit ledger; 100-vector zero-leakage harness (`rhodawk proxy chaos-test`) |
 | **Credential vault** | `chmod 600 ~/.rhodawk/.env` (directory `0700`), atomic writes, one-time migration from the pre-2.0 data home |
 | **Report gate** | Report-ready requires verifier-confirmed status **and** linked evidence **and** enforced scope |
 | **Data home** | All runtime artifacts live under `$RHODAWK_HOME` (default `~/.rhodawk`) — never the package install tree |
@@ -87,6 +88,60 @@ first hunt.
 | **Arbitrary Bash beyond fetch/scanner shapes** | The `PreToolUse` hook is a command-level guardrail, not a network security boundary: it classifies command shapes (curl/wget fetches, direct scanner invocations, active recon tools) and blocks out-of-scope ones, but it cannot see inside obfuscated one-liners and it never inspects the traffic itself |
 
 ![Architecture](assets/architecture.png)
+
+## 🧱 Layer 5 — Air-Gapped Scope Enforcement Proxy (v2.1.0)
+
+Layers 1–4 are **process guardrails** on your machine: they gate what the
+tooling *tries to do*, but a misbehaving subprocess with raw sockets can
+still touch the network directly. **Layer 5 is different: it is a network
+containment boundary.** `rhodawk recon|hunt --sandbox` runs the whole
+pipeline inside a Docker enclave whose `rhodawk-runner` container has **zero
+direct internet** (`pentest_net` is `internal: true`); every byte of egress
+crosses a Policy Enforcement Point (`scope-proxy`, a mitmproxy addon) that
+re-authorizes each request/CONNECT/redirect against your SHA-256-verified
+scope manifest plus an optional `ProxyPolicyOverlay` JSON — DNS/CNAME/IP
+classification with IP pinning (DNS-rebinding TOCTOU elimination), L7 path
+and destructive-verb firewalls, per-host token-bucket rate limiting,
+mandatory-header stamping, and a tamper-evident hash-chained audit ledger
+(`rhodawk proxy verify-audit` proves no entry was edited after the fact).
+
+Be honest with yourself about the two containment tiers: **Layer 5
+(enclave) is network containment** — even `curl --noproxy '*'` or
+`node -e "fetch(...)"` cannot leave the sandbox; **the local PEP
+(`rhodawk proxy start`) is a policy check on traffic that voluntarily
+crosses it** — a hostile process that bypasses the proxy env vars is not
+contained by it. For untrusted prompt-injection conditions, use
+`--sandbox`.
+
+```bash
+pipx install 'rhodawk-bounty-hunter[proxy]'   # mitmproxy + dnspython (PEP only)
+
+# One-shot sandboxed hunt (up -> run -> audit-verify -> down):
+rhodawk recon target.com --sandbox
+rhodawk hunt target.com --sandbox            # or export RHODAWK_SANDBOX=1
+
+# Or drive the enclave manually (no docker compose plumbing):
+rhodawk proxy up   --scope acme --build      # scope = handle or manifest path
+rhodawk proxy exec --scope acme -- curl -s https://in-scope-host/
+rhodawk proxy status; rhodawk proxy down --scope acme
+
+# Local-only PEP (no Docker) — points tools at http://127.0.0.1:8080:
+rhodawk proxy start --scope acme --listen 127.0.0.1:8080
+rhodawk recon target.com --proxy http://127.0.0.1:8080
+
+# Prove containment:
+rhodawk proxy chaos-test --mode hermetic     # 100 hostile vectors, offline, <1s
+rhodawk proxy verify-audit ~/.rhodawk/proxy/acme/audit/audit_chain.jsonl
+
+# Full VPS receipt (tcpdump + enclave + audit chain):
+sudo ./scripts/verify_layer5_zero_leakage.sh
+```
+
+Everything is parameterized (`$RHODAWK_PROXY_SUBNET`, `$RHODAWK_PROXY_IP`,
+`$RHODAWK_PROXY_PORT`, `$RHODAWK_PROXY_POLICY_FILE`, …) — no hardcoded
+targets, subnets or paths; fixtures use RFC 2606/5737 documentation names
+only. See `docker/layer5/.env.example` and
+`rhodawk/proxy/chaos_egress_test.py --help`.
 
 ## 🚀 Install
 
