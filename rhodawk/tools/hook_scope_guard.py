@@ -450,13 +450,24 @@ def resolve_manifest(explicit, tool_input, command, env) -> tuple:
     if not target and command:
         target = _extract_target(command)
     target = _normalize_target(target)
+    derived_missing = None
     if target:
         # B-4: anchored to the data home — the old CWD-relative
         # `recon/<target>/scope/compiled_scope.json` let a planted
         # self-consistent manifest in an arbitrary working directory
         # self-authorize any active tool.
         derived = _data_home() / "recon" / target / MANIFEST_REL
-        return str(derived), None, f"target-derived ({target}, data home)"
+        if derived.is_file():
+            return str(derived), None, f"target-derived ({target}, data home)"
+        # v2.0.7: the target-derived path is authoritative only while it
+        # exists. A manifest compiled under a DIFFERENT program handle
+        # (`scope-compile acme` vs target acme.example) lives elsewhere, so
+        # fall through to the data-home auto-match below instead of
+        # returning a guaranteed-missing path. Every auto-match candidate
+        # stays hash-verified AND target-membership-checked, so this never
+        # widens what the hook allows — it only unblocks the exact manifest
+        # the operator compiled for this target.
+        derived_missing = derived
     # 6. exactly one manifest under recon/ — anchored to the data home
     # (B-4); a CWD outside the data home is never trusted as a glob root.
     base_roots = [_data_home()]
@@ -481,9 +492,46 @@ def resolve_manifest(explicit, tool_input, command, env) -> tuple:
     if len(matches) == 1:
         return matches[0], None, "auto-detected single manifest"
     if len(matches) > 1:
+        # v2.0.7: handle→target auto-match — several programs may live under
+        # recon/ at once. When exactly ONE hash-verified manifest actually
+        # covers the requested target, honoring it is unambiguous and
+        # strictly more precise than blocking; identical copies (same
+        # manifest_sha256, e.g. primary + mirror) count once. Any remaining
+        # ambiguity still blocks.
+        if target:
+            checker_cls = _load_scope_checker()
+            contract = _load_contract()
+            if checker_cls is not None and contract is not None:
+                in_scope = []
+                seen_sha = set()
+                for found in matches:
+                    try:
+                        manifest = contract.load(str(found),
+                                                 require_valid_hash=True)
+                    except Exception:  # noqa: BLE001 — tampered/unreadable: skip
+                        continue
+                    try:
+                        checker = checker_cls.from_manifest(manifest)
+                    except ValueError:
+                        continue
+                    if not checker.is_in_scope(target):
+                        continue
+                    sha = str(getattr(manifest, "manifest_sha256", "") or "")
+                    if sha and sha in seen_sha:
+                        continue
+                    seen_sha.add(sha)
+                    in_scope.append(found)
+                if len(in_scope) == 1:
+                    return in_scope[0], None, (
+                        f"auto-matched target manifest ({target}, data home)")
         return None, (
             f"{len(matches)} manifests under recon/*/scope/ -- pass one "
             "explicitly (--scope-manifest <path>)"), "glob"
+    if derived_missing is not None:
+        return None, (
+            f"no manifest at the target-derived data home path "
+            f"({derived_missing}) and no unique in-scope manifest under "
+            f"recon/*/scope/"), f"target-derived ({target}, data home)"
     return None, None, "none"
 
 

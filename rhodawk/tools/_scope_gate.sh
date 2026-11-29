@@ -10,7 +10,13 @@
 #         1. $RHODAWK_SCOPE_MANIFEST (explicit — wins over everything);
 #         2. <recon_dir>/scope/compiled_scope.json (session artifact);
 #         3. ${RHODAWK_HOME:-~/.rhodawk}/recon/<target>/scope/compiled_scope.json
-#            (target-derived default, same keying as rtw_adapter.manifest_path).
+#            (target-derived default, same keying as rtw_adapter.manifest_path);
+#         4. v2.0.7: the shared Python resolver
+#            (scope_checker.py --resolve-manifest <target>) — auto-matches the
+#            UNIQUE compiled manifest covering the target under
+#            ${RHODAWK_HOME:-~/.rhodawk}, so `scope-compile <handle>` +
+#            `<scanner> <recon_dir_of_target>` works when handle != target.
+#            An ambiguous match (or only tampered candidates) FAILS CLOSED.
 #       No manifest resolvable -> FAIL CLOSED (returns 3; JSONL audit entry;
 #       0 probes). The operator must run `rhodawk scope-compile <handle>`,
 #       set RHODAWK_SCOPE_MANIFEST, or explicitly opt out for authorized
@@ -84,6 +90,31 @@ rhodawk_scope_gate_init() {
         if [ -n "$_key" ] && [ -f "${RHODAWK_HOME:-$HOME/.rhodawk}/recon/$_key/scope/compiled_scope.json" ]; then
             _SCOPE_GATE_MANIFEST="${RHODAWK_HOME:-$HOME/.rhodawk}/recon/$_key/scope/compiled_scope.json"
         fi
+    fi
+    if [ -z "$_SCOPE_GATE_MANIFEST" ] && [ -n "$_SCOPE_GATE_TARGET" ] \
+        && command -v python3 >/dev/null 2>&1; then
+        # v2.0.7 P0: same shared resolver recon_engine.sh uses — scope-compile
+        # keys manifests by program handle while scanners often only know the
+        # session target, so auto-match the unique manifest covering the
+        # target under $RHODAWK_HOME. Exit 0 = resolved; 2 = none (fall
+        # through to the fail-closed block below); 3 = ambiguous / only
+        # tampered candidates -> fail closed right here.
+        local _sg_err _sg_out _sg_rc
+        _sg_err="$(mktemp "${TMPDIR:-/tmp}/scope_gate_resolve.XXXXXX")"
+        _sg_out="$(python3 "$_SCOPE_GATE_DIR/scope_checker.py" \
+            --resolve-manifest "$_SCOPE_GATE_TARGET" 2>"$_sg_err")"
+        _sg_rc=$?
+        if [ "$_sg_rc" = "0" ] && [ -n "$_sg_out" ]; then
+            _SCOPE_GATE_MANIFEST="$(printf '%s\n' "$_sg_out" | head -n1)"
+        elif [ "$_sg_rc" = "3" ]; then
+            echo "[-] SCOPE BLOCK: scope manifest auto-match failed closed for '${_SCOPE_GATE_TARGET}' (ambiguous or tampered candidates)" >&2
+            sed 's/^/    /' "$_sg_err" >&2
+            _rhodawk_scope_audit_block "scope manifest auto-match ambiguous/tampered for '${_SCOPE_GATE_TARGET}' — pass RHODAWK_SCOPE_MANIFEST (fail-closed, 0 probes)"
+            rm -f "$_sg_err"
+            return 3
+        fi
+        rm -f "$_sg_err"
+        unset _sg_err _sg_out _sg_rc
     fi
 
     if [ -z "$_SCOPE_GATE_MANIFEST" ]; then
