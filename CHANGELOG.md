@@ -41,10 +41,37 @@ schema fields and `.github/workflows/*` are untouched.
 - **`katana` install** (`install_tools.sh`): added to the Homebrew list and
   the no-brew `go install` fallback, matching the engine's Phase 4 crawler
   and the `/recon` doc.
-- **`rhodawk hunt --quick`** (`engine.py`): the flag was accepted by
-  argparse but never forwarded; `cmd_hunt()` now delegates the pipeline to
-  `tools/hunt.py --quick` (with the resolved manifest in the child env) so
-  quick mode actually engages.
+- **`rhodawk hunt --quick` / `rhodawk recon --quick`** (`engine.py`, revised
+  after an external review of the first 2.0.7 candidate): `--quick` is now
+  forwarded as a plain argv flag to `recon_engine.sh` and `vuln_scanner.sh`,
+  which natively define quick mode (skip amass, shrink ffuf/dalfox budgets).
+  The first candidate delegated the whole pipeline to `tools/hunt.py --quick`
+  with only `--target`; that dropped `--scope-domain`, `--scope-exclude`,
+  `--no-scope-check` and `--js-crawl`, ran httpx WITH `-follow-redirects`
+  (an in-scope host could 302 the probe out of scope), skipped AI analysis,
+  and exited 0 even when the run had been scope-blocked. The forwarded-flag
+  design keeps the scope gates, the redirect suppression (`SCOPE_ENFORCED=1`)
+  and the AI phases on; a scope-blocked hunt now aborts with `exit 3` in BOTH
+  phases (the vuln-scan phase previously never checked the gate's verdict).
+  `rhodawk recon` also gained the previously missing `--quick` argparse flag
+  (the `/recon` doc advertised it; argparse exited 2 "unrecognized
+  arguments").
+- **Default Claude install links the `rhodawk` CLI** (`install.sh`): the CLI
+  symlink + PATH-check block moved into a shared `install_cli_commands()`
+  that every mode now calls — the default Claude install used to copy
+  skills/commands but never link `rhodawk`, so the documented primary
+  command was "command not found" for Claude-only users.
+- **`/recon` command path** (`commands/recon.md`): the installed CLI
+  (`rhodawk recon ...`) is the primary invocation; the direct-script
+  fallback resolves the engine through the installed package (works outside
+  repo checkouts) — preferring the managed-venv interpreter
+  (`${RHODAWK_HOME:-$HOME/.rhodawk}/venv/bin/python`) because the system
+  `python3` usually cannot import the private package. Runnable examples now
+  expand `${RHODAWK_HOME:-$HOME/.rhodawk}` instead of breaking to `/recon/...`
+  when `RHODAWK_HOME` is unset. Output-path claims now match what
+  `recon_engine.sh` actually writes (`urls/api_endpoints.txt`,
+  `nuclei/findings.jsonl`, `recon_truth.json`, `delta.json`) and phantom tool
+  steps were removed.
 - **Scanner-env redaction** (`tools/credentials.py`): the stripped-secret
   set now covers common developer/VCS/cloud/registry tokens —
   `GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_PAT`, `AWS_ACCESS_KEY_ID`,
@@ -56,8 +83,14 @@ schema fields and `.github/workflows/*` are untouched.
   unless `RHODAWK_SCOPE_UNSAFE=1`; unscoped non-loopback `curl`/`wget`
   blocked unless `RHODAWK_HOOK_ALLOW_UNSCOPED_FETCH=1`; the `PreToolUse`
   hook described as a command-level guardrail, not a network boundary;
-  `safe_scanner_env()` coverage stated). `rhodawk/prompts/kernel.md`
-  header now says honestly that it is the shared prompt specification
+  `safe_scanner_env()` coverage stated). Per the external review, the
+  limitations now name the hook's KNOWN classifier bypasses concretely
+  (scheme-less `curl`, `node -e fetch(...)`, write-a-script-then-run-it,
+  variable-built `curl` URLs, the agent setting its own unsafe-scope env
+  vars) and state plainly that the MCP policy accepts caller-supplied scope
+  with approval (audited, not independently verified). No path in this
+  release should be described as fully fail-closed. `rhodawk/prompts/kernel.md`
+  header says honestly that it is the shared prompt specification
   referenced by the coding-agent harnesses rather than claiming every
   Python runtime loads it dynamically.
 

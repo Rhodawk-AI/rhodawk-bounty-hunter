@@ -13,7 +13,11 @@ Covers the teardown defects fixed in this release:
    auto-resolves the ``acme`` manifest for ``acme.example`` (stubbed tools,
    0 real network calls). ``_scope_gate.sh`` / ``vuln_scanner.sh`` resolve
    the same manifest instead of exiting 3.
-2. ``cmd_hunt`` forwards ``--quick`` to ``tools/hunt.py``.
+2. ``--quick`` wiring (revised after review): ``cmd_hunt``/``cmd_recon``
+   forward ``--quick`` as an argv flag to ``recon_engine.sh`` /
+   ``vuln_scanner.sh`` — no ``tools/hunt.py`` delegation, no
+   ``-follow-redirects`` while scope enforcement is on, scope flags
+   preserved, and scope-blocked runs exit 3 (never 0).
 3. ``safe_scanner_env()`` strips GITHUB_TOKEN / GH_TOKEN /
    AWS_SECRET_ACCESS_KEY while preserving PDCP_API_KEY.
 4. ``install_tools.sh`` installs ``katana``.
@@ -358,7 +362,8 @@ class TestReconEngineHandoff:
 
 # ──────────────────────────────────────────────────────────────────────────────
 # 1c. engine.py CLI wiring — --scope-manifest on recon/hunt parses + fails
-#     closed on a broken authority; cmd_hunt forwards --quick to hunt.py
+#     closed on a broken authority; --quick forwards to the shell phases
+#     (no hunt.py delegation, no redirect-following, blocked => exit 3)
 # ──────────────────────────────────────────────────────────────────────────────
 
 class TestEngineCliScopeManifest:
@@ -386,6 +391,14 @@ class TestEngineCliScopeManifest:
 
 
 class TestCmdHuntQuickForward:
+    """`--quick` rides the normal phases as an argv flag to recon_engine.sh
+    and vuln_scanner.sh. The first 2.0.7 candidate delegated the whole
+    pipeline to tools/hunt.py --quick with only --target, which dropped
+    --scope-domain/--scope-exclude/--no-scope-check/--js-crawl, let httpx run
+    WITH -follow-redirects (an in-scope host could 302 the probe out of
+    scope), skipped AI analysis, and exited 0 on scope-blocked runs — every
+    one of those is a regression test now."""
+
     @staticmethod
     def _args(**kw):
         base = dict(target=TARGET, quick=False, no_scope_check=False,
@@ -394,61 +407,37 @@ class TestCmdHuntQuickForward:
         base.update(kw)
         return argparse.Namespace(**base)
 
-    def test_quick_delegates_to_hunt_py_with_manifest_env(self, tmp_path,
-                                                          monkeypatch):
-        from rhodawk import engine
-
+    @staticmethod
+    def _fake_tools(tmp_path):
         fake_tools = tmp_path / "fake-tools"
-        fake_tools.mkdir()
-        (fake_tools / "hunt.py").write_text("# pipeline entry point\n")
-        monkeypatch.setattr(engine, "TOOLS", fake_tools)
-
-        manifest_path, _ = save_program(tmp_path / "home", "acme")
-
-        spawns = []
-
-        def fake_run_shell(cmd, cwd=None, timeout=3600, env=None,
-                           full_env=False):
-            spawns.append({"cmd": cmd, "env": env})
-            return True, ""
-
-        monkeypatch.setattr(engine, "_run_shell", fake_run_shell)
-        monkeypatch.setattr(
-            engine, "_get_brain",
-            lambda: (_ for _ in ()).throw(
-                AssertionError("brain must not run in the quick path")))
-
-        engine.cmd_hunt(self._args(quick=True,
-                                   scope_manifest=str(manifest_path)))
-
-        assert len(spawns) == 1, "quick path must delegate exactly once"
-        cmd = spawns[0]["cmd"]
-        assert cmd[0] == sys.executable
-        assert str(fake_tools / "hunt.py") in cmd
-        assert "--target" in cmd and TARGET in cmd
-        assert cmd[-1] == "--quick", "--quick must reach hunt.py"
-        assert not any(str(ENGINE) in part for part in cmd), \
-            "quick path must not run recon_engine.sh directly"
-        env = spawns[0]["env"]
-        assert env["RHODAWK_SCOPE_MANIFEST"] == str(manifest_path)
-
-    def test_non_quick_path_does_not_spawn_hunt_py(self, tmp_path,
-                                                   monkeypatch):
-        from rhodawk import engine
-
-        fake_tools = tmp_path / "fake-tools"
-        fake_tools.mkdir()
+        fake_tools.mkdir(exist_ok=True)
         (fake_tools / "recon_engine.sh").write_text("#!/bin/bash\nexit 0\n")
-        monkeypatch.setattr(engine, "TOOLS", fake_tools)
+        (fake_tools / "vuln_scanner.sh").write_text("#!/bin/bash\nexit 0\n")
+        # hunt.py deliberately absent — no path may delegate to it anymore.
+        return fake_tools
 
-        manifest_path, _ = save_program(tmp_path / "home", "acme")
+    def _run_hunt(self, monkeypatch, tmp_path, *, quick, recon_output="",
+                  vuln_output="", **kw):
+        from rhodawk import engine
+
+        monkeypatch.setattr(engine, "TOOLS", self._fake_tools(tmp_path))
+        monkeypatch.setattr(engine, "RECON", tmp_path / "recon")
+        monkeypatch.setattr(engine, "FINDINGS", tmp_path / "findings")
+        (tmp_path / "recon" / TARGET).mkdir(parents=True, exist_ok=True)
+        home = tmp_path / "home"
+        monkeypatch.setenv("RHODAWK_HOME", str(home))
+
+        manifest_path, _ = save_program(home, "acme")
+        kw.setdefault("scope_manifest", str(manifest_path))
 
         spawns = []
 
         def fake_run_shell(cmd, cwd=None, timeout=3600, env=None,
                            full_env=False):
             spawns.append({"cmd": cmd, "env": env})
-            return True, ""
+            joined = " ".join(str(part) for part in cmd)
+            return True, (recon_output if "recon_engine.sh" in joined
+                          else vuln_output)
 
         monkeypatch.setattr(engine, "_run_shell", fake_run_shell)
 
@@ -461,14 +450,178 @@ class TestCmdHuntQuickForward:
 
         monkeypatch.setattr(engine, "_get_brain", lambda: _FakeBrain())
 
-        engine.cmd_hunt(self._args(quick=False,
-                                   scope_manifest=str(manifest_path)))
-        assert spawns, "non-quick path must run the recon engine"
-        cmd = spawns[0]["cmd"]
-        assert "--quick" not in cmd, "--quick must not leak into non-quick runs"
-        assert "--scope-manifest" in cmd
-        assert cmd[cmd.index("--scope-manifest") + 1] == str(manifest_path)
+        exc = None
+        try:
+            engine.cmd_hunt(self._args(quick=quick, **kw))
+        except SystemExit as _exc:
+            exc = _exc
+        return spawns, manifest_path, exc
+
+    def test_quick_forwards_to_both_shell_phases_not_hunt_py(self, tmp_path,
+                                                             monkeypatch):
+        spawns, manifest_path, exc = self._run_hunt(
+            monkeypatch, tmp_path, quick=True)
+        assert exc is None, "a manifest-scoped quick hunt must complete"
+        assert len(spawns) == 2, "recon + vuln phases, nothing else"
+        recon_cmd = spawns[0]["cmd"]
+        vuln_cmd = spawns[1]["cmd"]
+        assert "--quick" in recon_cmd, "--quick must reach recon_engine.sh"
+        assert "--quick" in vuln_cmd, "--quick must reach vuln_scanner.sh"
+        assert "--scope-manifest" in recon_cmd
+        assert (recon_cmd[recon_cmd.index("--scope-manifest") + 1]
+                == str(manifest_path))
+        for spawn in spawns:
+            assert not any("hunt.py" in str(part) for part in spawn["cmd"]), \
+                "the hunt.py delegation must be gone"
         assert spawns[0]["env"]["RHODAWK_SCOPE_MANIFEST"] == str(manifest_path)
+        assert spawns[0]["env"]["SCOPE_ENFORCED"] == "1", \
+            "quick mode must keep redirect suppression on"
+        assert spawns[1]["env"]["RHODAWK_SCOPE_MANIFEST"] == str(manifest_path)
+
+    def test_quick_preserves_scope_exclude_and_js_crawl_flags(self, tmp_path,
+                                                              monkeypatch):
+        spawns, _mf, exc = self._run_hunt(
+            monkeypatch, tmp_path, quick=True,
+            scope_domain=["*.acme.example"],
+            scope_exclude=["excluded.acme.example"], js_crawl=True)
+        assert exc is None
+        cmd = spawns[0]["cmd"]
+        for flag, val in (("--scope-domain", "*.acme.example"),
+                          ("--scope-exclude", "excluded.acme.example")):
+            assert flag in cmd and val in cmd, f"{flag} dropped in quick mode"
+        assert "--js-crawl" in cmd, "--js-crawl dropped in quick mode"
+
+    def test_quick_no_scope_check_opt_out_still_flows(self, tmp_path,
+                                                      monkeypatch):
+        spawns, _mf, exc = self._run_hunt(
+            monkeypatch, tmp_path, quick=True, no_scope_check=True,
+            scope_manifest="")
+        assert exc is None
+        recon_cmd, vuln_env = spawns[0]["cmd"], spawns[1]["env"]
+        assert "--no-scope-check" in recon_cmd
+        assert "SCOPE_ENFORCED" not in spawns[0]["env"]
+        assert vuln_env.get("RHODAWK_SCOPE_UNSAFE") == "1"
+
+    def test_non_quick_run_omits_quick_flag(self, tmp_path, monkeypatch):
+        spawns, _mf, exc = self._run_hunt(monkeypatch, tmp_path, quick=False)
+        assert exc is None and len(spawns) == 2
+        for spawn in spawns:
+            assert "--quick" not in spawn["cmd"]
+
+    def test_vuln_phase_scope_block_aborts_exit3(self, tmp_path, monkeypatch):
+        _, _, exc = self._run_hunt(
+            monkeypatch, tmp_path, quick=True,
+            vuln_output="SCOPE BLOCK: no compiled scope manifest resolved\n")
+        assert exc is not None, "a scope-blocked vuln phase must abort"
+        assert exc.code == 3, "blocked runs must not exit 0"
+
+    def test_recon_phase_scope_block_aborts_exit3(self, tmp_path, monkeypatch):
+        spawns, _mf, exc = self._run_hunt(
+            monkeypatch, tmp_path, quick=True,
+            recon_output="SCOPE BLOCK: out of scope\n")
+        assert exc is not None and exc.code == 3
+        assert len(spawns) == 1, "nothing may run after a blocked recon"
+
+    def test_hunt_quick_with_broken_authority_exits3(self, tmp_path):
+        """The reviewer's false-success probe: a blocked --quick run must
+        exit 3 (the delegation candidate exited 0)."""
+        proc = subprocess.run(
+            [sys.executable, str(ENGINE_PY), "hunt", TARGET, "--quick",
+             "--scope-manifest", str(tmp_path / "missing.json")],
+            capture_output=True, text=True, timeout=180,
+            cwd=str(REPO_ROOT), env=dict(os.environ))
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 3, out[-1500:]
+        assert "SCOPE BLOCK" in out
+
+    def test_recon_parses_quick_flag(self, tmp_path):
+        """`rhodawk recon target.com --quick` (documented in /recon) used to
+        die with argparse exit 2 'unrecognized arguments'; now it parses and
+        still fails closed on the broken authority (exit 3, not 2)."""
+        proc = subprocess.run(
+            [sys.executable, str(ENGINE_PY), "recon", TARGET, "--quick",
+             "--scope-manifest", str(tmp_path / "missing.json")],
+            capture_output=True, text=True, timeout=180,
+            cwd=str(REPO_ROOT), env=dict(os.environ))
+        out = proc.stdout + proc.stderr
+        assert "unrecognized arguments" not in out
+        assert proc.returncode == 3, out[-1500:]
+        assert "SCOPE BLOCK" in out
+
+
+class TestReconEngineQuickMode:
+    """Quick mode against the real recon_engine.sh (stubbed tools, 0 network):
+    quick engages, the gate stays shut, and scope-enforced runs never let
+    httpx follow redirects."""
+
+    @staticmethod
+    def _recording_httpx(stub_bin, monkeypatch):
+        """Replace the fixture's httpx stub with one that records its argv."""
+        args_file = stub_bin / "httpx_args.txt"
+        stub = stub_bin / "httpx"
+        stub.write_text(
+            "#!/bin/bash\n"
+            'if [[ "$1" == "-version" ]]; then echo "httpx 1.3.5 projectdiscovery"; exit 0; fi\n'
+            "printf '%s\\n' \"$@\" >> \"$HTTPX_ARGS_FILE\"\n"
+            'out=""; list=""\n'
+            'while [[ $# -gt 0 ]]; do case "$1" in -o) out="$2";; -l) list="$2";; esac; shift; done\n'
+            '[[ -n "$out" && -n "$list" ]] || exit 0\n'
+            'while IFS= read -r h; do\n'
+            '  [[ -z "$h" ]] && continue\n'
+            '  echo "$h [200] [Welcome] [nginx] [2048]"\n'
+            'done < "$list" > "$out"\n'
+            "exit 0\n")
+        stub.chmod(0o755)
+        monkeypatch.setenv("HTTPX_ARGS_FILE", str(args_file))
+        return args_file
+
+    def test_quick_scope_enforced_never_follows_redirects(self, handoff_env,
+                                                          monkeypatch):
+        primary, _ = save_program(handoff_env["home"], "acme")
+        args_file = self._recording_httpx(handoff_env["stub_bin"], monkeypatch)
+        monkeypatch.setenv("SCOPE_ENFORCED", "1")  # engine.py exports this
+        proc = run_engine([TARGET, "--quick", "--scope-manifest", str(primary)])
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 0, out[-2500:]
+        assert "Mode: Quick" in out, "--quick did not engage QUICK_MODE"
+        recorded = args_file.read_text()
+        assert recorded.strip(), "httpx never ran — probe phase never reached"
+        assert "-follow-redirects" not in recorded.splitlines(), \
+            "scope-enforced quick run must not follow redirects"
+
+    def test_quick_with_scope_domain_only_stays_safe(self, handoff_env,
+                                                     monkeypatch):
+        args_file = self._recording_httpx(handoff_env["stub_bin"], monkeypatch)
+        monkeypatch.setenv("SCOPE_ENFORCED", "1")
+        # Same patterns a real operator passes: the wildcard AND the apex
+        # (the bare apex only matches the wildcard's subdomains otherwise).
+        proc = run_engine([TARGET, "--quick",
+                           "--scope-domain", "*.acme.example",
+                           "--scope-domain", "acme.example"])
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 0, out[-2500:]
+        assert "Mode: Quick" in out
+        assert "-follow-redirects" not in args_file.read_text().splitlines()
+
+    def test_quick_without_scope_source_exits3_no_probe(self, handoff_env):
+        proc = run_engine([TARGET, "--quick"])
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 3, out[-2000:]
+        assert "SCOPE BLOCK" in out
+        assert not handoff_env["marker"].is_file(), \
+            "probe ran on a blocked run"
+
+    def test_opted_out_full_mode_still_follows_redirects(self, handoff_env,
+                                                         monkeypatch):
+        """Contrast: with the explicit scope opt-out (no SCOPE_ENFORCED) the
+        engine keeps upstream's -follow-redirects — proving the assertions
+        above have teeth and SCOPE_ENFORCED is the policy carrier."""
+        save_program(handoff_env["home"], "acme")
+        args_file = self._recording_httpx(handoff_env["stub_bin"], monkeypatch)
+        proc = run_engine([TARGET, "--no-scope-check"])
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 0, out[-2500:]
+        assert "-follow-redirects" in args_file.read_text().splitlines()
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -531,6 +684,30 @@ class TestScopeGateAutoResolve:
             cwd=str(REPO_ROOT))
         out = proc.stdout + proc.stderr
         assert proc.returncode == 0, f"expected scan completion, got {proc.returncode}: {out[-1500:]}"
+        assert "SCOPE BLOCK" not in out
+        assert "compiled manifest verified" in out
+
+    def test_vuln_scanner_quick_flag_keeps_gate(self, tmp_path):
+        """`--quick` reaches vuln_scanner.sh as a mode flag without
+        weakening or confusing the scope gate (the engine forwards it in
+        quick hunts)."""
+        home = tmp_path / "home"
+        save_program(home, "acme")
+        recon = home / "recon" / TARGET
+        (recon / "live").mkdir(parents=True)
+        (recon / "live" / "urls.txt").write_text(
+            f"https://{TARGET}/page\n", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("RHODAWK_SCOPE_MANIFEST", "RHODAWK_SCOPE_UNSAFE",
+                            "FINDINGS_OUT_DIR")}
+        env["RHODAWK_HOME"] = str(home)
+        env["HOME"] = str(tmp_path)
+        proc = subprocess.run(
+            ["bash", str(VULN_SCANNER), str(recon), "--quick"],
+            env=env, capture_output=True, text=True, timeout=300,
+            cwd=str(REPO_ROOT))
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 0, out[-1500:]
         assert "SCOPE BLOCK" not in out
         assert "compiled manifest verified" in out
 
@@ -625,9 +802,27 @@ class TestReconDocAccuracy:
 
     def test_location_independent_fallback_present(self):
         text = RECON_DOC.read_text(encoding="utf-8")
-        assert ('python3 -c \'import pathlib, rhodawk; '
-                'print(pathlib.Path(rhodawk.__file__).parent / "tools" / '
-                '"recon_engine.sh")\'') in text
+        # The engine must be resolved with an interpreter that can actually
+        # import the package: the managed venv first — system python3 is a
+        # last resort (the package is private to the venv).
+        assert "${RHODAWK_HOME:-$HOME/.rhodawk}/venv/bin/python" in text
+        assert '[ -x "$RHODAWK_PY" ] || RHODAWK_PY="python3"' in text
+        assert "import pathlib, rhodawk" in text
+
+    def test_no_unguarded_rhodawk_home_examples(self):
+        text = RECON_DOC.read_text(encoding="utf-8")
+        assert '"$RHODAWK_HOME/' not in text, \
+            "runnable examples must expand ${RHODAWK_HOME:-$HOME/.rhodawk} " \
+            "(with RHODAWK_HOME unset the old form collapsed to /recon/...)"
+
+    def test_recon_quick_documented_and_supported(self):
+        doc = RECON_DOC.read_text(encoding="utf-8")
+        assert "rhodawk recon target.com --quick" in doc
+        engine_src = ENGINE_PY.read_text(encoding="utf-8")
+        # p_recon carries the flag (argparse exit 2 regression) and both
+        # cmd_recon/cmd_hunt forward it (quick_argv).
+        assert 'p_recon.add_argument("--quick"' in engine_src
+        assert "quick_argv" in engine_src
 
     def test_zero_phantom_output_paths(self):
         text = RECON_DOC.read_text(encoding="utf-8")

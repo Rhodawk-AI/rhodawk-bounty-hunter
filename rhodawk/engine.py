@@ -811,6 +811,11 @@ def cmd_recon(args):
         err(f"SCOPE BLOCK: {manifest_block}")
         sys.exit(3)
     manifest_argv = ["--scope-manifest", manifest_path] if manifest_path else []
+    # v2.0.7 §7 (revised after review): `--quick` is forwarded to
+    # recon_engine.sh, whose QUICK_MODE skips amass and shrinks fuzz coverage.
+    # Everything scope-relevant stays on: pre-flight gate, SCOPE_ENFORCED
+    # redirect suppression, and AI surface analysis.
+    quick_argv = ["--quick"] if getattr(args, "quick", False) else []
 
     script = TOOLS / "recon_engine.sh"
     if script.exists():
@@ -827,7 +832,8 @@ def cmd_recon(args):
             child_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path
         if not getattr(args, "no_scope_check", False):
             child_env["SCOPE_ENFORCED"] = "1"
-        success, output = _run_shell(["bash", str(script), target, *_scope_flag_args(args),
+        success, output = _run_shell(["bash", str(script), target, *quick_argv,
+                                      *_scope_flag_args(args),
                                       *manifest_argv, *_js_crawl_args(args)],
                                      env=child_env, full_env=True)
         if "SCOPE BLOCK" in output:
@@ -874,21 +880,16 @@ def cmd_hunt(args):
         sys.exit(3)
     manifest_argv = ["--scope-manifest", manifest_path] if manifest_path else []
 
-    # v2.0.7 (§7): `--quick` was accepted by argparse but silently dropped —
-    # quick mode is defined by tools/hunt.py (fewer checks in run_recon and
-    # run_vuln_scan). Delegate the pipeline to hunt.py so the flag actually
-    # reaches it; the resolved manifest travels in the child env so hunt.py's
-    # own spawns enforce the same scope authority.
-    if getattr(args, "quick", False):
-        hunt_script = TOOLS / "hunt.py"
-        if hunt_script.exists():
-            info("Quick mode: delegating pipeline to tools/hunt.py --quick")
-            quick_env = safe_scanner_env(
-                {"RHODAWK_SCOPE_MANIFEST": manifest_path}
-                if manifest_path else None)
-            _run_shell([sys.executable, str(hunt_script), "--target", target,
-                        "--quick"], env=quick_env, full_env=True)
-            return
+    # v2.0.7 §7 (revised after review): quick mode no longer delegates to
+    # tools/hunt.py. The delegation dropped --scope-domain / --scope-exclude /
+    # --no-scope-check / --js-crawl on the floor, ran httpx WITH
+    # -follow-redirects (an in-scope host could 302 the probe out of scope),
+    # skipped AI analysis, and exited 0 even when hunt.py's own scope gate
+    # blocked the run. `--quick` now rides the normal phases below as a plain
+    # argv flag to recon_engine.sh and vuln_scanner.sh — both natively define
+    # quick mode (skip amass, shrink fuzz/dalfox budgets) WITHOUT touching the
+    # scope gates, the redirect policy, or the exit contract.
+    quick_argv = ["--quick"] if getattr(args, "quick", False) else []
 
     # Run recon
     script = TOOLS / "recon_engine.sh"
@@ -903,7 +904,8 @@ def cmd_hunt(args):
         if not getattr(args, "no_scope_check", False):
             child_env["SCOPE_ENFORCED"] = "1"
         _rc_success, _rc_output = _run_shell(
-            ["bash", str(script), target, *_scope_flag_args(args),
+            ["bash", str(script), target, *quick_argv,
+             *_scope_flag_args(args),
              *manifest_argv, *_js_crawl_args(args)],
             env=child_env, full_env=True)
         if "SCOPE BLOCK" in _rc_output:
@@ -931,8 +933,17 @@ def cmd_hunt(args):
             if getattr(args, "no_scope_check", False) else None)
         if manifest_path:
             vuln_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path
-        _run_shell(["bash", str(vuln_script), str(recon_dir)],
-                   env=vuln_env, full_env=True)
+        _rc_success, _rc_output = _run_shell(
+            ["bash", str(vuln_script), str(recon_dir), *quick_argv],
+            env=vuln_env, full_env=True)
+        if "SCOPE BLOCK" in _rc_output:
+            # Same fail-closed contract as the recon phase: a vuln scan whose
+            # scope gate blocked must abort the whole hunt with a non-zero
+            # exit — never limp into AI analysis and exit 0 on an unresolved
+            # authority (the v2.0.7 review catch: blocked quick runs used to
+            # report success).
+            err("Hunt blocked by the vuln-scan scope gate — aborting")
+            sys.exit(3)
 
     # AI analysis
     info("Phase 3: AI analysis...")
@@ -1607,6 +1618,9 @@ def main():
 
     p_recon = sub.add_parser("recon", aliases=["r"], help="Recon + AI surface analysis")
     p_recon.add_argument("target", help="Target domain or IP")
+    # v2.0.7 §7 follow-up: /recon documents `rhodawk recon target.com --quick`,
+    # but the flag was missing here (argparse exit 2 "unrecognized arguments").
+    p_recon.add_argument("--quick", action="store_true", help="Quick mode (fewer checks)")
     # Step 1A: --provider/--model accepted after the subcommand too, so the
     # shorthand `rhodawk <target> -recon --provider X` forwards identically.
     p_recon.add_argument("--provider", dest="cmd_provider",

@@ -23,7 +23,7 @@ Without a valid manifest (or explicit scope patterns) the engine exits 3 **befor
 
 ```bash
 # Domain (full subdomain enum + crawl + fuzz), scoped by the verified manifest:
-rhodawk recon target.com --scope-manifest "$RHODAWK_HOME/recon/<handle>/scope/compiled_scope.json"
+rhodawk recon target.com --scope-manifest "${RHODAWK_HOME:-$HOME/.rhodawk}/recon/<handle>/scope/compiled_scope.json"
 
 # Auto-resolve (v2.0.7): no flag needed — the engine auto-matches the unique
 # compiled manifest covering the target, even when it is keyed by program
@@ -31,24 +31,27 @@ rhodawk recon target.com --scope-manifest "$RHODAWK_HOME/recon/<handle>/scope/co
 rhodawk recon target.com
 
 # CIDR — skips subdomain enum, runs nmap host sweep:
-rhodawk recon 10.0.0.0/24 --scope-manifest "$RHODAWK_HOME/recon/<handle>/scope/compiled_scope.json"
+rhodawk recon 10.0.0.0/24 --scope-manifest "${RHODAWK_HOME:-$HOME/.rhodawk}/recon/<handle>/scope/compiled_scope.json"
 
 # Single IP — scope-locked, no subdomain enum:
-rhodawk recon 192.0.2.10 --scope-manifest "$RHODAWK_HOME/recon/<handle>/scope/compiled_scope.json"
+rhodawk recon 192.0.2.10 --scope-manifest "${RHODAWK_HOME:-$HOME/.rhodawk}/recon/<handle>/scope/compiled_scope.json"
 
 # Domain list (programs without wildcard scope) — pre-resolved hosts in a file:
 # (list mode is still manifest-filtered — the list is never trusted as scope)
-rhodawk recon path/to/scope.txt --scope-manifest "$RHODAWK_HOME/recon/<handle>/scope/compiled_scope.json"
+rhodawk recon path/to/scope.txt --scope-manifest "${RHODAWK_HOME:-$HOME/.rhodawk}/recon/<handle>/scope/compiled_scope.json"
 
-# Quick mode (skip amass + reduce ffuf coverage):
+# Quick mode (skip amass + reduce ffuf coverage — scope gates, the
+# manifest handoff, and redirect suppression all stay ON):
 rhodawk recon target.com --quick
 ```
 
-If the installed CLI is unavailable and the engine script must be invoked directly, resolve the script through the installed package so the command works from any directory:
+If the installed CLI is unavailable and the engine script must be invoked directly, resolve the script through the installed package with an interpreter that can actually import it. **`rhodawk` (and everything under `rhodawk/tools/`) is deliberately private to the managed venv — the system `python3` usually cannot import it.** Use the managed-venv interpreter first:
 
 ```bash
-ENGINE="$(python3 -c 'import pathlib, rhodawk; print(pathlib.Path(rhodawk.__file__).parent / "tools" / "recon_engine.sh")')"
-bash "$ENGINE" target.com --scope-manifest "$RHODAWK_HOME/recon/<handle>/scope/compiled_scope.json"
+RHODAWK_PY="${RHODAWK_HOME:-$HOME/.rhodawk}/venv/bin/python"
+[ -x "$RHODAWK_PY" ] || RHODAWK_PY="python3"   # last resort only
+ENGINE="$($RHODAWK_PY -c 'import pathlib, rhodawk; print(pathlib.Path(rhodawk.__file__).parent / "tools" / "recon_engine.sh")')"
+bash "$ENGINE" target.com --scope-manifest "${RHODAWK_HOME:-$HOME/.rhodawk}/recon/<handle>/scope/compiled_scope.json"
 ```
 
 The engine auto-detects target type:
@@ -101,11 +104,13 @@ pipeline continues.
 To run a phase's group by hand:
 
 ```bash
-TOOLS_DIR="$(dirname "$(python3 -c 'import pathlib, rhodawk; print(pathlib.Path(rhodawk.__file__).parent / "tools" / "recon_engine.sh")')")"
+RHODAWK_PY="${RHODAWK_HOME:-$HOME/.rhodawk}/venv/bin/python"
+[ -x "$RHODAWK_PY" ] || RHODAWK_PY="python3"   # last resort only
+TOOLS_DIR="$(dirname "$($RHODAWK_PY -c 'import pathlib, rhodawk; print(pathlib.Path(rhodawk.__file__).parent / "tools" / "recon_engine.sh")')")"
 python3 "$TOOLS_DIR/rtw_adapter.py" phase 1.5 --target target.com \
-    --recon-dir "$RHODAWK_HOME/recon/target.com" --scope-domain "*.target.com"
+    --recon-dir "${RHODAWK_HOME:-$HOME/.rhodawk}/recon/target.com" --scope-domain "*.target.com"
 python3 "$TOOLS_DIR/rtw_adapter.py" phase 5.5 --target target.com \
-    --recon-dir "$RHODAWK_HOME/recon/target.com" --scope-domain "*.target.com"
+    --recon-dir "${RHODAWK_HOME:-$HOME/.rhodawk}/recon/target.com" --scope-domain "*.target.com"
 ```
 
 ## Troubleshooting
@@ -144,7 +149,7 @@ Recon needs: `subfinder`, `httpx` (ProjectDiscovery — not the Python CLI), `ka
 2. Check `$RHODAWK_HOME/recon/<target>/nuclei/findings.jsonl` — any high/critical?
 3. Review `$RHODAWK_HOME/recon/<target>/urls/api_endpoints.txt` — start IDOR testing.
 4. Read `$RHODAWK_HOME/recon/<target>/recon_truth.json` (counts, status, provenance) and `delta.json` (what changed since the previous run).
-5. `grep -E "admin|jenkins|grafana|gitlab" "$RHODAWK_HOME/recon/<target>/live/urls.txt"` — admin panels.
+5. `grep -E "admin|jenkins|grafana|gitlab" "${RHODAWK_HOME:-$HOME/.rhodawk}/recon/<target>/live/urls.txt"` — admin panels.
 6. Run `/hunt target.com` to start active vulnerability testing on the recon output.
 
 ## 5-Minute Kill Signal
