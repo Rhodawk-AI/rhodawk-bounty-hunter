@@ -912,6 +912,14 @@ def cmd_recon(args):
     recon_dir = RECON / host
     header(f"Recon: {host}")
 
+    # v2.1.0 Layer 5: --sandbox / $RHODAWK_SANDBOX=1 runs the whole pipeline
+    # inside the air-gapped Docker enclave (fail-closed manifest resolution
+    # BEFORE Docker is ever touched). --proxy stamps the transport vars onto
+    # the redacted child env so scanner children route through the PEP.
+    if _sandbox_requested(args):
+        _run_pipeline_in_sandbox(args, target, "recon")  # exits
+        return
+
     # v2.0.7 P0: resolve the compiled scope manifest (explicit flag, env var,
     # target-derived path, or unique program-handle auto-match). A missing or
     # tampered explicit/env authority fails closed HERE — exit 3 before any
@@ -940,6 +948,7 @@ def cmd_recon(args):
         child_env = safe_scanner_env({"RECON_OUT_DIR": str(recon_dir)})
         if manifest_path:
             child_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path
+        _apply_proxy_env(child_env, _proxy_url_from_args(args))
         if not getattr(args, "no_scope_check", False):
             child_env["SCOPE_ENFORCED"] = "1"
         success, output = _run_shell(["bash", str(script), target, *quick_argv,
@@ -979,6 +988,10 @@ def cmd_hunt(args):
     header(f"Hunt: {host}")
 
     recon_dir = RECON / host
+
+    # v2.1.0 Layer 5: --sandbox / $RHODAWK_SANDBOX=1 (same contract as recon).
+    if _sandbox_requested(args):
+        _run_pipeline_in_sandbox(args, target, "hunt")  # exits
 
     # v2.0.7 P0: resolve the scope manifest exactly like cmd_recon so the
     # whole hunt (recon engine, vuln scanner, quick pipeline) enforces the
@@ -1058,6 +1071,7 @@ def cmd_hunt(args):
             child_env = safe_scanner_env({"RECON_OUT_DIR": str(recon_dir)})
             if manifest_path:
                 child_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path
+            _apply_proxy_env(child_env, _proxy_url_from_args(args))
             if not no_scope_opt_out:
                 child_env["SCOPE_ENFORCED"] = "1"
             _rc_success, _rc_output = _run_shell(
@@ -1087,6 +1101,7 @@ def cmd_hunt(args):
             # served from the same interpreter, ...).
             vuln_env = safe_scanner_env(
                 {"RHODAWK_SCOPE_UNSAFE": "1"} if no_scope_opt_out else None)
+            _apply_proxy_env(vuln_env, _proxy_url_from_args(args))
             if manifest_path:
                 # Case A/B: the SAME ephemeral manifest that authorized recon
                 # now authorizes (and narrows) the scanner — excluded hosts
@@ -1667,6 +1682,216 @@ def cmd_scope_compile(args):
          "patterns; manifest integrity is verified on every load.")
 
 
+# ── Layer 5 proxy & sandbox (v2.1.0) ──────────────────────────────────────────
+
+def _import_proxy_module(submodule: str):
+    """Import ``rhodawk.proxy.<submodule>`` under either import style
+    (installed package or pythonpath=rhodawk flat layout)."""
+    import importlib
+    try:
+        return importlib.import_module(f"rhodawk.proxy.{submodule}")
+    except ImportError:
+        return importlib.import_module(f"proxy.{submodule}")
+
+
+def _proxy_manifest_or_exit(scope_value: str):
+    """Resolve --scope <handle_or_manifest> fail-closed (exit 3 BEFORE any
+    Docker interaction on a missing/tampered/ambiguous authority)."""
+    try:
+        enclave_mod = _import_proxy_module("enclave")
+        return enclave_mod.resolve_manifest_arg(scope_value)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        err(f"SCOPE BLOCK: {exc}")
+        sys.exit(3)
+
+
+def _parse_listen_spec(spec: str) -> "tuple[str, int]":
+    spec = (spec or "").strip()
+    if not spec:
+        return "127.0.0.1", 8080
+    if spec.startswith("["):                       # [::1]:8080
+        host, _, rest = spec[1:].partition("]")
+        port = int(rest.lstrip(":") or 8080)
+        return host or "::1", port
+    if ":" in spec and spec.rsplit(":", 1)[1].isdigit():
+        host, _, port_s = spec.rpartition(":")
+        return host or "127.0.0.1", int(port_s)
+    return spec, 8080
+
+
+def _proxy_start(args):
+    config_mod = _import_proxy_module("config")
+    addon_mod = _import_proxy_module("addon")
+    manifest = _proxy_manifest_or_exit(args.scope)
+    host, port = _parse_listen_spec(getattr(args, "listen", ""))
+    config = config_mod.ProxyConfig(
+        manifest_path=manifest,
+        policy_path=args.policy or None,
+        audit_log_path=args.audit_log or None,
+        listen_host=host, listen_port=port)
+    try:
+        addon_mod.run_local_proxy(config)
+    except RuntimeError as exc:                    # mitmproxy not installed
+        err(str(exc))
+        sys.exit(1)
+
+
+def _proxy_up(args):
+    enclave_mod = _import_proxy_module("enclave")
+    orch = enclave_mod.EnclaveOrchestrator()
+    try:
+        session = orch.up(args.scope, policy_path=args.policy or None,
+                          build=bool(args.build), subnet=args.subnet or None,
+                          port=args.port or None)
+        info(f"exec into the sandbox: rhodawk proxy exec --scope "
+             f"{session.handle} -- <command>")
+        info(f"tear down:            rhodawk proxy down --scope {session.handle}")
+    except enclave_mod.EnclaveError as exc:
+        err(f"ENCLAVE ERROR: {exc}")
+        sys.exit(1)
+
+
+def _proxy_down(args):
+    enclave_mod = _import_proxy_module("enclave")
+    orch = enclave_mod.EnclaveOrchestrator()
+    rc = orch.down(args.scope or None)
+    if rc == 0:
+        ok("enclave down")
+    sys.exit(rc)
+
+
+def _proxy_status(args):
+    enclave_mod = _import_proxy_module("enclave")
+    orch = enclave_mod.EnclaveOrchestrator()
+    print(json.dumps(orch.status(args.scope or None), indent=2, sort_keys=True))
+
+
+def _proxy_exec(args):
+    enclave_mod = _import_proxy_module("enclave")
+    orch = enclave_mod.EnclaveOrchestrator()
+    cmd = [c for c in (args.cmd or []) if c != "--"]
+    if not cmd:
+        err("no command given — usage: rhodawk proxy exec --scope <handle> "
+            "-- <command...>")
+        sys.exit(2)
+    try:
+        rc = orch.exec_in_runner(args.scope, cmd)
+    except enclave_mod.EnclaveError as exc:
+        err(f"ENCLAVE ERROR: {exc}")
+        sys.exit(1)
+    sys.exit(rc)
+
+
+def _proxy_verify_audit(args):
+    audit_mod = _import_proxy_module("audit")
+    audit_path = Path(args.audit_path).expanduser()
+    if not audit_path.is_file():
+        err(f"audit chain not found: {audit_path}")
+        sys.exit(1)
+    result = audit_mod.verify_audit_chain(audit_path)
+    if getattr(args, "json_out", False):
+        print(json.dumps({
+            "valid": result.valid,
+            "total_entries": result.total_entries,
+            "counts": result.counts,
+            "tip_hash": result.tip_hash,
+            "manifest_sha256s": result.manifest_sha256s,
+            "error": result.error,
+            "failed_line": result.failed_line,
+        }, indent=2, sort_keys=True))
+    else:
+        print(result.summary())
+    sys.exit(0 if result.valid else 1)
+
+
+def _proxy_chaos_test(args):
+    chaos_mod = _import_proxy_module("chaos_egress_test")
+    argv = ["--mode", args.mode]
+    if getattr(args, "scope", ""):
+        argv += ["--scope", args.scope]
+    if getattr(args, "policy", ""):
+        argv += ["--policy", args.policy]
+    if getattr(args, "proxy_url", ""):
+        argv += ["--proxy-url", args.proxy_url]
+    if getattr(args, "report", ""):
+        argv += ["--report", args.report]
+    sys.exit(chaos_mod.main(argv))
+
+
+def cmd_proxy(args):
+    sub = getattr(args, "proxy_command", None)
+    handlers = {"start": _proxy_start, "up": _proxy_up, "down": _proxy_down,
+                "status": _proxy_status, "exec": _proxy_exec,
+                "verify-audit": _proxy_verify_audit,
+                "chaos-test": _proxy_chaos_test}
+    if sub not in handlers:
+        err("usage: rhodawk proxy {start|up|down|status|exec|verify-audit|chaos-test}")
+        sys.exit(2)
+    handlers[sub](args)
+
+
+def _sandbox_requested(args) -> bool:
+    """--sandbox flag or $RHODAWK_SANDBOX=1 (the MCP/Claude Code path)."""
+    if getattr(args, "sandbox", False):
+        return True
+    return str(get_env("RHODAWK_SANDBOX") or "").strip() == "1"
+
+
+def _proxy_url_from_args(args) -> str:
+    """Validate --proxy (http/https only) — invalid usage exits 2."""
+    url = (getattr(args, "proxy_url", "") or "").strip()
+    if url and not url.lower().startswith(("http://", "https://")):
+        err(f"--proxy must be an http:// or https:// URL (got {url!r})")
+        sys.exit(2)
+    return url
+
+
+def _apply_proxy_env(child_env: dict, proxy_url: str) -> None:
+    """Stamp proxy transport vars onto a safe_scanner_env() child dict —
+    recon_engine.sh / vuln_scanner.sh children inherit them unchanged (the
+    scripts never unset or overwrite them)."""
+    if not proxy_url:
+        return
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                "http_proxy", "https_proxy", "all_proxy"):
+        child_env[var] = proxy_url
+    child_env.setdefault("NO_PROXY", "localhost,127.0.0.1")
+    child_env.setdefault("no_proxy", "localhost,127.0.0.1")
+
+
+def _run_pipeline_in_sandbox(args, target: str, phase: str) -> None:
+    """Run recon/hunt inside the Layer 5 air-gapped Docker enclave.
+
+    Fail-closed order: the scope manifest is resolved and verified HERE
+    (exit 3) before Docker is ever touched; then up → exec → audit-verify →
+    down, with recon/findings outputs mapped back into $RHODAWK_HOME."""
+    manifest_path, manifest_block = _resolve_scope_manifest_for(args, target)
+    if manifest_block:
+        err(f"SCOPE BLOCK: {manifest_block}")
+        sys.exit(3)
+    try:
+        enclave_mod = _import_proxy_module("enclave")
+    except Exception as exc:
+        err(f"sandbox unavailable: {exc}")
+        sys.exit(1)
+    orch = enclave_mod.EnclaveOrchestrator()
+    command = ["rhodawk", phase, target,
+               "--scope-manifest", "/etc/rhodawk/compiled_scope.json"]
+    if getattr(args, "quick", False):
+        command.append("--quick")
+    if getattr(args, "js_crawl", False):
+        command.append("--js-crawl")
+    rc = 1
+    try:
+        rc = orch.run_sandboxed(manifest_path or target, command)
+    except enclave_mod.EnclaveError as exc:
+        err(f"SANDBOX ERROR: {exc}")
+        sys.exit(1)
+    sys.exit(rc)
+
+
 # ── Utility ────────────────────────────────────────────────────────────────────
 
 def _read_stdin_or_prompt(prompt_text: str) -> str:
@@ -1798,6 +2023,14 @@ def main():
                          help="Opt-in headless JS crawl (Phase 5.75, Playwright): capture "
                               "runtime XHR/fetch endpoints of SPA targets. Skips with a WARN "
                               "when Playwright/Chromium is unavailable.")
+    # v2.1.0 Layer 5: sandboxed execution & explicit egress proxy.
+    p_recon.add_argument("--sandbox", action="store_true", dest="sandbox",
+                         help="Run recon inside the Layer 5 air-gapped Docker enclave "
+                              "(all egress crosses the scope-enforcement proxy; audit "
+                              "chain verified on exit). Equivalent to $RHODAWK_SANDBOX=1.")
+    p_recon.add_argument("--proxy", dest="proxy_url", default="",
+                         help="Route scanner traffic through an explicit HTTP(S) proxy "
+                              "URL, e.g. the Layer 5 PEP (http://172.28.0.2:8080).")
 
     p_hunt = sub.add_parser("hunt", aliases=["h"], help="Full hunt pipeline")
     p_hunt.add_argument("target", help="Target domain or IP")
@@ -1811,6 +2044,14 @@ def main():
                         help="Opt-in headless JS crawl (Phase 5.75, Playwright): capture "
                              "runtime XHR/fetch endpoints of SPA targets. Skips with a WARN "
                              "when Playwright/Chromium is unavailable.")
+    # v2.1.0 Layer 5: sandboxed execution & explicit egress proxy.
+    p_hunt.add_argument("--sandbox", action="store_true", dest="sandbox",
+                        help="Run the hunt inside the Layer 5 air-gapped Docker enclave "
+                             "(all egress crosses the scope-enforcement proxy; audit "
+                             "chain verified on exit). Equivalent to $RHODAWK_SANDBOX=1.")
+    p_hunt.add_argument("--proxy", dest="proxy_url", default="",
+                        help="Route scanner traffic through an explicit HTTP(S) proxy "
+                             "URL, e.g. the Layer 5 PEP (http://172.28.0.2:8080).")
 
     p_val = sub.add_parser("validate", aliases=["v"], help="7-Question Gate on a finding")
     p_val.add_argument("finding", nargs="?", default="", help="Finding description (or pipe via stdin)")
@@ -1863,6 +2104,88 @@ def main():
         help="serve (stdio MCP), doctor, or tools",
     )
 
+    # ── Layer 5 proxy group (v2.1.0) ─────────────────────────────────────
+    p_proxy = sub.add_parser(
+        "proxy",
+        help="Layer 5 air-gapped scope-enforcement proxy (PEP) & sandbox",
+        description=(
+            "Layer 5 air-gapped scope enforcement: run a local Policy "
+            "Enforcement Point, or orchestrate the Docker enclave that "
+            "contains rhodawk recon/hunt (rhodawk proxy up|down|exec) with "
+            "a tamper-evident audit ledger."
+        ),
+    )
+    proxy_sub = p_proxy.add_subparsers(dest="proxy_command",
+                                       metavar="PROXY_COMMAND")
+
+    p_proxy_start = proxy_sub.add_parser(
+        "start", help="Run the local PEP in the foreground (mitmdump + addon)")
+    p_proxy_start.add_argument("--scope", required=True,
+                               help="Manifest path or program handle "
+                                    "(fail-closed: missing/tampered -> exit 3)")
+    p_proxy_start.add_argument("--policy", default="",
+                               help="Optional ProxyPolicyOverlay JSON path")
+    p_proxy_start.add_argument("--listen", default="",
+                               help="Bind spec host:port (default 127.0.0.1:8080)")
+    p_proxy_start.add_argument("--audit-log", dest="audit_log", default="",
+                               help="Audit chain path (default under $RHODAWK_HOME)")
+
+    p_proxy_up = proxy_sub.add_parser(
+        "up", help="Bring up the Docker enclave (scope-proxy + rhodawk-runner)")
+    p_proxy_up.add_argument("--scope", required=True,
+                            help="Manifest path or program handle")
+    p_proxy_up.add_argument("--policy", default="",
+                            help="Optional ProxyPolicyOverlay JSON path")
+    p_proxy_up.add_argument("--build", action="store_true",
+                            help="Rebuild the enclave images first")
+    p_proxy_up.add_argument("--subnet", default="",
+                            help="pentest_net subnet (default $RHODAWK_PROXY_SUBNET "
+                                 "or 172.28.0.0/16)")
+    p_proxy_up.add_argument("--port", type=int, default=0,
+                            help="PEP listen port (default $RHODAWK_PROXY_PORT or 8080)")
+
+    p_proxy_down = proxy_sub.add_parser(
+        "down", help="Tear the enclave down (audit receipt is retained)")
+    p_proxy_down.add_argument("--scope", default="",
+                              help="Program handle (default: all known)")
+
+    p_proxy_status = proxy_sub.add_parser(
+        "status", help="Show enclave containers + audit-chain status (JSON)")
+    p_proxy_status.add_argument("--scope", default="",
+                                help="Program handle (default: all known)")
+
+    p_proxy_exec = proxy_sub.add_parser(
+        "exec", help="Execute a command inside rhodawk-runner (pentest_net)")
+    p_proxy_exec.add_argument("--scope", required=True,
+                              help="Program handle of a running enclave")
+    p_proxy_exec.add_argument("cmd", nargs=argparse.REMAINDER,
+                              help="Command to run — rhodawk proxy exec "
+                                   "--scope HANDLE -- <cmd...>")
+
+    p_proxy_verify = proxy_sub.add_parser(
+        "verify-audit",
+        help="Verify a hash-chained audit ledger (exit 0 valid / 1 tampered)")
+    p_proxy_verify.add_argument("audit_path", help="Path to audit_chain.jsonl")
+    p_proxy_verify.add_argument("--json", action="store_true", dest="json_out",
+                                help="Machine-readable JSON output")
+
+    p_proxy_chaos = proxy_sub.add_parser(
+        "chaos-test",
+        help="100-vector hostile breakout harness "
+             "(hermetic: offline, enclave: against the running PEP)")
+    p_proxy_chaos.add_argument("--mode", choices=["hermetic", "enclave"],
+                               default="hermetic",
+                               help="hermetic = pure-Python offline self-test; "
+                                    "enclave = live probes inside rhodawk-runner")
+    p_proxy_chaos.add_argument("--scope", default="",
+                               help="Manifest path / handle for hermetic mode")
+    p_proxy_chaos.add_argument("--policy", default="",
+                               help="Optional ProxyPolicyOverlay JSON")
+    p_proxy_chaos.add_argument("--proxy-url", dest="proxy_url", default="",
+                               help="PEP URL for enclave mode (default $HTTP_PROXY)")
+    p_proxy_chaos.add_argument("--report", default="",
+                               help="Write the structured JSON report here")
+
     args = parser.parse_args(argv)
 
     # Apply provider/model override — the global flags and the recon/hunt
@@ -1908,7 +2231,7 @@ def main():
             os.environ[env_var] = cfg[env_var]
 
     quiet_cmds = {"status", "providers", "models", "mcp", "login", "auth",
-                  "doctor", "scope-compile", "sc", None}
+                  "doctor", "scope-compile", "sc", "proxy", None}
     if not getattr(args, "no_banner", False) and args.command not in quiet_cmds:
         _print_banner()
 
@@ -1930,6 +2253,7 @@ def main():
         "mcp":       cmd_mcp,
         "scope-compile": cmd_scope_compile,
         "sc":        cmd_scope_compile,
+        "proxy":     cmd_proxy,
     }
 
     if not args.command:

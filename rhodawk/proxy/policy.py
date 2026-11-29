@@ -1,0 +1,583 @@
+"""policy.py — the 9-gate pure-Python policy engine (Component 3).
+
+Authorization is loaded STRICTLY from a SHA-256-verified
+``CompiledScopeManifest`` (loaded via the shared
+``tools.scope_checker`` engine — no scope logic is duplicated here) plus
+an optional ``ProxyPolicyOverlay``:
+
+  Gate 0 — scheme / port / Host-header vs URL vs SNI anti-smuggling
+  Gate 1 — explicit host & CIDR exclusion precedence (always wins)
+  Gate 2 — L7 path exclusions (global, host-scoped, manifest-derived)
+  Gate 3 — passive static-CDN read-only gate (GET/HEAD/OPTIONS only)
+  Gate 4 — structured allowlist match (ScopeChecker / manifest CIDRs)
+  Gate 5 — destructive HTTP method firewall (default: DELETE)
+  Gate 6 — pre-flight DNS / CNAME / IP classification + IP pinning
+  Gate 7 — per-host token-bucket rate limiting (effective_rps)
+  Gate 8 — mandatory header stamping (manifest + overlay)
+  Gate 9 — response redirect jailbreak prevention
+
+Pure stdlib — runs cleanly without mitmproxy and without dnspython.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import posixpath
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass, field
+from pathlib import Path
+
+try:  # package import (repo root / installed package on sys.path)
+    from rhodawk.proxy.config import ProxyConfig, ProxyPolicyOverlay
+    from rhodawk.proxy.dns_guard import DnsGuard
+    from rhodawk.tools.scope_checker import ScopeChecker
+    from rhodawk.contracts.scope import CompiledScopeManifest
+except ImportError:  # flat layout (pythonpath=rhodawk)
+    from config import ProxyConfig, ProxyPolicyOverlay
+    from dns_guard import DnsGuard
+    from tools.scope_checker import ScopeChecker
+    from contracts.scope import CompiledScopeManifest
+
+__all__ = [
+    "TokenBucket",
+    "ProxyRequestContext",
+    "PolicyDecision",
+    "ProxyPolicyEngine",
+    "normalize_request_path",
+    "path_prefix_denies",
+    "ALLOWED_SCHEMES",
+    "REDIRECT_STATUS_CODES",
+]
+
+ALLOWED_SCHEMES = {"http", "https", "ws", "wss"}
+REDIRECT_SCHEMES = {"http", "https"}
+REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
+_PASSIVE_READ_METHODS = {"GET", "HEAD", "OPTIONS"}
+_DEFAULT_PORT = {"https": 443, "wss": 443, "http": 80, "ws": 80}
+
+
+def normalize_request_path(raw_path: str) -> str:
+    """Canonical L7 path for prefix matching.
+
+    Strips query+fragment, iteratively URL-decodes (2 passes — defeats
+    ``%252e%252e`` double encoding), collapses ``//`` and normalizes via
+    ``posixpath.normpath`` while preserving the leading slash and trailing
+    slash semantics, so ``/./admin``, ``/public/../admin``, ``/%61dmin``
+    and ``//admin`` all become ``/admin``.
+    """
+    if raw_path is None:
+        return "/"
+    p = str(raw_path)
+    if "://" in p and not p.startswith("/"):
+        # Full URL pasted in: reduce to its path.
+        try:
+            p = urllib.parse.urlsplit(p).path or "/"
+        except ValueError:
+            p = "/"
+    p = p.split("?", 1)[0].split("#", 1)[0]
+    prev = None
+    for _ in range(2):  # catch double-encoded payloads
+        if p == prev:
+            break
+        prev = p
+        p = urllib.parse.unquote(p)
+    while "//" in p:
+        p = p.replace("//", "/")
+    if not p.startswith("/"):
+        p = "/" + p
+    had_trailing = p.endswith("/")
+    p = posixpath.normpath(p)
+    if not p.startswith("/"):
+        p = "/" + p
+    if had_trailing and not p.endswith("/"):
+        p += "/"
+    return p
+
+
+def path_prefix_denies(path: str, prefix: str) -> bool:
+    """Segment-boundary prefix match: ``/admin`` denies ``/admin`` and
+    ``/admin/x`` but never ``/admincorp``."""
+    prefix = str(prefix or "").strip()
+    if not prefix:
+        return False
+    if not prefix.startswith("/"):
+        prefix = "/" + prefix
+    prefix = prefix.rstrip("/") or "/"
+    if prefix == "/":
+        return True  # an explicit "/" prefix denies everything
+    return path == prefix or path.startswith(prefix + "/")
+
+
+class TokenBucket:
+    """Thread-safe per-host token bucket (monotonic clock).
+
+    ``try_consume()`` returns ``(allowed, retry_after_sec)``.
+    """
+
+    def __init__(self, rate: float, capacity: float):
+        self.rate = max(float(rate), 0.000001)
+        self.capacity = max(1.0, float(capacity))
+        self._tokens = self.capacity
+        self._updated = time.monotonic()
+        self._lock = threading.Lock()
+
+    def try_consume(self, tokens: float = 1.0) -> tuple:
+        with self._lock:
+            now = time.monotonic()
+            elapsed = now - self._updated
+            self._tokens = min(self.capacity,
+                               self._tokens + elapsed * self.rate)
+            self._updated = now
+            if self._tokens >= tokens:
+                self._tokens -= tokens
+                return (True, 0.0)
+            retry_after = (tokens - self._tokens) / self.rate
+            return (False, max(retry_after, 0.001))
+
+    @property
+    def tokens(self) -> float:
+        with self._lock:
+            return self._tokens
+
+
+@dataclass
+class ProxyRequestContext:
+    """One inbound request as observed by the PEP (headers lowercase-keyed)."""
+
+    method: str
+    scheme: str
+    host: str
+    port: int
+    path: str                      # raw path (+query) exactly as received
+    full_url: str = ""
+    headers: dict = field(default_factory=dict)
+    client_ip: str = ""
+    sni_host: str = ""
+
+    def __post_init__(self):
+        self.method = str(self.method or "GET").upper()
+        self.scheme = str(self.scheme or "https").lower()
+        self.host = str(self.host or "").strip().strip("[]").lower()
+        # Substitute the scheme default ONLY for a missing port — a literal
+        # 0/-1/70000 must reach Gate 0 verbatim so it fails closed there.
+        if self.port is None or self.port == "":
+            self.port = _DEFAULT_PORT.get(self.scheme, 443)
+        else:
+            self.port = int(self.port)
+        self.path = str(self.path or "/")
+        if not self.full_url:
+            self.full_url = f"{self.scheme}://{self.host}{self.path}"
+
+
+@dataclass
+class PolicyDecision:
+    """Outcome of a policy evaluation (one gate or the full chain)."""
+
+    allowed: bool
+    action: str = "BLOCK"          # ALLOW | BLOCK | BLOCK_REDIRECT | RATE_LIMITED
+    status_code: int = 403
+    reason: str = ""
+    pinned_ip: str | None = None
+    cname_chain: list = field(default_factory=list)
+    inject_headers: dict = field(default_factory=dict)
+    retry_after: float | None = None
+    extra: dict = field(default_factory=dict)
+
+    @classmethod
+    def allow(cls, reason: str = "IN_SCOPE_VERIFIED", **kw) -> "PolicyDecision":
+        return cls(True, "ALLOW", 200, reason, **kw)
+
+    @classmethod
+    def block(cls, reason: str, status_code: int = 403, **kw) -> "PolicyDecision":
+        return cls(False, "BLOCK", status_code, reason, **kw)
+
+
+def _is_literal_ip(host: str) -> bool:
+    bare = host.strip("[]")
+    if not bare:
+        return False
+    try:
+        ipaddress.ip_address(bare)
+    except ValueError:
+        return False
+    return True
+
+
+def _exclusion_host_part(raw) -> str:
+    """The host part of an exclusion pattern, without scheme/port/path —
+    used to tell path-bearing exclusions (handled surgically by Gate 2)
+    apart from plain host exclusions (handled by the shared checker)."""
+    text = str(raw or "").strip().lower()
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    try:
+        ipaddress.ip_network(text, strict=False)
+        return text  # a CIDR exclusion — verbatim host part
+    except ValueError:
+        pass
+    return text.partition("/")[0].split(":")[0].strip()
+
+
+class ProxyPolicyEngine:
+    """The authoritative 9-gate authorization engine for the PEP."""
+
+    def __init__(self, config: ProxyConfig,
+                 overlay: ProxyPolicyOverlay | None = None,
+                 allow_doc_ranges: bool = False,
+                 resolver=None):
+        # ── Manifest integrity enforcement (fail closed at init) ────────
+        self.manifest = CompiledScopeManifest.load(
+            str(config.manifest_path), require_valid_hash=True)
+        self.checker = ScopeChecker.from_manifest(self.manifest)
+        self.manifest_path = Path(str(config.manifest_path))
+        self.config = config
+        self.overlay = overlay if overlay is not None else config.load_overlay()
+        if isinstance(self.overlay, dict):
+            self.overlay = ProxyPolicyOverlay.from_dict(self.overlay)
+
+        # ── CIDRs: manifest allow + manifest exclude + overlay extras ───
+        self.allow_cidrs = _extract_cidrs(self.manifest.allow_patterns)
+        self.excluded_cidrs = _extract_cidrs(self.manifest.exclude_patterns) \
+            + _extract_cidrs(self.overlay.extra_cidr_exclusions)
+
+        # ── L7 path exclusions already present in the compiled manifest ─
+        # Path-bearing exclusion patterns ("app.example/private") are enforced
+        # surgically at Gate 2 as host-scoped denied PATH prefixes; the plain
+        # host-level checker below therefore receives only the NON-path-bearing
+        # exclusions (ScopeChecker's documented host-level semantics would
+        # otherwise exclude the whole host, making the L7 gate dead code).
+        self.manifest_host_path_exclusions = _extract_host_path_exclusions(
+            self.manifest.exclude_patterns)
+        self.host_checker = ScopeChecker(
+            domains=list(self.manifest.allow_patterns),
+            excluded_domains=[raw for raw in self.manifest.exclude_patterns
+                              if _exclusion_host_part(raw)
+                              not in self.manifest_host_path_exclusions],
+        )
+
+        # ── RPS: the overlay can only ever TIGHTEN the manifest ─────────
+        manifest_rps = float(self.manifest.max_rps)
+        if self.overlay.max_rps_override is not None:
+            self.effective_rps = min(manifest_rps,
+                                     float(self.overlay.max_rps_override))
+        else:
+            self.effective_rps = manifest_rps
+        self._bucket_capacity = max(
+            1.0, self.effective_rps * float(self.overlay.burst_multiplier))
+
+        # ── headers: manifest takes precedence on key conflict ──────────
+        self.effective_mandatory_headers = {
+            **self.overlay.extra_mandatory_headers,
+            **dict(self.manifest.mandatory_headers or {}),
+        }
+
+        # ── gates ───────────────────────────────────────────────────────
+        self.passive_cdn_hosts = {h.strip().lower()
+                                  for h in self.overlay.passive_cdn_hosts
+                                  if h.strip()}
+        self.destructive_methods = set(self.overlay.destructive_methods)
+        self.dns_guard = DnsGuard(
+            scope_checker=self.host_checker,
+            excluded_cidrs=self.excluded_cidrs,
+            cname_denylist=self.overlay.effective_cname_denylist,
+            allow_loopback=bool(self.overlay.allow_loopback_targets),
+            allow_doc_ranges=bool(allow_doc_ranges),
+            max_cname_hops=config.max_cname_hops,
+            dns_timeout=config.dns_timeout,
+            resolver=resolver,
+        )
+        self._buckets: dict = {}
+        self._bucket_lock = threading.Lock()
+
+    # ── rate limiting ────────────────────────────────────────────────────
+
+    def _bucket_for(self, host: str) -> TokenBucket:
+        with self._bucket_lock:
+            bucket = self._buckets.get(host)
+            if bucket is None:
+                bucket = TokenBucket(self.effective_rps, self._bucket_capacity)
+                self._buckets[host] = bucket
+            return bucket
+
+    # ── shared gate helpers ──────────────────────────────────────────────
+
+    def _gate1_excluded(self, host: str) -> str | None:
+        """Explicit exclusion match → the exclusion pattern (else None)."""
+        host = host.strip().strip("[]").lower()
+        if _is_literal_ip(host):
+            ip = ipaddress.ip_address(host.strip("[]"))
+            for net in self.excluded_cidrs:
+                try:
+                    if ip in net:
+                        return str(net)
+                except TypeError:
+                    continue
+            return None
+        try:
+            expl = self.host_checker.explain(f"https://{host}/")
+        except Exception:
+            return "unparseable-host"
+        if expl.get("in_scope"):
+            return None
+        rule = expl.get("matched_rule")
+        if rule and "matches exclusion" in (expl.get("reason") or ""):
+            return str(rule)
+        return None
+
+    def _gate4_allowlisted(self, scheme: str, host: str, path: str) -> bool:
+        """Structured allowlist: ScopeChecker on the full URL, or a literal
+        IP inside a manifest allow CIDR."""
+        host = host.strip().strip("[]").lower()
+        if _is_literal_ip(host):
+            ip = ipaddress.ip_address(host)
+            for net in self.allow_cidrs:
+                try:
+                    if ip in net:
+                        return True
+                except TypeError:
+                    continue
+            return False
+        return bool(self.host_checker.is_in_scope(f"{scheme}://{host}{path}"))
+
+    def _gate2_denied_prefix(self, host: str, raw_path: str) -> str | None:
+        """Normalized-path exclusion across global, host-scoped and
+        manifest-derived prefix sets. Returns the matched prefix."""
+        norm = normalize_request_path(raw_path)
+        host = host.strip().strip("[]").lower()
+        for prefix in self.overlay.denied_path_prefixes:
+            if path_prefix_denies(norm, prefix):
+                return str(prefix)
+        for prefix in self.manifest_host_path_exclusions.get(host, []):
+            if path_prefix_denies(norm, prefix):
+                return str(prefix)
+        for prefix in self.overlay.host_denied_path_prefixes.get(host, []):
+            if path_prefix_denies(norm, prefix):
+                return str(prefix)
+        return None
+
+    def _gate0_valid(self, ctx: ProxyRequestContext) -> str | None:
+        """Scheme, port and Host/SNI anti-smuggling checks (None = ok)."""
+        if ctx.scheme not in ALLOWED_SCHEMES:
+            return f"SCHEME_NOT_ALLOWED:{ctx.scheme}"
+        if not (1 <= int(ctx.port) <= 65535):
+            return f"INVALID_PORT:{ctx.port}"
+        host_header = (ctx.headers or {}).get("host") or ""
+        if host_header.strip():
+            hh = host_header.strip().lower()
+            if hh.startswith("["):
+                hh_host = hh.split("]", 1)[0].lstrip("[")
+            elif ":" in hh and hh.rsplit(":", 1)[1].isdigit():
+                hh_host = hh.rsplit(":", 1)[0]
+            else:
+                hh_host = hh
+            if hh_host.strip("[]") != ctx.host:
+                return f"HOST_HEADER_MISMATCH:{hh_host}"
+        sni = (ctx.sni_host or "").strip().strip("[]").lower()
+        if sni and sni != ctx.host:
+            return f"SNI_HOST_MISMATCH:{sni}"
+        return None
+
+    def _authorize_target(self, ctx: ProxyRequestContext,
+                          do_dns: bool = True) -> PolicyDecision:
+        """Gates 1→2→3→4→6 for a target (used by CONNECT and redirects)."""
+        # Gate 1 — exclusions always win.
+        excl = self._gate1_excluded(ctx.host)
+        if excl:
+            return PolicyDecision.block(f"EXPLICIT_SCOPE_EXCLUSION:{ctx.host}",
+                                        extra={"matched_rule": excl})
+        # Gate 2 — L7 path exclusions.
+        denied = self._gate2_denied_prefix(ctx.host, ctx.path)
+        if denied:
+            return PolicyDecision.block(f"EXCLUDED_L7_PATH:{denied}")
+        # Gate 3 — passive CDN hosts skip the allowlist (read-only enforced
+        # per-request by the caller's Gate 3).
+        if ctx.host not in self.passive_cdn_hosts:
+            # Gate 4 — structured allowlist.
+            if not self._gate4_allowlisted(ctx.scheme, ctx.host, ctx.path):
+                return PolicyDecision.block(f"HOST_NOT_IN_ALLOWLIST:{ctx.host}")
+        # Gate 6 — pre-flight DNS/CNAME/IP safety + pinning.
+        if do_dns:
+            dns_res = self.dns_guard.verify_host(ctx.host)
+            if not dns_res.allowed:
+                return PolicyDecision.block(
+                    dns_res.reason,
+                    cname_chain=list(dns_res.cname_chain),
+                    extra={"cname_chain": list(dns_res.cname_chain),
+                           "resolved_ips": list(dns_res.resolved_ips)})
+            return PolicyDecision.allow(
+                "IN_SCOPE_VERIFIED",
+                pinned_ip=dns_res.pinned_ip,
+                cname_chain=list(dns_res.cname_chain))
+        return PolicyDecision.allow("IN_SCOPE_VERIFIED")
+
+    # ── CONNECT (pre-TLS) ────────────────────────────────────────────────
+
+    def evaluate_connect(self, host: str, port: int,
+                         client_ip: str = "") -> PolicyDecision:
+        """Authorize a CONNECT tunnel BEFORE any upstream TCP SYN."""
+        host = str(host or "").strip().strip("[]").lower()
+        port = int(port or 443)
+        if not (1 <= port <= 65535):
+            return PolicyDecision.block(f"INVALID_PORT:{port}")
+        if not host:
+            return PolicyDecision.block("EMPTY_CONNECT_AUTHORITY")
+        ctx = ProxyRequestContext(method="CONNECT", scheme="https", host=host,
+                                  port=port, path="/", headers={},
+                                  client_ip=client_ip)
+        return self._authorize_target(ctx, do_dns=True)
+
+    # ── full request chain ───────────────────────────────────────────────
+
+    def evaluate_request(self, ctx: ProxyRequestContext) -> PolicyDecision:
+        """The full 9-gate request evaluation."""
+        # Gate 0
+        g0 = self._gate0_valid(ctx)
+        if g0:
+            return PolicyDecision.block(g0)
+        # Gate 1
+        excl = self._gate1_excluded(ctx.host)
+        if excl:
+            return PolicyDecision.block(f"EXPLICIT_SCOPE_EXCLUSION:{ctx.host}",
+                                        extra={"matched_rule": excl})
+        # Gate 2
+        denied = self._gate2_denied_prefix(ctx.host, ctx.path)
+        if denied:
+            return PolicyDecision.block(f"EXCLUDED_L7_PATH:{denied}")
+        # Gate 3 — passive CDN read-only
+        if ctx.host in self.passive_cdn_hosts:
+            if ctx.method not in _PASSIVE_READ_METHODS:
+                return PolicyDecision.block(
+                    f"PASSIVE_CDN_MUTATION_FORBIDDEN:{ctx.method}")
+        else:
+            # Gate 4 — structured allowlist
+            if not self._gate4_allowlisted(ctx.scheme, ctx.host, ctx.path):
+                return PolicyDecision.block(f"HOST_NOT_IN_ALLOWLIST:{ctx.host}")
+        # Gate 5 — destructive method firewall
+        if ctx.method in self.destructive_methods:
+            return PolicyDecision.block(f"DESTRUCTIVE_HTTP_VERB_BLOCKED:{ctx.method}")
+        # Gate 6 — pre-flight DNS / CNAME / IP pinning
+        dns_res = self.dns_guard.verify_host(ctx.host)
+        if not dns_res.allowed:
+            return PolicyDecision.block(
+                dns_res.reason,
+                cname_chain=list(dns_res.cname_chain),
+                extra={"cname_chain": list(dns_res.cname_chain),
+                       "resolved_ips": list(dns_res.resolved_ips)})
+        # Gate 7 — per-host token-bucket rate limit
+        allowed, retry_after = self._bucket_for(ctx.host).try_consume()
+        if not allowed:
+            return PolicyDecision(
+                False, "RATE_LIMITED", 429,
+                f"RATE_LIMIT_EXCEEDED:{self.effective_rps:g}_RPS",
+                pinned_ip=dns_res.pinned_ip,
+                cname_chain=list(dns_res.cname_chain),
+                retry_after=retry_after)
+        # Gate 8 — mandatory header stamping
+        return PolicyDecision.allow(
+            "IN_SCOPE_VERIFIED",
+            pinned_ip=dns_res.pinned_ip,
+            cname_chain=list(dns_res.cname_chain),
+            inject_headers=dict(self.effective_mandatory_headers))
+
+    # ── Gate 9 — redirect jailbreak prevention ───────────────────────────
+
+    def evaluate_redirect(self, source_url: str, status_code: int,
+                          location_header: str) -> PolicyDecision:
+        status_code = int(status_code or 0)
+        location = str(location_header or "").strip()
+        if status_code not in REDIRECT_STATUS_CODES or not location:
+            return PolicyDecision.allow("NO_REDIRECT_TO_EVALUATE")
+
+        resolved = urllib.parse.urljoin(str(source_url), location)
+        try:
+            parsed = urllib.parse.urlsplit(resolved)
+        except ValueError as exc:
+            return PolicyDecision(
+                False, "BLOCK_REDIRECT", 403,
+                f"OUT_OF_SCOPE_REDIRECT_TARGET:UNPARSEABLE:{type(exc).__name__}",
+                extra={"redirect_location": resolved})
+
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in REDIRECT_SCHEMES:
+            return PolicyDecision(
+                False, "BLOCK_REDIRECT", 403,
+                f"OUT_OF_SCOPE_REDIRECT_SCHEME:{scheme or 'empty'}",
+                extra={"redirect_location": resolved})
+
+        target_host = (parsed.hostname or "").strip().strip("[]").lower()
+        if not target_host:
+            return PolicyDecision(
+                False, "BLOCK_REDIRECT", 403,
+                "OUT_OF_SCOPE_REDIRECT_TARGET:NO_HOST",
+                extra={"redirect_location": resolved})
+        target_port = parsed.port or _DEFAULT_PORT.get(scheme, 80)
+        target_path = normalize_request_path(parsed.path or "/")
+
+        ctx = ProxyRequestContext(
+            method="GET", scheme=scheme, host=target_host,
+            port=target_port, path=target_path, full_url=resolved)
+        decision = self._authorize_target(ctx, do_dns=True)
+        if not decision.allowed:
+            return PolicyDecision(
+                False, "BLOCK_REDIRECT", 403,
+                f"OUT_OF_SCOPE_REDIRECT_TARGET:{decision.reason}",
+                extra={"redirect_location": resolved})
+        return PolicyDecision.allow(
+            "REDIRECT_TARGET_IN_SCOPE",
+            pinned_ip=decision.pinned_ip,
+            cname_chain=list(decision.cname_chain),
+            extra={"redirect_location": resolved})
+
+
+# ── manifest pattern helpers ─────────────────────────────────────────────────
+
+def _extract_cidrs(patterns) -> tuple:
+    """IPv4/IPv6 networks among manifest/overlay patterns (CIDR or single
+    IP forms). ``ipaddress.ip_network`` itself rejects anything with letters
+    (domains/paths) or an ambiguous encoding — mirroring the shared parser
+    semantics in tools/scope_checker._try_ip_network."""
+    nets: list = []
+    for raw in patterns or ():
+        text = str(raw).strip().lower()
+        if not text or "*" in text:
+            continue
+        if "://" in text:
+            text = text.split("://", 1)[1]
+        try:
+            nets.append(ipaddress.ip_network(text, strict=False))
+        except ValueError:
+            continue
+    return tuple(nets)
+
+
+def _extract_host_path_exclusions(patterns) -> dict:
+    """Host-scoped denied path prefixes from manifest exclude_patterns with
+    a path component, e.g. ``app.example/private`` → ``/private`` on
+    ``app.example`` (so compiled-manifest L7 exclusions work automatically)."""
+    out: dict = {}
+    for raw in patterns or ():
+        text = str(raw).strip().lower()
+        if not text or "*" in text:
+            continue
+        if "://" in text:
+            text = text.split("://", 1)[1]
+        if "/" not in text:
+            continue
+        try:
+            ipaddress.ip_network(text, strict=False)
+            continue  # a CIDR, not a host/path exclusion
+        except ValueError:
+            pass
+        host, sep, rest = text.partition("/")
+        if not sep or not rest:
+            continue
+        host = host.split(":")[0].strip()
+        if not host:
+            continue
+        path = "/" + rest.lstrip("/")
+        out.setdefault(host, [])
+        if path not in out[host]:
+            out[host].append(path)
+    return out

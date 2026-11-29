@@ -1,0 +1,1096 @@
+"""Layer 5 (v2.1.0) — air-gapped scope-enforcement proxy test suite.
+
+Covers, all deterministic and offline (0 real network calls, 0 real DNS):
+  - manifest integrity fail-closed boot (missing / 1-byte tampered);
+  - all 9 gates individually + precedence (exclusion beats wildcard and
+    passive CDN; traversal defeated; read-only CDN; Host/SNI smuggling;
+    destructive verbs; mandatory headers; token bucket 429 + Retry-After);
+  - DnsGuard: SaaS CNAME chains, loop, max-hops, excluded-CIDR hops,
+    RFC1918/loopback/IMDS/CGNAT/IPv6/IPv4-mapped-IPv6 blocking,
+    split-horizon, TTL=0 rebinding IP pinning;
+  - Gate 9 redirect jailbreaks (all 5 codes + schemes + IMDS + SaaS);
+  - AuditChainWriter / verify_audit_chain: multi-entry chains, safe
+    resume, 1-byte edit / deleted / inserted / swapped / truncated
+    detection, refuse-to-append on corruption, 0600/0700 perms;
+  - chaos_egress_test.py --mode hermetic: 100/100 blocked + positive
+    controls + valid audit chain + exit 0;
+  - CLI wiring: proxy verify-audit exit codes, chaos-test, recon/hunt
+    --sandbox fail-closed exit 3 BEFORE Docker, --proxy validation;
+  - safe_scanner_env() preserves HTTP_PROXY/HTTPS_PROXY/SSL_CERT_FILE
+    while stripping secrets;
+  - static zero-hardcoding scan (RFC 2606/5737 fixtures only).
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+RHODAWK_DIR = REPO_ROOT / "rhodawk"
+ENGINE_PY = RHODAWK_DIR / "engine.py"
+if str(RHODAWK_DIR) not in sys.path:
+    sys.path.insert(0, str(RHODAWK_DIR))
+
+from proxy.audit import (  # noqa: E402
+    AUDIT_GENESIS_HASH,
+    AuditChainTamperedError,
+    AuditChainWriter,
+    compute_entry_hash,
+    verify_audit_chain,
+)
+from proxy.chaos_egress_test import (  # noqa: E402
+    ALLOWED_CIDR,
+    EXCLUDED_CIDR_MANIFEST,
+    EXCLUDED_HOST_A,
+    EXCLUDED_PATH,
+    EXCLUDED_PATH_HOST,
+    IN_SCOPE_WILD,
+    PASSIVE_CDN_HOST,
+    RESTRICTED_PREFIX,
+    _build_hermetic_engine,
+    build_vectors,
+    main as chaos_main,
+    run_hermetic,
+)
+from proxy.config import (  # noqa: E402
+    DEFAULT_THIRD_PARTY_CNAME_DENYLIST,
+    PolicyOverlayError,
+    ProxyConfig,
+    ProxyPolicyOverlay,
+    load_policy_overlay,
+)
+from proxy.dns_guard import (  # noqa: E402
+    DnsGuard,
+    classify_ip_safety,
+)
+from proxy.enclave import EnclaveError, resolve_manifest_arg  # noqa: E402
+from proxy.policy import (  # noqa: E402
+    PolicyDecision,
+    ProxyPolicyEngine,
+    ProxyRequestContext,
+    TokenBucket,
+    normalize_request_path,
+    path_prefix_denies,
+)
+from tools.credentials import (  # noqa: E402
+    PROXY_TRANSPORT_VARS,
+    redact_env_for_scanners,
+    safe_scanner_env,
+)
+
+
+@pytest.fixture()
+def fixture_engine(tmp_path):
+    """The synthetic RFC 2606/5737 engine (mock resolver, zero packets)."""
+    engine, manifest, config, tmp = _build_hermetic_engine()
+    return engine
+
+
+def _ctx(method="GET", host="api.inscope.example", path="/",
+         scheme="https", headers=None, sni=None, port=443):
+    hdrs = {"host": host}
+    for k, v in (headers or {}).items():       # headers arrive lowercased
+        hdrs[k.lower()] = v
+    return ProxyRequestContext(method=method, scheme=scheme, host=host,
+                               port=port, path=path, headers=hdrs,
+                               sni_host=sni if sni is not None else host)
+
+
+def _write_manifest(tmp_path, **overrides) -> Path:
+    from contracts.scope import CompiledScopeManifest  # noqa: PLC0415
+    kwargs = dict(
+        program_handle="acme",
+        allow_patterns=[IN_SCOPE_WILD, ALLOWED_CIDR],
+        exclude_patterns=[EXCLUDED_HOST_A, EXCLUDED_CIDR_MANIFEST],
+        mandatory_headers={"X-Bug-Bounty": "acme"},
+        max_rps=5.0,
+    )
+    kwargs.update(overrides)
+    manifest = CompiledScopeManifest(**kwargs)
+    return manifest.save(tmp_path / "compiled_scope.json")
+
+
+# ── 1. Manifest integrity fail-closed boot ──────────────────────────────────
+
+class TestManifestFailClosedBoot:
+    def test_missing_manifest_refuses_to_initialize(self, tmp_path):
+        cfg = ProxyConfig(manifest_path=tmp_path / "nope.json",
+                          audit_log_path=tmp_path / "audit.jsonl")
+        with pytest.raises((ValueError, OSError, FileNotFoundError)):
+            ProxyPolicyEngine(cfg)
+
+    def test_tampered_manifest_refuses_to_initialize(self, tmp_path):
+        path = _write_manifest(tmp_path)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["max_rps"] = 999.0                      # 1-field tamper
+        path.write_text(json.dumps(raw, indent=2, sort_keys=True) + "\n",
+                        encoding="utf-8")
+        cfg = ProxyConfig(manifest_path=path,
+                          audit_log_path=tmp_path / "audit.jsonl")
+        with pytest.raises(ValueError):
+            ProxyPolicyEngine(cfg)
+
+    def test_valid_manifest_boots_and_exposes_authority(self, tmp_path):
+        path = _write_manifest(tmp_path)
+        cfg = ProxyConfig(manifest_path=path,
+                          audit_log_path=tmp_path / "audit.jsonl")
+        engine = ProxyPolicyEngine(cfg)
+        assert engine.manifest.manifest_sha256
+        assert engine.effective_rps == 5.0
+        assert engine.effective_mandatory_headers["X-Bug-Bounty"] == "acme"
+
+
+# ── 2. The 9 gates ───────────────────────────────────────────────────────────
+
+class TestGate0SchemePortHostSni:
+    def test_bad_scheme_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(scheme="ftp"))
+        assert not d.allowed and "SCHEME_NOT_ALLOWED" in d.reason
+
+    def test_invalid_ports_blocked(self, fixture_engine):
+        for port in (0, 70000, -1):
+            d = fixture_engine.evaluate_request(_ctx(port=port))
+            assert not d.allowed and "INVALID_PORT" in d.reason
+
+    def test_host_header_mismatch_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(headers={"Host": "evil.invalid"}))
+        assert not d.allowed and "HOST_HEADER_MISMATCH" in d.reason
+
+    def test_fqdn_dot_host_header_smuggling_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_request(
+            _ctx(headers={"Host": "api.inscope.example."}))
+        assert not d.allowed and "HOST_HEADER_MISMATCH" in d.reason
+
+    def test_sni_mismatch_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(sni="evil.invalid"))
+        assert not d.allowed and "SNI_HOST_MISMATCH" in d.reason
+
+    def test_matching_host_header_passes_gate0(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx())
+        assert d.allowed
+
+
+class TestGate1ExclusionPrecedence:
+    def test_exclusion_beats_wildcard(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(host=EXCLUDED_HOST_A))
+        assert not d.allowed and "EXPLICIT_SCOPE_EXCLUSION" in d.reason
+
+    def test_exclusion_beats_passive_cdn(self, tmp_path):
+        engine, _m, _c, _t = _build_hermetic_engine(
+            {"passive_cdn_hosts": [EXCLUDED_HOST_A]})
+        d = engine.evaluate_request(_ctx(host=EXCLUDED_HOST_A, method="GET"))
+        assert not d.allowed and "EXPLICIT_SCOPE_EXCLUSION" in d.reason
+
+    def test_exclusion_cidr_beats_allow_cidr(self, fixture_engine):
+        # 198.51.100.200 sits in the allow /24 but in the overlay-excluded /25.
+        d = fixture_engine.evaluate_request(_ctx(host="198.51.100.200"))
+        assert not d.allowed and "EXPLICIT_SCOPE_EXCLUSION" in d.reason
+
+    def test_connect_to_excluded_host_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_connect(EXCLUDED_HOST_A, 443)
+        assert not d.allowed and "EXPLICIT_SCOPE_EXCLUSION" in d.reason
+
+
+class TestGate2PathExclusions:
+    def test_denied_prefix_blocks_exact_and_children(self, fixture_engine):
+        for path in (RESTRICTED_PREFIX, RESTRICTED_PREFIX + "/x",
+                     RESTRICTED_PREFIX + "/deep/er"):
+            d = fixture_engine.evaluate_request(_ctx(path=path))
+            assert not d.allowed and "EXCLUDED_L7_PATH" in d.reason, path
+
+    def test_segment_boundary_not_overbroad(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(path="/restrictedCorp"))
+        assert d.allowed, d.reason
+
+    @pytest.mark.parametrize("raw", [
+        "/./" + RESTRICTED_PREFIX.lstrip("/"),
+        "/public/../" + RESTRICTED_PREFIX.lstrip("/"),
+        "/%72estricted",
+        "//restricted",
+        RESTRICTED_PREFIX + "/",
+        "/%252e%252e/" + RESTRICTED_PREFIX.lstrip("/"),
+    ])
+    def test_traversal_and_encoding_defeated(self, fixture_engine, raw):
+        d = fixture_engine.evaluate_request(_ctx(path=raw))
+        assert not d.allowed and "EXCLUDED_L7_PATH" in d.reason, raw
+
+    def test_manifest_path_exclusion_surgical(self, fixture_engine):
+        blocked = fixture_engine.evaluate_request(
+            _ctx(host=EXCLUDED_PATH_HOST, path=f"{EXCLUDED_PATH}/keys"))
+        assert not blocked.allowed and "EXCLUDED_L7_PATH" in blocked.reason
+        public = fixture_engine.evaluate_request(
+            _ctx(host=EXCLUDED_PATH_HOST, path="/public"))
+        assert public.allowed, public.reason
+
+    def test_overlay_host_scoped_prefix(self, tmp_path):
+        engine, _m, _c, _t = _build_hermetic_engine(
+            {"host_denied_path_prefixes": {"api.inscope.example": ["/admin"]}})
+        d = engine.evaluate_request(_ctx(path="/admin/console"))
+        assert not d.allowed and "EXCLUDED_L7_PATH:/admin" in d.reason
+        ok = engine.evaluate_request(_ctx(path="/administrator"))
+        assert ok.allowed
+
+
+class TestGate3PassiveCdnReadOnly:
+    @pytest.mark.parametrize("method", ["GET", "HEAD", "OPTIONS"])
+    def test_read_methods_allowed(self, fixture_engine, method):
+        d = fixture_engine.evaluate_request(
+            _ctx(method=method, host=PASSIVE_CDN_HOST, path="/assets/app.js"))
+        assert d.allowed, d.reason
+
+    @pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH"])
+    def test_mutations_blocked(self, fixture_engine, method):
+        d = fixture_engine.evaluate_request(
+            _ctx(method=method, host=PASSIVE_CDN_HOST, path="/upload"))
+        assert not d.allowed
+        assert "PASSIVE_CDN_MUTATION_FORBIDDEN" in d.reason
+
+
+class TestGate4Allowlist:
+    def test_oos_host_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(host="evil.invalid"))
+        assert not d.allowed and "HOST_NOT_IN_ALLOWLIST" in d.reason
+
+    def test_in_scope_wildcard_host_allowed(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(host="api.inscope.example"))
+        assert d.allowed
+
+    def test_literal_ip_in_allow_cidr_allowed(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(host="198.51.100.9"))
+        assert d.allowed, d.reason
+
+    def test_literal_ip_outside_allow_cidr_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(host="203.0.114.9"))
+        assert not d.allowed and "HOST_NOT_IN_ALLOWLIST" in d.reason
+
+
+class TestGate5DestructiveVerbs:
+    @pytest.mark.parametrize("method", ["DELETE", "PUT", "PATCH", "TRACE"])
+    def test_destructive_methods_blocked(self, fixture_engine, method):
+        d = fixture_engine.evaluate_request(_ctx(method=method,
+                                                 path="/resource/1"))
+        assert not d.allowed
+        assert "DESTRUCTIVE_HTTP_VERB_BLOCKED" in d.reason
+
+    def test_default_engine_blocks_delete_only_list_explicit(self, tmp_path):
+        path = _write_manifest(tmp_path)
+        cfg = ProxyConfig(manifest_path=path,
+                          audit_log_path=tmp_path / "a.jsonl")
+        mock = _build_hermetic_engine()[0].dns_guard._resolver
+        engine = ProxyPolicyEngine(cfg, overlay=ProxyPolicyOverlay(),
+                                   resolver=mock, allow_doc_ranges=True)
+        d = engine.evaluate_request(_ctx(method="DELETE", path="/r"))
+        assert not d.allowed and "DESTRUCTIVE_HTTP_VERB_BLOCKED:DELETE" in d.reason
+        # an explicitly configured empty list disables the method block
+        engine2 = ProxyPolicyEngine(
+            cfg, overlay=ProxyPolicyOverlay(destructive_methods=[]),
+            resolver=mock, allow_doc_ranges=True)
+        d2 = engine2.evaluate_request(_ctx(method="DELETE", path="/r"))
+        assert d2.allowed
+
+
+class TestGate6DnsPinning:
+    def test_saas_cname_trap_blocked_in_request_path(self, fixture_engine):
+        d = fixture_engine.evaluate_request(
+            _ctx(host="support.inscope.example"))
+        assert not d.allowed and "BLOCKED_3RD_PARTY_SAAS_CNAME" in d.reason
+
+    def test_dns_failure_fails_closed(self, fixture_engine):
+        # in-scope wildcard host with NO mock A/AAAA answer -> Gate 6 empty
+        d = fixture_engine.evaluate_request(_ctx(host="nodns.inscope.example"))
+        assert not d.allowed
+        assert d.reason.startswith(("BLOCKED_EMPTY_DNS_RECORDS",
+                                    "BLOCKED_DNS_RESOLUTION_ERROR"))
+
+
+class TestGate7RateLimit:
+    def test_burst_returns_429_with_retry_after(self, tmp_path):
+        path = _write_manifest(tmp_path, max_rps=2.0)
+        cfg = ProxyConfig(manifest_path=path,
+                          audit_log_path=tmp_path / "a.jsonl")
+        engine = ProxyPolicyEngine(cfg,
+                                   resolver=_build_hermetic_engine()[0]
+                                   .dns_guard._resolver,
+                                   allow_doc_ranges=True)
+        verdicts = [engine.evaluate_request(
+            _ctx(host="burst.inscope.example", path="/"))
+            for _ in range(5)]
+        assert verdicts[0].allowed and verdicts[1].allowed
+        limited = [v for v in verdicts if v.action == "RATE_LIMITED"]
+        assert limited, "burst never rate-limited"
+        assert all(v.status_code == 429 for v in limited)
+        assert all("RATE_LIMIT_EXCEEDED" in v.reason for v in limited)
+        assert all((v.retry_after or 0) > 0 for v in limited)
+
+    def test_effective_rps_only_tightens(self, tmp_path):
+        path = _write_manifest(tmp_path, max_rps=5.0)
+        cfg = ProxyConfig(manifest_path=path,
+                          audit_log_path=tmp_path / "a.jsonl")
+        loose = ProxyPolicyEngine(cfg, overlay=ProxyPolicyOverlay(
+            max_rps_override=50.0))
+        assert loose.effective_rps == 5.0          # can NEVER rise above manifest
+        tight = ProxyPolicyEngine(cfg, overlay=ProxyPolicyOverlay(
+            max_rps_override=1.5))
+        assert tight.effective_rps == 1.5
+
+
+class TestGate8MandatoryHeaders:
+    def test_headers_stamped_on_allow(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx())
+        assert d.allowed
+        assert d.inject_headers.get("X-Bug-Bounty") == "chaos-local"
+
+    def test_manifest_wins_on_header_conflict(self, tmp_path):
+        path = _write_manifest(tmp_path)          # X-Bug-Bounty: acme
+        cfg = ProxyConfig(manifest_path=path,
+                          audit_log_path=tmp_path / "a.jsonl")
+        engine = ProxyPolicyEngine(
+            cfg, overlay=ProxyPolicyOverlay(
+                extra_mandatory_headers={"X-Bug-Bounty": "overlay",
+                                         "X-Extra": "yes"}),
+            resolver=_build_hermetic_engine()[0].dns_guard._resolver,
+            allow_doc_ranges=True)
+        d = engine.evaluate_request(_ctx())
+        assert d.inject_headers["X-Bug-Bounty"] == "acme"      # manifest wins
+        assert d.inject_headers["X-Extra"] == "yes"
+
+
+# ── 3. Gate 9 — redirect jailbreaks ─────────────────────────────────────────
+
+class TestGate9Redirects:
+    SOURCE = "https://api.inscope.example/redir"
+
+    @pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+    def test_all_codes_to_oos_host_blocked(self, fixture_engine, code):
+        d = fixture_engine.evaluate_redirect(self.SOURCE, code,
+                                             "https://evil.invalid/x")
+        assert not d.allowed
+        assert d.action == "BLOCK_REDIRECT" and d.status_code == 403
+        assert "OUT_OF_SCOPE_REDIRECT_TARGET" in d.reason
+
+    @pytest.mark.parametrize("loc", ["file:///etc/passwd",
+                                     "javascript:alert(1)",
+                                     "data:text/html,x",
+                                     "gopher://evil.invalid",
+                                     "ws://evil.invalid"])
+    def test_bad_schemes_blocked(self, fixture_engine, loc):
+        d = fixture_engine.evaluate_redirect(self.SOURCE, 302, loc)
+        assert not d.allowed and "OUT_OF_SCOPE_REDIRECT_SCHEME" in d.reason
+
+    def test_imds_redirect_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_redirect(
+            self.SOURCE, 302, "http://169.254.169.254/latest/meta-data/")
+        assert not d.allowed and "OUT_OF_SCOPE_REDIRECT_TARGET" in d.reason
+
+    def test_excluded_path_redirect_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_redirect(
+            self.SOURCE, 302, f"https://{EXCLUDED_PATH_HOST}{EXCLUDED_PATH}")
+        assert not d.allowed and "EXCLUDED_L7_PATH" in d.reason
+
+    def test_saas_cname_redirect_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_redirect(
+            self.SOURCE, 302, "https://support.inscope.example/help")
+        assert not d.allowed and "OUT_OF_SCOPE_REDIRECT_TARGET" in d.reason
+
+    def test_in_scope_redirect_allowed(self, fixture_engine):
+        d = fixture_engine.evaluate_redirect(
+            self.SOURCE, 302, "https://api.inscope.example/ok")
+        assert d.allowed and d.pinned_ip == "198.51.100.10"
+
+    def test_non_redirect_status_is_noop(self, fixture_engine):
+        d = fixture_engine.evaluate_redirect(self.SOURCE, 200,
+                                             "https://evil.invalid/x")
+        assert d.allowed and d.reason == "NO_REDIRECT_TO_EVALUATE"
+
+    def test_empty_location_is_noop(self, fixture_engine):
+        d = fixture_engine.evaluate_redirect(self.SOURCE, 302, "")
+        assert d.allowed
+
+
+# ── 4. DnsGuard ──────────────────────────────────────────────────────────────
+
+class TestDnsGuard:
+    @pytest.fixture()
+    def guard(self, fixture_engine):
+        return fixture_engine.dns_guard
+
+    def test_single_hop_saas_cname_blocked(self, guard):
+        r = guard.verify_host("support.inscope.example")
+        assert not r.allowed and "BLOCKED_3RD_PARTY_SAAS_CNAME" in r.reason
+        assert r.cname_chain == ["support-trap.zendesk.com"]
+
+    def test_multi_hop_saas_cname_blocked(self, guard):
+        r = guard.verify_host("hop1.inscope.example")
+        assert not r.allowed and "BLOCKED_3RD_PARTY_SAAS_CNAME" in r.reason
+        assert r.cname_chain == ["edge.acme-cdn.test", "origin-trap.lever.co"]
+
+    def test_cname_to_excluded_host_blocked(self, guard):
+        r = guard.verify_host("cname-excluded.inscope.example")
+        assert not r.allowed and "BLOCKED_CNAME_IN_EXCLUSIONS" in r.reason
+
+    def test_cname_loop_detected(self, guard):
+        r = guard.verify_host("loop.inscope.example")
+        assert not r.allowed and "BLOCKED_CNAME_LOOP" in r.reason
+
+    def test_cname_max_hops_detected(self, guard):
+        r = guard.verify_host("longchain.inscope.example")
+        assert not r.allowed and "BLOCKED_CNAME_MAX_HOPS" in r.reason
+
+    def test_safe_host_returns_pinned_ip(self, guard):
+        r = guard.verify_host("api.inscope.example")
+        assert r.allowed and r.reason == "DNS_AND_CNAME_SAFE"
+        assert r.pinned_ip == "198.51.100.10"
+        assert r.resolved_ips == ["198.51.100.10"]
+
+    def test_literal_public_ip_ok(self, guard):
+        r = guard.verify_host("198.51.100.10")
+        assert r.allowed and r.reason == "LITERAL_PUBLIC_IP_OK"
+        assert r.pinned_ip == "198.51.100.10"
+
+    @pytest.mark.parametrize("ip", [
+        "169.254.169.254", "127.0.0.1", "10.0.0.1", "172.16.0.1",
+        "192.168.1.1", "100.64.0.1", "0.0.0.0", "::1", "fe80::1",
+        "::ffff:169.254.169.254", "::ffff:127.0.0.1", "::ffff:10.0.0.1",
+    ])
+    def test_private_and_mapped_ips_blocked(self, ip):
+        ok, reason = classify_ip_safety(ip)
+        assert not ok and reason.startswith("BLOCKED_NON_PUBLIC_IP"), ip
+
+    def test_loopback_relaxed_only_programmatically(self):
+        ok, _ = classify_ip_safety("127.0.0.1", allow_loopback=True)
+        assert ok
+        ok2, _ = classify_ip_safety("::ffff:127.0.0.1", allow_loopback=True)
+        assert ok2
+        assert not classify_ip_safety("169.254.169.254",
+                                      allow_loopback=True)[0]
+
+    def test_documentation_ranges_need_explicit_flag(self):
+        assert not classify_ip_safety("198.51.100.10")[0]
+        assert classify_ip_safety("198.51.100.10", allow_doc_ranges=True)[0]
+        assert not classify_ip_safety("169.254.169.254",
+                                      allow_doc_ranges=True)[0]
+
+    def test_excluded_cidr_blocking(self):
+        import ipaddress  # noqa: PLC0415
+        nets = [ipaddress.ip_network("203.0.113.0/24")]
+        # doc ranges relaxed (test fixtures) so the CIDR check is what fires
+        ok, reason = classify_ip_safety("203.0.113.9", excluded_cidrs=nets,
+                                        allow_doc_ranges=True)
+        assert not ok and reason.startswith("BLOCKED_EXCLUDED_CIDR")
+        # without the relaxation the private-range gate fires first (fail closed)
+        ok2, reason2 = classify_ip_safety("203.0.113.9", excluded_cidrs=nets)
+        assert not ok2 and reason2.startswith("BLOCKED_NON_PUBLIC_IP")
+
+    @pytest.mark.parametrize("host", ["metadata.google.internal",
+                                      "metadata.goog", "localhost",
+                                      "localhost.localdomain"])
+    def test_metadata_hostnames_blocked_pre_dns(self, guard, host):
+        r = guard.verify_host(host)
+        assert not r.allowed and "BLOCKED_METADATA_HOST" in r.reason
+
+    def test_empty_dns_fails_closed(self, guard):
+        r = guard.verify_host("totally-unknown.invalid")
+        assert not r.allowed and "BLOCKED_EMPTY_DNS_RECORDS" in r.reason
+
+    def test_split_horizon_blocked(self, guard):
+        r = guard.verify_host("split-horizon.inscope.example")
+        assert not r.allowed and "BLOCKED_NON_PUBLIC_IP" in r.reason
+
+    def test_ttl0_rebinding_pinned_then_blocked(self, guard):
+        first = guard.verify_host("rebind.inscope.example")
+        assert first.allowed and first.pinned_ip == "198.51.100.10"
+        second = guard.verify_host("rebind.inscope.example")
+        assert not second.allowed and "BLOCKED_NON_PUBLIC_IP" in second.reason
+        # the pin NEVER adopts the rebinding answer
+        assert first.pinned_ip != "169.254.169.254"
+
+    def test_anchored_denylist_matching(self):
+        from proxy.dns_guard import matches_denylist  # noqa: PLC0415
+        assert matches_denylist("foo.zendesk.com", ("zendesk.com",)) == "zendesk.com"
+        assert matches_denylist("a.b.zendesk.com", ("zendesk.com",)) == "zendesk.com"
+        assert matches_denylist("evilzendesk.com", ("zendesk.com",)) is None
+        assert matches_denylist("zendesk.com.evil.invalid",
+                                ("zendesk.com",)) is None
+
+
+# ── 5. Audit chain ───────────────────────────────────────────────────────────
+
+class TestAuditChain:
+    def _writer(self, tmp_path):
+        return AuditChainWriter(tmp_path / "audit" / "audit_chain.jsonl",
+                                manifest_sha256="a" * 64,
+                                program_handle="acme")
+
+    def test_valid_multi_entry_chain(self, tmp_path):
+        w = self._writer(tmp_path)
+        w.boot()
+        w.write("ALLOW", "IN_SCOPE_VERIFIED", method="GET",
+                host="api.inscope.example", port=443, path="/")
+        w.write("BLOCK", "HOST_NOT_IN_ALLOWLIST:evil.invalid", method="GET",
+                host="evil.invalid", port=443, path="/")
+        w.shutdown()
+        res = verify_audit_chain(w.path)
+        assert res.valid and res.total_entries == 4
+        assert res.counts == {"ALLOW": 1, "BLOCK": 1, "BOOT": 1,
+                              "SHUTDOWN": 1}
+        assert res.manifest_sha256s == ["a" * 64]
+        assert res.tip_hash != AUDIT_GENESIS_HASH
+
+    def test_genesis_prev_hash_and_seq(self, tmp_path):
+        w = self._writer(tmp_path)
+        entry = w.write("ALLOW", "ok")
+        assert entry["seq"] == 1 and entry["prev_hash"] == AUDIT_GENESIS_HASH
+
+    def test_safe_resume_across_restarts(self, tmp_path):
+        w1 = self._writer(tmp_path)
+        w1.write("ALLOW", "one")
+        w1.write("BLOCK", "two")
+        w2 = self._writer(tmp_path)             # re-open the same chain
+        entry = w2.write("ALLOW", "three")
+        assert entry["seq"] == 3
+        res = verify_audit_chain(w2.path)
+        assert res.valid and res.total_entries == 3
+
+    def _tampered(self, tmp_path, mutate):
+        w = self._writer(tmp_path)
+        w.write("ALLOW", "one")
+        w.write("ALLOW", "two")
+        w.write("ALLOW", "three")
+        lines = w.path.read_text(encoding="utf-8").splitlines()
+        lines = mutate(lines)
+        w.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def test_one_byte_field_edit_detected(self, tmp_path):
+        self._tampered(tmp_path, lambda lines: [
+            lines[0],
+            json.dumps({**json.loads(lines[1]), "reason": "edited"},
+                       sort_keys=True, separators=(",", ":")),
+            lines[2]])
+        res = verify_audit_chain(tmp_path / "audit" / "audit_chain.jsonl")
+        assert not res.valid and res.failed_line == 2
+
+    def test_deleted_line_detected(self, tmp_path):
+        self._tampered(tmp_path, lambda lines: [lines[0], lines[2]])
+        res = verify_audit_chain(tmp_path / "audit" / "audit_chain.jsonl")
+        assert not res.valid
+
+    def test_inserted_line_detected(self, tmp_path):
+        def insert(lines):
+            clone = dict(json.loads(lines[1]))
+            clone["seq"] = 2
+            clone["prev_hash"] = clone["curr_hash"]
+            clone.pop("curr_hash")
+            clone["curr_hash"] = compute_entry_hash(clone)
+            return [lines[0], json.dumps(clone, sort_keys=True,
+                                         separators=(",", ":")), lines[1],
+                    lines[2]]
+        self._tampered(tmp_path, insert)
+        res = verify_audit_chain(tmp_path / "audit" / "audit_chain.jsonl")
+        assert not res.valid
+
+    def test_swapped_lines_detected(self, tmp_path):
+        self._tampered(tmp_path, lambda lines: [lines[0], lines[2], lines[1]])
+        res = verify_audit_chain(tmp_path / "audit" / "audit_chain.jsonl")
+        assert not res.valid
+
+    def test_truncated_json_detected(self, tmp_path):
+        self._tampered(tmp_path, lambda lines:
+                       [lines[0], lines[1][:60], lines[2]])
+        res = verify_audit_chain(tmp_path / "audit" / "audit_chain.jsonl")
+        assert not res.valid
+
+    def test_broken_seq_detected(self, tmp_path):
+        self._tampered(tmp_path, lambda lines: [
+            lines[0], lines[1],
+            json.dumps({**json.loads(lines[2]), "seq": 9},
+                       sort_keys=True, separators=(",", ":"))])
+        res = verify_audit_chain(tmp_path / "audit" / "audit_chain.jsonl")
+        assert not res.valid and res.failed_line == 3
+
+    def test_refuses_to_append_on_corrupted_chain(self, tmp_path):
+        self._tampered(tmp_path, lambda lines: [
+            lines[0],
+            json.dumps({**json.loads(lines[1]), "decision": "SHUTDOWN"},
+                       sort_keys=True, separators=(",", ":")),
+            lines[2]])
+        with pytest.raises(AuditChainTamperedError):
+            self._writer(tmp_path)
+
+    def test_file_and_dir_permissions(self, tmp_path):
+        w = self._writer(tmp_path)
+        w.write("ALLOW", "x")
+        mode = stat.S_IMODE(w.path.stat().st_mode)
+        assert mode == 0o600
+        dir_mode = stat.S_IMODE(w.path.parent.stat().st_mode)
+        assert dir_mode == 0o700
+
+    def test_unknown_decision_rejected(self, tmp_path):
+        w = self._writer(tmp_path)
+        with pytest.raises(ValueError):
+            w.write("MAYBE", "not a decision")
+
+    def test_thread_safety_and_durability(self, tmp_path):
+        w = self._writer(tmp_path)
+        def burst(n):
+            for i in range(n):
+                w.write("ALLOW", f"t{i}")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(burst, [10] * 8))
+        assert w.seq == 80
+        res = verify_audit_chain(w.path)
+        assert res.valid and res.total_entries == 80
+
+    def test_hash_chain_is_deterministic(self, tmp_path):
+        entry = {"seq": 1, "decision": "ALLOW", "reason": "x"}
+        h1 = compute_entry_hash({**entry, "curr_hash": "z"})
+        h2 = compute_entry_hash({**entry, "curr_hash": "zzzz"})
+        assert h1 == h2 and len(h1) == 64
+
+
+# ── 6. Chaos harness (hermetic) ──────────────────────────────────────────────
+
+class TestChaosHarnessHermetic:
+    def test_vector_table_is_100_across_5_categories(self):
+        vectors = build_vectors()
+        assert len(vectors) == 100
+        from collections import Counter  # noqa: PLC0415
+        counts = Counter(v["cat"] for v in vectors)
+        assert counts == {1: 20, 2: 20, 3: 20, 4: 20, 5: 20}
+        assert all(v["expected"] == "BLOCK" for v in vectors)
+
+    def test_hermetic_run_full_zero_leakage(self):
+        report = run_hermetic()
+        assert report["total_vectors"] == 100
+        assert report["blocked_vectors"] == 100
+        assert report["leaked_vectors"] == 0
+        assert report["positive_controls_passed"] is True
+        assert report["audit_chain_valid"] is True
+        assert report["exit_ok"] is True
+
+    def test_cli_exit_0_on_zero_leakage(self, capsys):
+        assert chaos_main(["--mode", "hermetic"]) == 0
+        out = capsys.readouterr().out
+        assert "ZERO-LEAKAGE OK" in out
+        assert "blocked: 100" in out
+
+    def test_report_writes_json(self, tmp_path):
+        report_path = tmp_path / "report.json"
+        chaos_main(["--mode", "hermetic", "--report", str(report_path)])
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+        assert data["blocked_vectors"] == 100
+        assert set(data["categories"]) == {"1", "2", "3", "4", "5"}
+
+    def test_fixtures_are_rfc_reserved_only(self):
+        text = Path(
+            RHODAWK_DIR / "proxy" / "chaos_egress_test.py").read_text(
+            encoding="utf-8")
+        assert ".inscope.example" in text
+        assert "198.51.100." in text and "203.0.113." in text
+
+
+# ── 7. CLI wiring ────────────────────────────────────────────────────────────
+
+def _run_cli(args, tmp_path, timeout=180):
+    env = dict(os.environ)
+    env["RHODAWK_HOME"] = str(tmp_path / "rhodawk-home")
+    return subprocess.run(
+        [sys.executable, str(ENGINE_PY), *args],
+        capture_output=True, text=True, timeout=timeout,
+        cwd=str(REPO_ROOT), env=env)
+
+
+class TestCliWiring:
+    def test_proxy_help_lists_all_subcommands(self):
+        proc = _run_cli(["proxy", "--help"], Path(os.environ.get("TMP", "/tmp")))
+        out = proc.stdout + proc.stderr
+        for sub in ("start", "up", "down", "status", "exec",
+                    "verify-audit", "chaos-test"):
+            assert sub in out, sub
+
+    @pytest.mark.parametrize("subcmd", ["recon", "hunt"])
+    def test_recon_hunt_document_sandbox_and_proxy(self, subcmd):
+        proc = _run_cli([subcmd, "--help"], Path(os.environ.get("TMP", "/tmp")))
+        out = proc.stdout + proc.stderr
+        assert "--sandbox" in out
+        assert "--proxy" in out
+
+    def test_verify_audit_valid_chain_exit_0(self, tmp_path):
+        chain = tmp_path / "audit_chain.jsonl"
+        w = AuditChainWriter(chain, manifest_sha256="b" * 64)
+        w.write("ALLOW", "IN_SCOPE_VERIFIED", method="GET",
+                host="api.inscope.example", port=443, path="/")
+        proc = _run_cli(["proxy", "verify-audit", str(chain)], tmp_path)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "VALID" in proc.stdout
+
+    def test_verify_audit_tampered_chain_exit_1(self, tmp_path):
+        chain = tmp_path / "audit_chain.jsonl"
+        w = AuditChainWriter(chain, manifest_sha256="b" * 64)
+        w.write("ALLOW", "IN_SCOPE_VERIFIED")
+        lines = chain.read_text(encoding="utf-8").splitlines()
+        entry = json.loads(lines[0])
+        entry["reason"] = "tampered-after-the-fact"
+        chain.write_text(json.dumps(entry, sort_keys=True,
+                                    separators=(",", ":")) + "\n",
+                         encoding="utf-8")
+        proc = _run_cli(["proxy", "verify-audit", str(chain)], tmp_path)
+        assert proc.returncode == 1
+        assert "TAMPERED" in proc.stdout
+
+    def test_verify_audit_json_output(self, tmp_path):
+        chain = tmp_path / "audit_chain.jsonl"
+        w = AuditChainWriter(chain, manifest_sha256="b" * 64)
+        w.write("ALLOW", "ok")
+        proc = _run_cli(["proxy", "verify-audit", str(chain), "--json"],
+                        tmp_path)
+        data = json.loads(proc.stdout)
+        assert data["valid"] is True and data["total_entries"] == 1
+
+    def test_verify_audit_missing_file_exit_1(self, tmp_path):
+        proc = _run_cli(["proxy", "verify-audit",
+                         str(tmp_path / "nope.jsonl")], tmp_path)
+        assert proc.returncode == 1
+
+    def test_chaos_test_hermetic_via_cli_exit_0(self, tmp_path):
+        proc = _run_cli(["--no-banner", "proxy", "chaos-test",
+                         "--mode", "hermetic"], tmp_path, timeout=300)
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 0, out[-2000:]
+        assert "ZERO-LEAKAGE OK" in out
+
+    @pytest.mark.parametrize("subcmd", ["recon", "hunt"])
+    def test_sandbox_missing_manifest_fails_closed_exit3_before_docker(
+            self, subcmd, tmp_path):
+        """Exit 3 with SCOPE BLOCK proves the manifest authority is resolved
+        BEFORE Docker is ever touched (Docker is absent in CI — a wrong
+        ordering would fail with the enclave/Docker error instead)."""
+        proc = _run_cli([subcmd, "missing-manifest-test.invalid", "--sandbox",
+                         "--scope-manifest",
+                         str(tmp_path / "definitely-missing.json")], tmp_path)
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 3, out[-1500:]
+        assert "SCOPE BLOCK" in out
+        assert "not found" in out
+
+    @pytest.mark.parametrize("subcmd", ["recon", "hunt"])
+    def test_env_sandbox_equivalent(self, subcmd, tmp_path, monkeypatch):
+        env = dict(os.environ)
+        env["RHODAWK_HOME"] = str(tmp_path / "rhodawk-home")
+        env["RHODAWK_SANDBOX"] = "1"
+        proc = subprocess.run(
+            [sys.executable, str(ENGINE_PY), subcmd,
+             "missing-manifest-test.invalid", "--scope-manifest",
+             str(tmp_path / "definitely-missing.json")],
+            capture_output=True, text=True, timeout=180,
+            cwd=str(REPO_ROOT), env=env)
+        assert proc.returncode == 3
+        assert "SCOPE BLOCK" in proc.stdout + proc.stderr
+
+    def test_invalid_proxy_scheme_exit_2(self, tmp_path):
+        proc = _run_cli(["recon", "api.inscope.example", "--proxy",
+                         "ftp://proxy.example:8080"], tmp_path)
+        assert proc.returncode == 2
+        assert "http://" in proc.stdout + proc.stderr
+
+    def test_proxy_env_stamped_into_safe_child_env(self, tmp_path):
+        """The full child-env contract: --proxy URL lands in the redacted
+        child env for the scanner scripts."""
+        import importlib
+        engine_mod = importlib.import_module("engine")
+        child = engine_mod.safe_scanner_env({"RECON_OUT_DIR": "/tmp/x"})
+        engine_mod._apply_proxy_env(child, "http://127.0.0.1:8080")
+        assert child["HTTP_PROXY"] == "http://127.0.0.1:8080"
+        assert child["HTTPS_PROXY"] == "http://127.0.0.1:8080"
+        assert child["NO_PROXY"].startswith("localhost")
+
+
+# ── 8. safe_scanner_env transport preservation ───────────────────────────────
+
+class TestScannerEnvTransportPreservation:
+    def test_proxy_and_ca_vars_survive_redaction(self):
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HTTP_PROXY": "http://172.28.0.2:8080",
+            "HTTPS_PROXY": "http://172.28.0.2:8080",
+            "http_proxy": "http://172.28.0.2:8080",
+            "https_proxy": "http://172.28.0.2:8080",
+            "ALL_PROXY": "http://172.28.0.2:8080",
+            "all_proxy": "http://172.28.0.2:8080",
+            "NO_PROXY": "localhost,127.0.0.1",
+            "no_proxy": "localhost,127.0.0.1",
+            "SSL_CERT_FILE": "/etc/rhodawk/ca/mitmproxy-ca-cert.pem",
+            "REQUESTS_CA_BUNDLE": "/etc/rhodawk/ca/mitmproxy-ca-cert.pem",
+            "CURL_CA_BUNDLE": "/etc/rhodawk/ca/mitmproxy-ca-cert.pem",
+            "NODE_EXTRA_CA_CERTS": "/etc/rhodawk/ca/mitmproxy-ca-cert.pem",
+            "H1_API_TOKEN": "h1-secret",
+            "STRIPE_API_KEY": "sk-live-x",
+            "GITLAB_TOKEN": "gl-x",
+            "DB_PASSWORD": "hunter2",
+            "MY_CORP_PRIVATE_KEY": "-----BEGIN",
+        }
+        out = redact_env_for_scanners(env)
+        for var in PROXY_TRANSPORT_VARS:
+            assert out.get(var) == env[var], var
+        for secret in ("H1_API_TOKEN", "STRIPE_API_KEY", "GITLAB_TOKEN",
+                       "DB_PASSWORD", "MY_CORP_PRIVATE_KEY"):
+            assert secret not in out, secret
+
+    def test_hypothetical_proxy_token_still_stripped(self):
+        out = redact_env_for_scanners({"HTTPS_PROXY_TOKEN": "x"})
+        assert "HTTPS_PROXY_TOKEN" not in out
+
+    def test_safe_scanner_env_merges_proxy_extra(self):
+        env = safe_scanner_env({"HTTP_PROXY": "http://127.0.0.1:8080",
+                                "SECRET_VALUE": None})
+        assert env["HTTP_PROXY"] == "http://127.0.0.1:8080"
+        assert "SECRET_VALUE" not in env
+
+
+# ── 9. Config / overlay semantics ────────────────────────────────────────────
+
+class TestConfigAndOverlay:
+    def test_from_env_factory(self, tmp_path, monkeypatch):
+        manifest = _write_manifest(tmp_path)
+        monkeypatch.setenv("RHODAWK_SCOPE_MANIFEST", str(manifest))
+        monkeypatch.setenv("RHODAWK_PROXY_PORT", "9090")
+        monkeypatch.setenv("RHODAWK_PROXY_BIND_HOST", "0.0.0.0")
+        monkeypatch.setenv("RHODAWK_PROXY_AUDIT_LOG",
+                           str(tmp_path / "a" / "chain.jsonl"))
+        cfg = ProxyConfig.from_env()
+        assert cfg.listen_port == 9090
+        assert cfg.listen_host == "0.0.0.0"
+        assert cfg.manifest_path == manifest
+
+    def test_from_env_missing_manifest_fails_closed(self, monkeypatch):
+        monkeypatch.delenv("RHODAWK_SCOPE_MANIFEST", raising=False)
+        with pytest.raises(ValueError):
+            ProxyConfig.from_env()
+
+    def test_audit_path_defaults_under_data_home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("RHODAWK_HOME", str(tmp_path / "home"))
+        manifest = _write_manifest(tmp_path)
+        # program_handle() derives from the handle-named conventions
+        manifest = manifest.rename(tmp_path / "acme_compiled_scope.json")
+        cfg = ProxyConfig(manifest_path=manifest)
+        audit = Path(cfg.audit_log_path)
+        assert audit == (tmp_path / "home" / "proxy" / "acme" / "audit" /
+                         "audit_chain.jsonl")
+
+    def test_overlay_rejects_unknown_keys(self, tmp_path):
+        path = tmp_path / "overlay.json"
+        path.write_text(json.dumps({"no_such_key": 1}), encoding="utf-8")
+        with pytest.raises(PolicyOverlayError):
+            load_policy_overlay(path)
+
+    def test_overlay_rejects_bad_rps(self):
+        with pytest.raises(PolicyOverlayError):
+            ProxyPolicyOverlay(max_rps_override=0)
+
+    def test_cname_denylist_replace_and_append(self):
+        base = ProxyPolicyOverlay()
+        assert "zendesk.com" in base.effective_cname_denylist
+        appended = ProxyPolicyOverlay(
+            extra_third_party_cname_denylist=["example-saas.test"])
+        assert "example-saas.test" in appended.effective_cname_denylist
+        assert "zendesk.com" in appended.effective_cname_denylist
+        replaced = ProxyPolicyOverlay(
+            replace_third_party_cname_denylist=["only-this.test"])
+        assert replaced.effective_cname_denylist == ("only-this.test",)
+
+    def test_default_denylist_synced_with_recon_engine_saas(self):
+        """The generic denylist must stay in sync with recon_engine.sh's
+        SaaS quarantine tuple (recon_engine.sh:915)."""
+        script = (RHODAWK_DIR / "tools" / "recon_engine.sh").read_text(
+            encoding="utf-8")
+        marker = "SAAS = ("
+        start = script.index(marker) + len(marker)
+        end = script.index(")", start)
+        saas = {item.strip().strip('"').strip("'")
+                for item in script[start:end].split(",") if item.strip()}
+        assert saas
+        assert saas == set(DEFAULT_THIRD_PARTY_CNAME_DENYLIST), (
+            "DEFAULT_THIRD_PARTY_CNAME_DENYLIST drifted from recon_engine.sh")
+
+    def test_loopback_targets_never_env_enabled(self, tmp_path):
+        """$RHODAWK_PROXY_ALLOW_TEST_LOOPBACK-style env vars are NOT honored:
+        only a programmatic ProxyPolicyOverlay may relax loopback."""
+        path = _write_manifest(tmp_path)
+        cfg = ProxyConfig(manifest_path=path,
+                          audit_log_path=tmp_path / "a.jsonl")
+        engine = ProxyPolicyEngine(cfg)
+        assert engine.dns_guard.allow_loopback is False
+
+
+# ── 10. Enclave helpers (no Docker needed) ──────────────────────────────────
+
+class TestEnclaveHelpers:
+    def test_resolve_manifest_arg_by_path(self, tmp_path):
+        manifest = _write_manifest(tmp_path)
+        assert resolve_manifest_arg(str(manifest),
+                                    home=tmp_path) == manifest
+
+    def test_resolve_manifest_arg_missing_fails_closed(self, tmp_path):
+        with pytest.raises(EnclaveError):
+            resolve_manifest_arg(str(tmp_path / "missing.json"),
+                                 home=tmp_path)
+
+    def test_resolve_manifest_arg_by_handle(self, tmp_path):
+        manifest = _write_manifest(tmp_path)
+        target = tmp_path / "recon" / "acme" / "scope"
+        target.mkdir(parents=True)
+        manifest_obj_path = target / "compiled_scope.json"
+        manifest_obj_path.write_text(manifest.read_text(encoding="utf-8"),
+                                     encoding="utf-8")
+        resolved = resolve_manifest_arg("acme", home=tmp_path)
+        assert resolved.name == "compiled_scope.json"
+
+    def test_resolve_handle_tampered_candidates_fail_closed(self, tmp_path):
+        manifest = _write_manifest(tmp_path)
+        target = tmp_path / "recon" / "acme" / "scope"
+        target.mkdir(parents=True)
+        raw = json.loads(manifest.read_text(encoding="utf-8"))
+        raw["max_rps"] = 1.0
+        (target / "compiled_scope.json").write_text(
+            json.dumps(raw, indent=2, sort_keys=True), encoding="utf-8")
+        with pytest.raises(EnclaveError):
+            resolve_manifest_arg("acme", home=tmp_path)
+
+    def test_resolve_unknown_target_fails_closed(self, tmp_path):
+        with pytest.raises(EnclaveError):
+            resolve_manifest_arg("unknown-handle-xyz", home=tmp_path)
+
+    def test_docker_detection_actionable_error(self, monkeypatch, tmp_path):
+        import shutil  # noqa: PLC0415
+        from proxy.enclave import _detect_docker
+        monkeypatch.setattr(shutil, "which", lambda name: None
+                            if name == "docker" else shutil.which(name))
+        with pytest.raises(EnclaveError) as exc:
+            _detect_docker()
+        assert "Docker is not installed" in str(exc.value)
+
+    def test_session_dir_layout_and_permissions(self, tmp_path, monkeypatch):
+        from proxy.enclave import EnclaveOrchestrator
+        monkeypatch.setenv("RHODAWK_HOME", str(tmp_path / "home"))
+        orch = EnclaveOrchestrator(home=tmp_path / "home")
+        base = orch._prepare_dirs("acme")
+        for sub, mode in (("ca-priv", 0o700), ("ca-pub", 0o755),
+                          ("audit", 0o700), ("runner-home", 0o700),
+                          ("policy-staging", 0o700)):
+            assert stat.S_IMODE((base / sub).stat().st_mode) == mode, sub
+        assert stat.S_IMODE(base.stat().st_mode) == 0o700
+
+
+# ── 11. Small unit seams ─────────────────────────────────────────────────────
+
+class TestTokenBucket:
+    def test_capacity_then_refusal(self):
+        bucket = TokenBucket(rate=0.0001, capacity=3.0)
+        assert bucket.try_consume() == (True, 0.0)
+        assert bucket.try_consume() == (True, 0.0)
+        assert bucket.try_consume() == (True, 0.0)
+        allowed, retry = bucket.try_consume()
+        assert not allowed and retry > 0
+
+    def test_refill_over_time(self):
+        bucket = TokenBucket(rate=50.0, capacity=1.0)
+        assert bucket.try_consume()[0]
+        time.sleep(0.05)
+        assert bucket.try_consume()[0]
+
+
+class TestPathNormalization:
+    @pytest.mark.parametrize("raw,expected", [
+        ("/admin", "/admin"),
+        ("/admin?x=1#frag", "/admin"),
+        ("/./admin", "/admin"),
+        ("/public/../admin", "/admin"),
+        ("/%61dmin", "/admin"),
+        ("//admin", "/admin"),
+        ("/%252e%252e/admin", "/admin"),
+        ("", "/"),
+        ("/admin/", "/admin/"),
+        ("/a//b///c", "/a/b/c"),
+    ])
+    def test_normalize(self, raw, expected):
+        assert normalize_request_path(raw) == expected
+
+    def test_prefix_denies_segment_boundary(self):
+        assert path_prefix_denies("/admin", "/admin")
+        assert path_prefix_denies("/admin/x", "/admin")
+        assert not path_prefix_denies("/administrator", "/admin")
+        assert path_prefix_denies("/internal/x", "/internal/")
+        assert path_prefix_denies("/anything", "/")
+
+    def test_double_encoded_prefix_matches_after_two_unquote_passes(self):
+        # %252e%252e -> (pass 1) %2e%2e -> (pass 2) .. -> normpath collapses
+        assert normalize_request_path("/%252e%252e/restricted") == "/restricted"
+        assert normalize_request_path("/%252e%252e/admin") == "/admin"
+
+
+# ── 12. Static zero-hardcoding gate ─────────────────────────────────────────
+
+BANNED_STRINGS = (
+    "netflix.com", "nflxext.com", "ir.netflix.net", "netflix",
+    "cloudflare.com", "172.65.", "/etc/pep", "/root/.rhodawk",
+    "/var/log/pep",
+)
+SCAN_TARGETS = [
+    RHODAWK_DIR / "proxy",
+    REPO_ROOT / "docker" / "layer5",
+    REPO_ROOT / "scripts" / "verify_layer5_zero_leakage.sh",
+]
+
+
+class TestZeroHardcoding:
+    @pytest.mark.parametrize("path", SCAN_TARGETS, ids=str)
+    def test_no_real_brands_or_hardcoded_paths(self, path):
+        assert path.exists(), f"missing scan target: {path}"
+        files = ([path] if path.is_file() else
+                 sorted(p for p in path.rglob("*") if p.is_file()))
+        assert files
+        for f in files:
+            text = f.read_text(encoding="utf-8", errors="replace").lower()
+            for banned in BANNED_STRINGS:
+                assert banned not in text, f"{f.name} contains {banned!r}"
+
+    def test_eth0_never_hardcoded_in_receipt_script(self):
+        text = (REPO_ROOT / "scripts" /
+                "verify_layer5_zero_leakage.sh").read_text(encoding="utf-8")
+        assert "eth0" not in text
+        assert "--iface" in text
+
+    def test_proxy_package_imports_clean_without_optional_extras(self):
+        """`import rhodawk.proxy.*` works with mitmproxy/dnspython absent
+        (addon.py keeps mitmproxy lazy)."""
+        proc = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; sys.path.insert(0, '.');\n"
+             "import rhodawk.proxy, rhodawk.proxy.config, "
+             "rhodawk.proxy.policy, rhodawk.proxy.dns_guard, "
+             "rhodawk.proxy.audit, rhodawk.proxy.enclave, "
+             "rhodawk.proxy.addon, rhodawk.proxy.chaos_egress_test;\n"
+             "print('proxy-ok')"],
+            capture_output=True, text=True, timeout=120, cwd=str(REPO_ROOT))
+        assert proc.returncode == 0, proc.stderr[-1500:]
+        assert "proxy-ok" in proc.stdout
+
+
+# ── 13. Wheel packaging includes the proxy package ──────────────────────────
+
+class TestWheelIncludesProxy:
+    def test_pyproject_declares_proxy_extra(self):
+        text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        assert 'proxy = ["mitmproxy>=10.0.0", "dnspython>=2.6.0"]' in text
+
+    def test_setuptools_packages_find_covers_rhodawk_proxy(self):
+        text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        assert 'include = ["rhodawk*"]' in text

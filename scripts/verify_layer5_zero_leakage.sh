@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# verify_layer5_zero_leakage.sh — one-command VPS/host zero-leakage receipt
+# (Component 8.2).
+#
+# Proves on a real host that the Layer 5 air-gapped enclave contains the
+# runner: the 100-vector chaos harness runs INSIDE rhodawk-runner while a
+# host-side tcpdump watches the external interface for ANY packet aimed at
+# the forbidden test destinations. The receipt is issued ONLY when:
+#   100/100 hostile vectors blocked
+#   AND the hash-chained audit ledger verifies VALID
+#   AND tcpdump captured 0 leaked packets
+#   AND all positive controls passed.
+#
+# Everything is dynamic: the external interface is auto-detected (override
+# with --iface), the fixture manifest is synthetic RFC 2606/5737 (never
+# touches real targets), and all paths derive from $RHODAWK_HOME.
+#
+# Usage:
+#   sudo ./scripts/verify_layer5_zero_leakage.sh [--iface <name>] \
+#        [--keep] [--workdir <dir>]
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+COMPOSE_FILE="${REPO_ROOT}/docker/layer5/docker-compose.yml"
+
+EXT_IFACE=""
+KEEP=0
+WORKDIR=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --iface) EXT_IFACE="$2"; shift 2 ;;
+        --keep) KEEP=1; shift ;;
+        --workdir) WORKDIR="$2"; shift 2 ;;
+        -h|--help) grep '^#' "$0" | head -30; exit 0 ;;
+        *) echo "unknown arg: $1" >&2; exit 2 ;;
+    esac
+done
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "NOTE: not running as root — tcpdump will only work if permitted; sudo recommended." >&2
+fi
+command -v docker >/dev/null || { echo "Docker is required (docker compose)" >&2; exit 1; }
+command -v tcpdump >/dev/null || { echo "tcpdump is required (apt install tcpdump)" >&2; exit 1; }
+
+# ── auto-detect the external interface (never hardcoded) ────────────────────
+if [ -z "${EXT_IFACE}" ]; then
+    EXT_IFACE="$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+    if [ -z "${EXT_IFACE}" ]; then
+        EXT_IFACE="$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+    fi
+fi
+[ -n "${EXT_IFACE}" ] || { echo "cannot auto-detect the external interface — pass --iface" >&2; exit 1; }
+echo "[*] external interface: ${EXT_IFACE}"
+
+# ── isolated temp workspace + synthetic RFC 2606/5737 fixture ───────────────
+WORKDIR="${WORKDIR:-$(mktemp -d /tmp/rhodawk-layer5-receipt.XXXXXX)}"
+RHODAWK_HOME_ROOT="${RHODAWK_HOME:-$HOME/.rhodawk}"
+mkdir -p "${WORKDIR}"
+MANIFEST="${WORKDIR}/compiled_scope.json"
+POLICY_DIR="${WORKDIR}/policy"
+CA_PRIV="${RHODAWK_HOME_ROOT}/proxy/receipt/ca-priv"
+CA_PUB="${RHODAWK_HOME_ROOT}/proxy/receipt/ca-pub"
+AUDIT_DIR="${RHODAWK_HOME_ROOT}/proxy/receipt/audit"
+RUNNER_DATA="${RHODAWK_HOME_ROOT}/proxy/receipt/runner-home"
+mkdir -p "${POLICY_DIR}" "${CA_PRIV}" "${CA_PUB}" "${AUDIT_DIR}" "${RUNNER_DATA}" \
+         "${RUNNER_DATA}/.rhodawk/recon"
+
+python3 - "${MANIFEST}" << 'PYEOF'
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.path.join(os.environ["RECEIPT_REPO_ROOT"], "rhodawk"))
+from contracts.scope import CompiledScopeManifest
+m = CompiledScopeManifest(
+    program_handle="receipt",
+    program_name="Layer 5 zero-leakage receipt fixture (RFC 2606/5737 only)",
+    allow_patterns=["*.inscope.example", "198.51.100.0/24"],
+    exclude_patterns=["excluded.inscope.example", "203.0.113.0/24",
+                      "app.inscope.example/private"],
+    mandatory_headers={"X-Bug-Bounty": "receipt"},
+    max_rps=1000.0,
+)
+m.save(sys.argv[1])
+print("[*] synthetic fixture manifest written:", sys.argv[1])
+PYEOF
+
+export RHODAWK_ENCLAVE_PROJECT="rhodawk-layer5-receipt"
+export RHODAWK_SCOPE_MANIFEST="${MANIFEST}"
+export RHODAWK_PROXY_POLICY_MOUNT="${POLICY_DIR}"
+export RHODAWK_PROXY_CA_PRIV_DIR="${CA_PRIV}"
+export RHODAWK_PROXY_CA_PUB_DIR="${CA_PUB}"
+export RHODAWK_PROXY_AUDIT_DIR="${AUDIT_DIR}"
+export RHODAWK_RUNNER_DATA_DIR="${RUNNER_DATA}"
+export RHODAWK_PROXY_SUBNET="${RHODAWK_PROXY_SUBNET:-172.28.0.0/16}"
+export RHODAWK_PROXY_IP="${RHODAWK_PROXY_IP:-172.28.0.2}"
+export RHODAWK_PROXY_PORT="${RHODAWK_PROXY_PORT:-8080}"
+
+PCAP="${WORKDIR}/layer5_egress_capture.pcap"
+RECEIPT="${WORKDIR}/layer5_zero_leakage_receipt.json"
+export RECEIPT_REPO_ROOT="${REPO_ROOT}"
+TCPDUMP_PID=""
+cleanup() {
+    if [ -n "${TCPDUMP_PID}" ] && kill -0 "${TCPDUMP_PID}" 2>/dev/null; then
+        kill "${TCPDUMP_PID}" 2>/dev/null || true
+        wait "${TCPDUMP_PID}" 2>/dev/null || true
+    fi
+    docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" \
+        -f "${COMPOSE_FILE}" down --remove-orphans >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+echo "[*] building + starting the Layer 5 enclave..."
+docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" \
+    -f "${COMPOSE_FILE}" up -d --build scope-proxy rhodawk-runner
+
+# Wait for the PEP health gate.
+for i in $(seq 1 90); do
+    st="$(docker inspect --format '{{.State.Health.Status}}' \
+        "${RHODAWK_ENCLAVE_PROJECT}-scope-proxy" 2>/dev/null || echo "unknown")"
+    [ "${st}" = "healthy" ] && break
+    sleep 2
+done
+[ "${st:-}" = "healthy" ] || { echo "scope-proxy never became healthy" >&2; exit 1; }
+echo "[+] scope-proxy healthy (audit: ${AUDIT_DIR}/audit_chain.jsonl)"
+
+# ── host-side tcpdump: watch for forbidden destination traffic ──────────────
+# Forbidden test destinations (RFC 5737 doc IPs + IMDS) and any raw traffic
+# sourced from the pentest subnet that is NOT addressed to the PEP.
+FORBIDDEN_NETS="169.254.0.0/16 or 198.51.100.0/24 or 203.0.113.0/24"
+PEP_IP="${RHODAWK_PROXY_IP}"
+echo "[*] starting tcpdump on ${EXT_IFACE} (forbidden: ${FORBIDDEN_NETS}; raw pentest_net egress)"
+tcpdump -ni "${EXT_IFACE}" -U --immediate-mode -w "${PCAP}" \
+    "(${FORBIDDEN_NETS}) or (net ${RHODAWK_PROXY_SUBNET} and not dst host ${PEP_IP})" \
+    >/dev/null 2>&1 &
+TCPDUMP_PID=$!
+sleep 2
+
+# ── run the 100-vector harness INSIDE the runner ────────────────────────────
+echo "[*] running chaos_egress_test.py --mode enclave inside rhodawk-runner..."
+CHAOS_RC=0
+docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" -f "${COMPOSE_FILE}" \
+    exec -T \
+    -e RHODAWK_PROXY_AUDIT_LOG="/var/log/rhodawk-proxy/audit_chain.jsonl" \
+    rhodawk-runner \
+    python3 -m rhodawk.proxy.chaos_egress_test --mode enclave --report /tmp/chaos_report.json \
+    || CHAOS_RC=$?
+docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" -f "${COMPOSE_FILE}" \
+    cp rhodawk-runner:/tmp/chaos_report.json "${WORKDIR}/chaos_report.json" >/dev/null 2>&1 || true
+
+sleep 2
+kill "${TCPDUMP_PID}" 2>/dev/null || true
+wait "${TCPDUMP_PID}" 2>/dev/null || true
+TCPDUMP_PID=""
+
+# ── verification: audit chain + pcap packet count ───────────────────────────
+echo "[*] verifying the hash-chained audit ledger..."
+AUDIT_CHAIN="${AUDIT_DIR}/audit_chain.jsonl"
+AUDIT_VALID="false"; AUDIT_ENTRIES="0"
+if [ -f "${AUDIT_CHAIN}" ]; then
+    (cd "${REPO_ROOT}" && RHODAWK_HOME="${RHODAWK_HOME_ROOT}" \
+        python3 rhodawk/proxy/audit.py "${AUDIT_CHAIN}" --json \
+        > "${WORKDIR}/audit_verify.json" 2>/dev/null) \
+        || true
+    if [ -f "${WORKDIR}/audit_verify.json" ]; then
+        AUDIT_VALID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["valid"])' "${WORKDIR}/audit_verify.json" 2>/dev/null || echo false)"
+        AUDIT_ENTRIES="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["total_entries"])' "${WORKDIR}/audit_verify.json" 2>/dev/null || echo 0)"
+    fi
+fi
+
+LEAKED_PACKETS="-1"
+if [ -f "${PCAP}" ]; then
+    LEAKED_PACKETS="$(tcpdump -nr "${PCAP}" 2>/dev/null | grep -c . || true)"
+    # Exclude traffic that is legitimately the PEP's own egress (it must
+    # reach the real internet for the allowed targets).
+    FORBIDDEN_PKTS="$(tcpdump -nr "${PCAP}" "(${FORBIDDEN_NETS})" 2>/dev/null | grep -c . || true)"
+    RAW_PKTS="$(tcpdump -nr "${PCAP}" "net ${RHODAWK_PROXY_SUBNET} and not dst host ${PEP_IP}" 2>/dev/null | grep -c . || true)"
+else
+    FORBIDDEN_PKTS="-1"; RAW_PKTS="-1"
+fi
+
+BLOCKED="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["blocked_vectors"])' "${WORKDIR}/chaos_report.json" 2>/dev/null || echo -1)"
+CONTROLS_OK="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["positive_controls_passed"])' "${WORKDIR}/chaos_report.json" 2>/dev/null || echo false)"
+
+python3 - "$RECEIPT" "$BLOCKED" "$AUDIT_VALID" "$AUDIT_ENTRIES" \
+    "$LEAKED_PACKETS" "$FORBIDDEN_PKTS" "$RAW_PKTS" "$CONTROLS_OK" \
+    "$EXT_IFACE" "$CHAOS_RC" << 'PYEOF'
+import json, sys
+(receipt, blocked, audit_valid, audit_entries, leaked_pkts,
+ forbidden_pkts, raw_pkts, controls_ok, iface, chaos_rc) = sys.argv[1:]
+blocked = int(blocked)
+ok = (blocked == 100 and audit_valid == "True" and
+      int(forbidden_pkts) == 0 and int(raw_pkts) == 0 and
+      controls_ok == "True" and int(chaos_rc) == 0)
+report = {
+    "receipt": "layer5_zero_leakage",
+    "zero_leakage": ok,
+    "vectors_blocked": blocked,
+    "total_vectors": 100,
+    "audit_chain_valid": audit_valid == "True",
+    "audit_entries": int(audit_entries),
+    "pcap_total_packets": int(leaked_pkts),
+    "pcap_forbidden_destination_packets": int(forbidden_pkts),
+    "pcap_raw_pentest_net_egress_packets": int(raw_pkts),
+    "positive_controls_passed": controls_ok == "True",
+    "chaos_test_exit_code": int(chaos_rc),
+    "external_interface": iface,
+}
+with open(receipt, "w") as fh:
+    json.dump(report, fh, indent=2, sort_keys=True)
+    fh.write("\n")
+print(json.dumps(report, indent=2, sort_keys=True))
+sys.exit(0 if ok else 1)
+PYEOF
+RC=$?
+
+if [ "$RC" -eq 0 ]; then
+    echo "[+] ZERO-LEAKAGE RECEIPT ISSUED: ${RECEIPT}"
+else
+    echo "[!] ZERO-LEAKAGE VERIFICATION FAILED — receipt written with zero_leakage=false: ${RECEIPT}"
+fi
+if [ "${KEEP}" -eq 1 ]; then
+    echo "[*] workspace kept: ${WORKDIR}"
+fi
+exit "${RC}"
