@@ -1,0 +1,45 @@
+# Dockerfile.runner — Layer 5 air-gapped runner (rhodawk-runner).
+#
+# The runner has ZERO direct internet: it attaches ONLY to the internal
+# `pentest_net` and reaches the outside world exclusively through the PEP
+# (HTTP_PROXY/HTTPS_PROXY + public-CA-trusting env). Runtime tooling
+# (curl, node, dig, ping) is included so the 100-vector chaos harness can
+# prove even raw `node -e "fetch(...)"` / `curl --noproxy '*'` escapes are
+# trapped by the enclave (no route, no DNS outside the proxy).
+#
+# Build context MUST be the repository root:
+#   docker build -f docker/layer5/Dockerfile.runner .
+FROM python:3.12-slim
+
+ARG HUNTER_UID=10002
+ENV RHODAWK_PROXY_PORT=8080 \
+    RHODAWK_PROXY_CA_PUB_DIR=/etc/rhodawk/ca \
+    RHODAWK_HOME=/home/hunter/.rhodawk
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bash curl ca-certificates dnsutils iputils-ping nodejs \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g "${HUNTER_UID}" hunter \
+    && useradd -m -u "${HUNTER_UID}" -g hunter -s /bin/bash hunter \
+    && mkdir -p /home/hunter/.rhodawk \
+    && chown -R hunter:hunter /home/hunter/.rhodawk
+
+WORKDIR /home/hunter
+
+COPY pyproject.toml README.md LICENSE NOTICE MANIFEST.in /app/build-src/
+COPY rhodawk /app/build-src/rhodawk
+RUN python -m pip install --no-cache-dir /app/build-src && \
+    rm -rf /app/build-src
+
+COPY docker/layer5/entrypoint-runner.sh /usr/local/bin/entrypoint-runner.sh
+RUN chmod 0755 /usr/local/bin/entrypoint-runner.sh
+
+# The manifest is mounted read-only at /etc/rhodawk/compiled_scope.json and
+# exported as $RHODAWK_SCOPE_MANIFEST by docker-compose.
+USER hunter
+ENTRYPOINT ["/usr/local/bin/entrypoint-runner.sh"]
+# Idle keep-alive: the runner must stay Up so `docker compose exec` (and the
+# 100-vector enclave harness) can enter it at any time; `init: true` in
+# docker-compose.yml makes `rhodawk proxy down` stop it in <1s via the
+# tini-style init reaper instead of waiting 10s for SIGKILL.
+CMD ["sleep", "infinity"]

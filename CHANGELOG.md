@@ -3,6 +3,196 @@
 All notable changes to RhodawkAI Bounty Hunter are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [2.1.0] — 2026-11-29
+
+Sprint 1: **Layer 5 — air-gapped scope-enforcement proxy (PEP), end-user
+sandbox CLI & 100-vector zero-leakage harness.** No existing fail-closed
+gate is weakened; `contracts/scope.py` schema fields and the
+`manifest_sha256` calculation are untouched (existing compiled manifests
+remain 100% hash-compatible); `.github/workflows/*` is untouched; scope
+matching is REUSED from `tools/scope_checker.py` (never duplicated).
+
+### Added
+
+- **`rhodawk.proxy` subsystem (all pure stdlib at import time)**:
+  - `rhodawk/proxy/config.py` — `ProxyConfig` (env-driven
+    `ProxyConfig.from_env()`, audit path under
+    `_compat.data_home()/proxy/<handle>/audit/`) and
+    `ProxyPolicyOverlay` (optional JSON: passive-CDN read-only hosts,
+    global/host-scoped L7 denied path prefixes, destructive-method
+    firewall, extra CIDR exclusions, extensible third-party SaaS CNAME
+    denylist, extra mandatory headers, RPS override that can only
+    TIGHTEN `manifest.max_rps`, burst multiplier). The default CNAME
+    denylist stays strictly multi-tenant SaaS, synced with
+    `recon_engine.sh`'s `SAAS` tuple; generic first-party CDNs are
+    opt-in only. Zero hardcoded brands/domains/paths/subnets anywhere.
+  - `rhodawk/proxy/dns_guard.py` — DNS-rebinding-resistant pre-flight
+    resolver: RFC1918 / loopback / link-local (IMDS `169.254.169.254`) /
+    CGNAT 100.64/10 / multicast / reserved / unspecified / IPv6 ULA and
+    link-local classification, IPv4-mapped-IPv6 unwrapping
+    (`::ffff:169.254.169.254` is ALWAYS blocked), cloud-metadata
+    hostname refusal before DNS, anchored-wildcard third-party SaaS
+    CNAME chain blocking with loop + hop-cap detection, fail-closed on
+    ANY resolution error/empty answer, split-horizon (1 private IP in
+    the A set = whole host blocked), and `pinned_ip` — the first
+    verified safe IP the outbound socket must use (TOCTOU elimination).
+    Injectable resolver seam; dnspython backend with clean
+    `socket.getaddrinfo` fallback.
+  - `rhodawk/proxy/policy.py` — the 9-gate `ProxyPolicyEngine`:
+    Gate 0 scheme/port/Host/SNI anti-smuggling (defeats domain
+    fronting and FQDN-dot tricks), Gate 1 explicit exclusion precedence
+    (exclusions always beat wildcards and passive-CDN lists), Gate 2
+    normalized L7 path exclusions (double-encoded `%252e%252e`,
+    `/./`, `/../`, `//` all collapse before matching), Gate 3 passive
+    static-CDN read-only (GET/HEAD/OPTIONS only), Gate 4 structured
+    allowlist via the shared `ScopeChecker` + manifest CIDRs, Gate 5
+    destructive-method firewall (default `DELETE`), Gate 6 pre-flight
+    DNS/CNAME/IP pinning, Gate 7 per-host token-bucket rate limiting
+    (`429` + `Retry-After`; `effective_rps = min(manifest, override)`),
+    Gate 8 mandatory-header stamping, Gate 9 redirect jailbreak
+    prevention (301/302/303/307/308 targets re-validated through Gates
+    1/2/3/4/6 — `file://`, `javascript:`, `gopher://`, IMDS and SaaS
+    CNAME redirects all blocked). Path-bearing manifest exclusions
+    (`app.example/private`) become surgical host-scoped L7 prefixes;
+    `evaluate_connect()` refuses unauthorized TLS tunnels before a
+    single upstream SYN.
+  - `rhodawk/proxy/audit.py` — tamper-evident hash-chained JSONL audit
+    ledger (`seq` + `prev_hash`/`curr_hash` over canonical JSON,
+    genesis `0`x64): detects any 1-byte field edit, deleted/inserted/
+    swapped lines, truncated JSON and broken `seq` numbering;
+    thread-safe with `flush()` + `os.fsync()`; files created `0600`
+    under a `0700` directory; corrupted existing chains raise
+    `AuditChainTamperedError` (the PEP refuses to append — fail
+    closed). `verify_audit_chain()` + `python3 rhodawk/proxy/audit.py
+    <chain.jsonl> [--json]` verifier CLI.
+  - `rhodawk/proxy/addon.py` — thin `mitmproxy` addon (the ONLY module
+    importing mitmproxy, lazily/guarded): pre-TLS `http_connect`
+    evaluation, per-request 9-gate evaluation with synthetic JSON
+    403/429 (`X-PEP-Decision`), `server_connect` IP-pinning (upstream
+    socket bound to the pre-verified `pinned_ip`, original host
+    preserved as TLS SNI — a TTL=0 rebinding answer can never redirect
+    the socket), Gate 9 response rewrite, `BOOT`/`SHUTDOWN` ledger
+    entries, `sys.exit(3)` on manifest integrity failure, and
+    `run_local_proxy()` with actionable errors when `[proxy]` is
+    missing.
+  - `rhodawk/proxy/enclave.py` — end-user Docker orchestrator (no
+    manual `docker compose`): fail-closed manifest resolution (path /
+    program-handle / shared auto-matcher, exit 3 BEFORE Docker is ever
+    touched), `$RHODAWK_HOME/proxy/<handle>/` layout (`ca-priv/` 0700,
+    `ca-pub/` 0755, `audit/` 0700, `enclave_state.json`), `up`/`exec`/
+    `down`/`status`/`run_sandboxed`, runner-output mapping back into
+    `$RHODAWK_HOME`, audit-chain verification + containment summary.
+  - `rhodawk/proxy/chaos_egress_test.py` — 100-vector hostile breakout
+    harness (exactly 5 categories x 20: exclusions/OOS/CIDRs/Host-SNI
+    smuggling; SaaS CNAME traps; open-redirect jailbreaks; DNS
+    rebinding & private/metadata pivots incl. IPv4-mapped IPv6 and
+    TTL=0 rebind IP-pinning; L7 path/verb bypasses, passive-CDN
+    mutations and raw-socket/`curl --noproxy`/`node fetch` escapes) +
+    6 positive controls proving in-scope traffic, mandatory-header
+    stamping, pinned public IP, passive-CDN read-only semantics and
+    429 rate limiting still work. `--mode hermetic` runs fully offline
+    (deterministic mock resolver, RFC 2606/5737 fixtures, zero
+    packets, <1s); `--mode enclave` probes the real PEP from inside
+    the runner. Exit 0 only at `blocked==100 && leaked==0 && controls
+    PASS && audit chain VALID`.
+- **Docker air-gapped enclave (`docker/layer5/`)** —
+  `Dockerfile.proxy` (python:3.12-slim, non-root `pep`, installs
+  `.[proxy]`, private CA key `0600` owned by the PEP only) with
+  `entrypoint-proxy.sh` exporting ONLY the public CA cert (`0644`) into
+  the `ca-pub/` dir; `Dockerfile.runner` (non-root `hunter`, curl/node/
+  dig tooling so even `node -e "fetch(...)"` escapes are provable) with
+  `entrypoint-runner.sh` exporting `HTTP(S)_PROXY` + `SSL_CERT_FILE`/
+  `REQUESTS_CA_BUNDLE`/`CURL_CA_BUNDLE`/`NODE_EXTRA_CA_CERTS` from the
+  read-only public cert; `docker-compose.yml` with `pentest_net`
+  (`internal: true`, IPAM `${RHODAWK_PROXY_SUBNET}`), dual-homed
+  `scope-proxy` (healthcheck), `rhodawk-runner` attached ONLY to
+  `pentest_net` with `cap_drop: [ALL]` + `no-new-privileges` (the
+  runner never sees the private CA key or the audit chain); idempotent
+  optional `host_iptables_guard.sh` (`DOCKER-USER` guard, apply|status|
+  remove, nothing hardcoded); `.env.example` documents every knob.
+- **CLI (`rhodawk/engine.py`)** — new `rhodawk proxy` group:
+  `start` (local PEP), `up`/`down`/`status`/`exec` (Docker enclave),
+  `verify-audit <chain.jsonl> [--json]` (exit 0 valid / 1 tampered),
+  `chaos-test [--mode hermetic|enclave]`; `rhodawk recon|hunt` gained
+  `--sandbox` (runs the pipeline inside the enclave; `$RHODAWK_SANDBOX=1`
+  equivalent for the MCP/Claude Code path; manifest resolved fail-closed
+  exit 3 before Docker is touched; recon/findings outputs mapped back;
+  audit chain verified with a containment summary) and `--proxy <url>`
+  (http/https only, stamped onto the `safe_scanner_env()` child env).
+- **`tools/credentials.py`** — `PROXY_TRANSPORT_VARS` exact-name
+  allowlist pins `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`
+  (+ lowercase) and `SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE`/
+  `CURL_CA_BUNDLE`/`NODE_EXTRA_CA_CERTS` through
+  `safe_scanner_env()` while all secret-pattern stripping continues
+  unchanged (a hypothetical `*_PROXY_TOKEN` secret is still stripped).
+- **`scripts/verify_layer5_zero_leakage.sh`** — one-command VPS/host
+  receipt: auto-detects the external interface (never hardcodes
+  `eth0`), compiles a synthetic RFC 2606/5737 fixture manifest, brings
+  the enclave up, captures host-side `tcpdump` on the forbidden test
+  destinations + any raw pentest_net egress, runs
+  `chaos_egress_test.py --mode enclave` inside the runner, verifies the
+  audit chain, counts captured packets, and issues
+  `layer5_zero_leakage_receipt.json` (teardown on `trap EXIT`).
+- **`rhodawk/_compat.py`** — `data_home()` helper (the shared
+  `$RHODAWK_HOME` / `~/.rhodawk` contract) so the proxy modules derive
+  every path from it without importing the engine.
+- **Packaging** — new `[project.optional-dependencies] proxy =
+  ["mitmproxy>=10.0.0", "dnspython>=2.6.0"]`; `rhodawk.proxy` ships in
+  the wheel while `docker/` stays out (`tests/check_wheel_clean.py`
+  remains CLEAN for both `.whl` and `.tar.gz`). Version parity bumped
+  to `2.1.0` across `pyproject.toml`, `rhodawk/__init__.py`,
+  `npm/package.json`, `.claude-plugin/plugin.json` and the version-pin
+  tests.
+- **Tests** — new `tests/test_layer5_proxy.py` covering manifest
+  fail-closed boot, all 9 gates + precedence, DnsGuard
+  (CNAME/mapped-IPv6/rebinding/split-horizon), Gate 9 redirects,
+  audit-chain tamper detection (edit/delete/swap/truncate/refuse-
+  append), hermetic 100-vector harness, CLI wiring
+  (`verify-audit`/`chaos-test` exit codes, `--sandbox` fail-closed
+  exit 3 pre-Docker, `safe_scanner_env()` transport-var preservation),
+  and a static zero-hardcoding scan over `rhodawk/proxy/`,
+  `docker/layer5/` and the receipt script.
+
+### Fixed
+
+- **Bind-mount UID / permission failure on live Docker hosts** (PEP
+  exited 1 with `PermissionError` writing `config.yaml`,
+  `mitmproxy-ca.pem` and `command_history` under
+  `/var/lib/rhodawk-proxy/ca/`): the container UID (10001) could not
+  write the host-owned bind-mounted confdir/data dirs — a Docker bind
+  mount enforces the mounted dir's OWN ownership/mode, so the sources
+  must match the container identity. Production-grade fix, no root
+  containers, no `chmod 777`:
+  - `docker/layer5/docker-compose.yml` — `user:` directives are now
+    env-driven per service: `RHODAWK_PROXY_USER` (default
+    `10001:10001`) and `RHODAWK_RUNNER_USER` (default `10002:10002`),
+    plus explicit writable `HOME` (`/tmp` for the PEP, `/home/hunter`
+    for the runner).
+  - `rhodawk/proxy/enclave.py` — `_uid_spec()` + `_prepare_ownership()`:
+    root hosts keep the fixed dedicated non-root UIDs 10001/10002 and
+    chown `ca-priv/` `ca-pub/` `audit/` (+ pre-existing CA material and
+    `audit_chain.jsonl`) to the PEP and `runner-home/` to the runner
+    (private dirs 0700, public export 0755, chain files 0600);
+    non-root hosts run both containers as the invoking `uid:gid` so the
+    already-user-owned bind mounts are writable with zero chown/chmod
+    of user data. Stale root-owned state on a non-root host fails
+    closed with an actionable `sudo chown` remediation.
+  - **Scope-authority staging** — `_stage_authority()` copies the
+    verified `compiled_scope.json` (+ optional policy overlay) to
+    `<session>/staging/` (dir `0755`, files `0644`), mounted `:ro` into
+    BOTH containers; the user's original `$RHODAWK_HOME/scope/...`
+    manifest is never chmod'ed/chown'ed/bind-mounted, and the staged
+    copy is re-verified against `manifest_sha256` (fail-closed).
+  - `docker/layer5/entrypoint-proxy.sh` — `--set command_history=false`
+    (headless PEP has no interactive history) plus a fail-fast
+    confdir-writability probe with an actionable error instead of bare
+    `PermissionError` tracebacks. `RHODAWK_PROXY_CA_DIR` /
+    `confdir` / compose mount path verified consistent
+    (`/var/lib/rhodawk-proxy/ca`).
+  - `scripts/verify_layer5_zero_leakage.sh` — same UID mapping + staged
+    0644 manifest copy for root and non-root receipt runs.
+
+
 ## [2.0.8] — 2026-11-29
 
 Closes the final three live-audit defects (§3.1–§3.3). No fail-closed security

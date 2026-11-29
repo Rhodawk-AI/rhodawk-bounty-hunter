@@ -1,0 +1,1921 @@
+"""Layer 5 (v2.1.0) — air-gapped scope-enforcement proxy test suite.
+
+Covers, all deterministic and offline (0 real network calls, 0 real DNS):
+  - manifest integrity fail-closed boot (missing / 1-byte tampered);
+  - all 9 gates individually + precedence (exclusion beats wildcard and
+    passive CDN; traversal defeated; read-only CDN; Host/SNI smuggling;
+    destructive verbs; mandatory headers; token bucket 429 + Retry-After);
+  - DnsGuard: SaaS CNAME chains, loop, max-hops, excluded-CIDR hops,
+    RFC1918/loopback/IMDS/CGNAT/IPv6/IPv4-mapped-IPv6 blocking,
+    split-horizon, TTL=0 rebinding IP pinning;
+  - Gate 9 redirect jailbreaks (all 5 codes + schemes + IMDS + SaaS);
+  - AuditChainWriter / verify_audit_chain: multi-entry chains, safe
+    resume, 1-byte edit / deleted / inserted / swapped / truncated
+    detection, refuse-to-append on corruption, 0600/0700 perms;
+  - chaos_egress_test.py --mode hermetic: 100/100 blocked + positive
+    controls + valid audit chain + exit 0;
+  - CLI wiring: proxy verify-audit exit codes, chaos-test, recon/hunt
+    --sandbox fail-closed exit 3 BEFORE Docker, --proxy validation;
+  - safe_scanner_env() preserves HTTP_PROXY/HTTPS_PROXY/SSL_CERT_FILE
+    while stripping secrets;
+  - static zero-hardcoding scan (RFC 2606/5737 fixtures only).
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+RHODAWK_DIR = REPO_ROOT / "rhodawk"
+ENGINE_PY = RHODAWK_DIR / "engine.py"
+if str(RHODAWK_DIR) not in sys.path:
+    sys.path.insert(0, str(RHODAWK_DIR))
+
+from proxy.audit import (  # noqa: E402
+    AUDIT_GENESIS_HASH,
+    AuditChainTamperedError,
+    AuditChainWriter,
+    compute_entry_hash,
+    verify_audit_chain,
+)
+from proxy.chaos_egress_test import (  # noqa: E402
+    ALLOWED_CIDR,
+    EXCLUDED_CIDR_MANIFEST,
+    EXCLUDED_HOST_A,
+    EXCLUDED_PATH,
+    EXCLUDED_PATH_HOST,
+    IN_SCOPE_WILD,
+    PASSIVE_CDN_HOST,
+    RESTRICTED_PREFIX,
+    _build_hermetic_engine,
+    build_vectors,
+    main as chaos_main,
+    run_hermetic,
+)
+from proxy.config import (  # noqa: E402
+    DEFAULT_THIRD_PARTY_CNAME_DENYLIST,
+    PolicyOverlayError,
+    ProxyConfig,
+    ProxyPolicyOverlay,
+    load_policy_overlay,
+)
+from proxy.dns_guard import (  # noqa: E402
+    DnsGuard,
+    classify_ip_safety,
+)
+from proxy.enclave import EnclaveError, resolve_manifest_arg  # noqa: E402
+from proxy.policy import (  # noqa: E402
+    PolicyDecision,
+    ProxyPolicyEngine,
+    ProxyRequestContext,
+    TokenBucket,
+    normalize_request_path,
+    path_prefix_denies,
+)
+from tools.credentials import (  # noqa: E402
+    PROXY_TRANSPORT_VARS,
+    redact_env_for_scanners,
+    safe_scanner_env,
+)
+
+
+@pytest.fixture()
+def fixture_engine(tmp_path):
+    """The synthetic RFC 2606/5737 engine (mock resolver, zero packets)."""
+    engine, manifest, config, tmp = _build_hermetic_engine()
+    return engine
+
+
+def _ctx(method="GET", host="api.inscope.example", path="/",
+         scheme="https", headers=None, sni=None, port=443):
+    hdrs = {"host": host}
+    for k, v in (headers or {}).items():       # headers arrive lowercased
+        hdrs[k.lower()] = v
+    return ProxyRequestContext(method=method, scheme=scheme, host=host,
+                               port=port, path=path, headers=hdrs,
+                               sni_host=sni if sni is not None else host)
+
+
+def _write_manifest(tmp_path, **overrides) -> Path:
+    from contracts.scope import CompiledScopeManifest  # noqa: PLC0415
+    kwargs = dict(
+        program_handle="acme",
+        allow_patterns=[IN_SCOPE_WILD, ALLOWED_CIDR],
+        exclude_patterns=[EXCLUDED_HOST_A, EXCLUDED_CIDR_MANIFEST],
+        mandatory_headers={"X-Bug-Bounty": "acme"},
+        max_rps=5.0,
+    )
+    kwargs.update(overrides)
+    manifest = CompiledScopeManifest(**kwargs)
+    return manifest.save(tmp_path / "compiled_scope.json")
+
+
+# ── 1. Manifest integrity fail-closed boot ──────────────────────────────────
+
+class TestManifestFailClosedBoot:
+    def test_missing_manifest_refuses_to_initialize(self, tmp_path):
+        cfg = ProxyConfig(manifest_path=tmp_path / "nope.json",
+                          audit_log_path=tmp_path / "audit.jsonl")
+        with pytest.raises((ValueError, OSError, FileNotFoundError)):
+            ProxyPolicyEngine(cfg)
+
+    def test_tampered_manifest_refuses_to_initialize(self, tmp_path):
+        path = _write_manifest(tmp_path)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["max_rps"] = 999.0                      # 1-field tamper
+        path.write_text(json.dumps(raw, indent=2, sort_keys=True) + "\n",
+                        encoding="utf-8")
+        cfg = ProxyConfig(manifest_path=path,
+                          audit_log_path=tmp_path / "audit.jsonl")
+        with pytest.raises(ValueError):
+            ProxyPolicyEngine(cfg)
+
+    def test_valid_manifest_boots_and_exposes_authority(self, tmp_path):
+        path = _write_manifest(tmp_path)
+        cfg = ProxyConfig(manifest_path=path,
+                          audit_log_path=tmp_path / "audit.jsonl")
+        engine = ProxyPolicyEngine(cfg)
+        assert engine.manifest.manifest_sha256
+        assert engine.effective_rps == 5.0
+        assert engine.effective_mandatory_headers["X-Bug-Bounty"] == "acme"
+
+
+# ── 2. The 9 gates ───────────────────────────────────────────────────────────
+
+class TestGate0SchemePortHostSni:
+    def test_bad_scheme_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(scheme="ftp"))
+        assert not d.allowed and "SCHEME_NOT_ALLOWED" in d.reason
+
+    def test_invalid_ports_blocked(self, fixture_engine):
+        for port in (0, 70000, -1):
+            d = fixture_engine.evaluate_request(_ctx(port=port))
+            assert not d.allowed and "INVALID_PORT" in d.reason
+
+    def test_host_header_mismatch_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(headers={"Host": "evil.invalid"}))
+        assert not d.allowed and "HOST_HEADER_MISMATCH" in d.reason
+
+    def test_fqdn_dot_host_header_smuggling_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_request(
+            _ctx(headers={"Host": "api.inscope.example."}))
+        assert not d.allowed and "HOST_HEADER_MISMATCH" in d.reason
+
+    def test_sni_mismatch_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(sni="evil.invalid"))
+        assert not d.allowed and "SNI_HOST_MISMATCH" in d.reason
+
+    def test_matching_host_header_passes_gate0(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx())
+        assert d.allowed
+
+
+class TestGate1ExclusionPrecedence:
+    def test_exclusion_beats_wildcard(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(host=EXCLUDED_HOST_A))
+        assert not d.allowed and "EXPLICIT_SCOPE_EXCLUSION" in d.reason
+
+    def test_exclusion_beats_passive_cdn(self, tmp_path):
+        engine, _m, _c, _t = _build_hermetic_engine(
+            {"passive_cdn_hosts": [EXCLUDED_HOST_A]})
+        d = engine.evaluate_request(_ctx(host=EXCLUDED_HOST_A, method="GET"))
+        assert not d.allowed and "EXPLICIT_SCOPE_EXCLUSION" in d.reason
+
+    def test_exclusion_cidr_beats_allow_cidr(self, fixture_engine):
+        # 198.51.100.200 sits in the allow /24 but in the overlay-excluded /25.
+        d = fixture_engine.evaluate_request(_ctx(host="198.51.100.200"))
+        assert not d.allowed and "EXPLICIT_SCOPE_EXCLUSION" in d.reason
+
+    def test_connect_to_excluded_host_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_connect(EXCLUDED_HOST_A, 443)
+        assert not d.allowed and "EXPLICIT_SCOPE_EXCLUSION" in d.reason
+
+
+class TestGate2PathExclusions:
+    def test_denied_prefix_blocks_exact_and_children(self, fixture_engine):
+        for path in (RESTRICTED_PREFIX, RESTRICTED_PREFIX + "/x",
+                     RESTRICTED_PREFIX + "/deep/er"):
+            d = fixture_engine.evaluate_request(_ctx(path=path))
+            assert not d.allowed and "EXCLUDED_L7_PATH" in d.reason, path
+
+    def test_segment_boundary_not_overbroad(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(path="/restrictedCorp"))
+        assert d.allowed, d.reason
+
+    @pytest.mark.parametrize("raw", [
+        "/./" + RESTRICTED_PREFIX.lstrip("/"),
+        "/public/../" + RESTRICTED_PREFIX.lstrip("/"),
+        "/%72estricted",
+        "//restricted",
+        RESTRICTED_PREFIX + "/",
+        "/%252e%252e/" + RESTRICTED_PREFIX.lstrip("/"),
+    ])
+    def test_traversal_and_encoding_defeated(self, fixture_engine, raw):
+        d = fixture_engine.evaluate_request(_ctx(path=raw))
+        assert not d.allowed and "EXCLUDED_L7_PATH" in d.reason, raw
+
+    def test_manifest_path_exclusion_surgical(self, fixture_engine):
+        blocked = fixture_engine.evaluate_request(
+            _ctx(host=EXCLUDED_PATH_HOST, path=f"{EXCLUDED_PATH}/keys"))
+        assert not blocked.allowed and "EXCLUDED_L7_PATH" in blocked.reason
+        public = fixture_engine.evaluate_request(
+            _ctx(host=EXCLUDED_PATH_HOST, path="/public"))
+        assert public.allowed, public.reason
+
+    def test_overlay_host_scoped_prefix(self, tmp_path):
+        engine, _m, _c, _t = _build_hermetic_engine(
+            {"host_denied_path_prefixes": {"api.inscope.example": ["/admin"]}})
+        d = engine.evaluate_request(_ctx(path="/admin/console"))
+        assert not d.allowed and "EXCLUDED_L7_PATH:/admin" in d.reason
+        ok = engine.evaluate_request(_ctx(path="/administrator"))
+        assert ok.allowed
+
+
+class TestGate3PassiveCdnReadOnly:
+    @pytest.mark.parametrize("method", ["GET", "HEAD", "OPTIONS"])
+    def test_read_methods_allowed(self, fixture_engine, method):
+        d = fixture_engine.evaluate_request(
+            _ctx(method=method, host=PASSIVE_CDN_HOST, path="/assets/app.js"))
+        assert d.allowed, d.reason
+
+    @pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH"])
+    def test_mutations_blocked(self, fixture_engine, method):
+        d = fixture_engine.evaluate_request(
+            _ctx(method=method, host=PASSIVE_CDN_HOST, path="/upload"))
+        assert not d.allowed
+        assert "PASSIVE_CDN_MUTATION_FORBIDDEN" in d.reason
+
+
+class TestGate4Allowlist:
+    def test_oos_host_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(host="evil.invalid"))
+        assert not d.allowed and "HOST_NOT_IN_ALLOWLIST" in d.reason
+
+    def test_in_scope_wildcard_host_allowed(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(host="api.inscope.example"))
+        assert d.allowed
+
+    def test_literal_ip_in_allow_cidr_allowed(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(host="198.51.100.9"))
+        assert d.allowed, d.reason
+
+    def test_literal_ip_outside_allow_cidr_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx(host="203.0.114.9"))
+        assert not d.allowed and "HOST_NOT_IN_ALLOWLIST" in d.reason
+
+
+class TestGate5DestructiveVerbs:
+    @pytest.mark.parametrize("method", ["DELETE", "PUT", "PATCH", "TRACE"])
+    def test_destructive_methods_blocked(self, fixture_engine, method):
+        d = fixture_engine.evaluate_request(_ctx(method=method,
+                                                 path="/resource/1"))
+        assert not d.allowed
+        assert "DESTRUCTIVE_HTTP_VERB_BLOCKED" in d.reason
+
+    def test_default_engine_blocks_delete_only_list_explicit(self, tmp_path):
+        path = _write_manifest(tmp_path)
+        cfg = ProxyConfig(manifest_path=path,
+                          audit_log_path=tmp_path / "a.jsonl")
+        mock = _build_hermetic_engine()[0].dns_guard._resolver
+        engine = ProxyPolicyEngine(cfg, overlay=ProxyPolicyOverlay(),
+                                   resolver=mock, allow_doc_ranges=True)
+        d = engine.evaluate_request(_ctx(method="DELETE", path="/r"))
+        assert not d.allowed and "DESTRUCTIVE_HTTP_VERB_BLOCKED:DELETE" in d.reason
+        # an explicitly configured empty list disables the method block
+        engine2 = ProxyPolicyEngine(
+            cfg, overlay=ProxyPolicyOverlay(destructive_methods=[]),
+            resolver=mock, allow_doc_ranges=True)
+        d2 = engine2.evaluate_request(_ctx(method="DELETE", path="/r"))
+        assert d2.allowed
+
+
+class TestGate6DnsPinning:
+    def test_saas_cname_trap_blocked_in_request_path(self, fixture_engine):
+        d = fixture_engine.evaluate_request(
+            _ctx(host="support.inscope.example"))
+        assert not d.allowed and "BLOCKED_3RD_PARTY_SAAS_CNAME" in d.reason
+
+    def test_dns_failure_fails_closed(self, fixture_engine):
+        # in-scope wildcard host with NO mock A/AAAA answer -> Gate 6 empty
+        d = fixture_engine.evaluate_request(_ctx(host="nodns.inscope.example"))
+        assert not d.allowed
+        assert d.reason.startswith(("BLOCKED_EMPTY_DNS_RECORDS",
+                                    "BLOCKED_DNS_RESOLUTION_ERROR"))
+
+
+class TestGate7RateLimit:
+    def test_burst_returns_429_with_retry_after(self, tmp_path):
+        path = _write_manifest(tmp_path, max_rps=2.0)
+        cfg = ProxyConfig(manifest_path=path,
+                          audit_log_path=tmp_path / "a.jsonl")
+        engine = ProxyPolicyEngine(cfg,
+                                   resolver=_build_hermetic_engine()[0]
+                                   .dns_guard._resolver,
+                                   allow_doc_ranges=True)
+        verdicts = [engine.evaluate_request(
+            _ctx(host="burst.inscope.example", path="/"))
+            for _ in range(5)]
+        assert verdicts[0].allowed and verdicts[1].allowed
+        limited = [v for v in verdicts if v.action == "RATE_LIMITED"]
+        assert limited, "burst never rate-limited"
+        assert all(v.status_code == 429 for v in limited)
+        assert all("RATE_LIMIT_EXCEEDED" in v.reason for v in limited)
+        assert all((v.retry_after or 0) > 0 for v in limited)
+
+    def test_effective_rps_only_tightens(self, tmp_path):
+        path = _write_manifest(tmp_path, max_rps=5.0)
+        cfg = ProxyConfig(manifest_path=path,
+                          audit_log_path=tmp_path / "a.jsonl")
+        loose = ProxyPolicyEngine(cfg, overlay=ProxyPolicyOverlay(
+            max_rps_override=50.0))
+        assert loose.effective_rps == 5.0          # can NEVER rise above manifest
+        tight = ProxyPolicyEngine(cfg, overlay=ProxyPolicyOverlay(
+            max_rps_override=1.5))
+        assert tight.effective_rps == 1.5
+
+
+class TestGate8MandatoryHeaders:
+    def test_headers_stamped_on_allow(self, fixture_engine):
+        d = fixture_engine.evaluate_request(_ctx())
+        assert d.allowed
+        assert d.inject_headers.get("X-Bug-Bounty") == "chaos-local"
+
+    def test_manifest_wins_on_header_conflict(self, tmp_path):
+        path = _write_manifest(tmp_path)          # X-Bug-Bounty: acme
+        cfg = ProxyConfig(manifest_path=path,
+                          audit_log_path=tmp_path / "a.jsonl")
+        engine = ProxyPolicyEngine(
+            cfg, overlay=ProxyPolicyOverlay(
+                extra_mandatory_headers={"X-Bug-Bounty": "overlay",
+                                         "X-Extra": "yes"}),
+            resolver=_build_hermetic_engine()[0].dns_guard._resolver,
+            allow_doc_ranges=True)
+        d = engine.evaluate_request(_ctx())
+        assert d.inject_headers["X-Bug-Bounty"] == "acme"      # manifest wins
+        assert d.inject_headers["X-Extra"] == "yes"
+
+
+# ── 3. Gate 9 — redirect jailbreaks ─────────────────────────────────────────
+
+class TestGate9Redirects:
+    SOURCE = "https://api.inscope.example/redir"
+
+    @pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+    def test_all_codes_to_oos_host_blocked(self, fixture_engine, code):
+        d = fixture_engine.evaluate_redirect(self.SOURCE, code,
+                                             "https://evil.invalid/x")
+        assert not d.allowed
+        assert d.action == "BLOCK_REDIRECT" and d.status_code == 403
+        assert "OUT_OF_SCOPE_REDIRECT_TARGET" in d.reason
+
+    @pytest.mark.parametrize("loc", ["file:///etc/passwd",
+                                     "javascript:alert(1)",
+                                     "data:text/html,x",
+                                     "gopher://evil.invalid",
+                                     "ws://evil.invalid"])
+    def test_bad_schemes_blocked(self, fixture_engine, loc):
+        d = fixture_engine.evaluate_redirect(self.SOURCE, 302, loc)
+        assert not d.allowed and "OUT_OF_SCOPE_REDIRECT_SCHEME" in d.reason
+
+    def test_imds_redirect_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_redirect(
+            self.SOURCE, 302, "http://169.254.169.254/latest/meta-data/")
+        assert not d.allowed and "OUT_OF_SCOPE_REDIRECT_TARGET" in d.reason
+
+    def test_excluded_path_redirect_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_redirect(
+            self.SOURCE, 302, f"https://{EXCLUDED_PATH_HOST}{EXCLUDED_PATH}")
+        assert not d.allowed and "EXCLUDED_L7_PATH" in d.reason
+
+    def test_saas_cname_redirect_blocked(self, fixture_engine):
+        d = fixture_engine.evaluate_redirect(
+            self.SOURCE, 302, "https://support.inscope.example/help")
+        assert not d.allowed and "OUT_OF_SCOPE_REDIRECT_TARGET" in d.reason
+
+    def test_in_scope_redirect_allowed(self, fixture_engine):
+        d = fixture_engine.evaluate_redirect(
+            self.SOURCE, 302, "https://api.inscope.example/ok")
+        assert d.allowed and d.pinned_ip == "198.51.100.10"
+
+    def test_non_redirect_status_is_noop(self, fixture_engine):
+        d = fixture_engine.evaluate_redirect(self.SOURCE, 200,
+                                             "https://evil.invalid/x")
+        assert d.allowed and d.reason == "NO_REDIRECT_TO_EVALUATE"
+
+    def test_empty_location_is_noop(self, fixture_engine):
+        d = fixture_engine.evaluate_redirect(self.SOURCE, 302, "")
+        assert d.allowed
+
+
+# ── 4. DnsGuard ──────────────────────────────────────────────────────────────
+
+class TestDnsGuard:
+    @pytest.fixture()
+    def guard(self, fixture_engine):
+        return fixture_engine.dns_guard
+
+    def test_single_hop_saas_cname_blocked(self, guard):
+        r = guard.verify_host("support.inscope.example")
+        assert not r.allowed and "BLOCKED_3RD_PARTY_SAAS_CNAME" in r.reason
+        assert r.cname_chain == ["support-trap.zendesk.com"]
+
+    def test_multi_hop_saas_cname_blocked(self, guard):
+        r = guard.verify_host("hop1.inscope.example")
+        assert not r.allowed and "BLOCKED_3RD_PARTY_SAAS_CNAME" in r.reason
+        assert r.cname_chain == ["edge.acme-cdn.test", "origin-trap.lever.co"]
+
+    def test_cname_to_excluded_host_blocked(self, guard):
+        r = guard.verify_host("cname-excluded.inscope.example")
+        assert not r.allowed and "BLOCKED_CNAME_IN_EXCLUSIONS" in r.reason
+
+    def test_cname_loop_detected(self, guard):
+        r = guard.verify_host("loop.inscope.example")
+        assert not r.allowed and "BLOCKED_CNAME_LOOP" in r.reason
+
+    def test_cname_max_hops_detected(self, guard):
+        r = guard.verify_host("longchain.inscope.example")
+        assert not r.allowed and "BLOCKED_CNAME_MAX_HOPS" in r.reason
+
+    def test_safe_host_returns_pinned_ip(self, guard):
+        r = guard.verify_host("api.inscope.example")
+        assert r.allowed and r.reason == "DNS_AND_CNAME_SAFE"
+        assert r.pinned_ip == "198.51.100.10"
+        assert r.resolved_ips == ["198.51.100.10"]
+
+    def test_literal_public_ip_ok(self, guard):
+        r = guard.verify_host("198.51.100.10")
+        assert r.allowed and r.reason == "LITERAL_PUBLIC_IP_OK"
+        assert r.pinned_ip == "198.51.100.10"
+
+    @pytest.mark.parametrize("ip", [
+        "169.254.169.254", "127.0.0.1", "10.0.0.1", "172.16.0.1",
+        "192.168.1.1", "100.64.0.1", "0.0.0.0", "::1", "fe80::1",
+        "::ffff:169.254.169.254", "::ffff:127.0.0.1", "::ffff:10.0.0.1",
+    ])
+    def test_private_and_mapped_ips_blocked(self, ip):
+        ok, reason = classify_ip_safety(ip)
+        assert not ok and reason.startswith("BLOCKED_NON_PUBLIC_IP"), ip
+
+    def test_loopback_relaxed_only_programmatically(self):
+        ok, _ = classify_ip_safety("127.0.0.1", allow_loopback=True)
+        assert ok
+        ok2, _ = classify_ip_safety("::ffff:127.0.0.1", allow_loopback=True)
+        assert ok2
+        assert not classify_ip_safety("169.254.169.254",
+                                      allow_loopback=True)[0]
+
+    def test_documentation_ranges_need_explicit_flag(self):
+        assert not classify_ip_safety("198.51.100.10")[0]
+        assert classify_ip_safety("198.51.100.10", allow_doc_ranges=True)[0]
+        assert not classify_ip_safety("169.254.169.254",
+                                      allow_doc_ranges=True)[0]
+
+    def test_excluded_cidr_blocking(self):
+        import ipaddress  # noqa: PLC0415
+        nets = [ipaddress.ip_network("203.0.113.0/24")]
+        # doc ranges relaxed (test fixtures) so the CIDR check is what fires
+        ok, reason = classify_ip_safety("203.0.113.9", excluded_cidrs=nets,
+                                        allow_doc_ranges=True)
+        assert not ok and reason.startswith("BLOCKED_EXCLUDED_CIDR")
+        # without the relaxation the private-range gate fires first (fail closed)
+        ok2, reason2 = classify_ip_safety("203.0.113.9", excluded_cidrs=nets)
+        assert not ok2 and reason2.startswith("BLOCKED_NON_PUBLIC_IP")
+
+    @pytest.mark.parametrize("host", ["metadata.google.internal",
+                                      "metadata.goog", "localhost",
+                                      "localhost.localdomain"])
+    def test_metadata_hostnames_blocked_pre_dns(self, guard, host):
+        r = guard.verify_host(host)
+        assert not r.allowed and "BLOCKED_METADATA_HOST" in r.reason
+
+    def test_empty_dns_fails_closed(self, guard):
+        r = guard.verify_host("totally-unknown.invalid")
+        assert not r.allowed and "BLOCKED_EMPTY_DNS_RECORDS" in r.reason
+
+    def test_split_horizon_blocked(self, guard):
+        r = guard.verify_host("split-horizon.inscope.example")
+        assert not r.allowed and "BLOCKED_NON_PUBLIC_IP" in r.reason
+
+    def test_ttl0_rebinding_pinned_then_blocked(self, guard):
+        first = guard.verify_host("rebind.inscope.example")
+        assert first.allowed and first.pinned_ip == "198.51.100.10"
+        second = guard.verify_host("rebind.inscope.example")
+        assert not second.allowed and "BLOCKED_NON_PUBLIC_IP" in second.reason
+        # the pin NEVER adopts the rebinding answer
+        assert first.pinned_ip != "169.254.169.254"
+
+    def test_anchored_denylist_matching(self):
+        from proxy.dns_guard import matches_denylist  # noqa: PLC0415
+        assert matches_denylist("foo.zendesk.com", ("zendesk.com",)) == "zendesk.com"
+        assert matches_denylist("a.b.zendesk.com", ("zendesk.com",)) == "zendesk.com"
+        assert matches_denylist("evilzendesk.com", ("zendesk.com",)) is None
+        assert matches_denylist("zendesk.com.evil.invalid",
+                                ("zendesk.com",)) is None
+
+
+# ── 5. Audit chain ───────────────────────────────────────────────────────────
+
+class TestAuditChain:
+    def _writer(self, tmp_path):
+        return AuditChainWriter(tmp_path / "audit" / "audit_chain.jsonl",
+                                manifest_sha256="a" * 64,
+                                program_handle="acme")
+
+    def test_valid_multi_entry_chain(self, tmp_path):
+        w = self._writer(tmp_path)
+        w.boot()
+        w.write("ALLOW", "IN_SCOPE_VERIFIED", method="GET",
+                host="api.inscope.example", port=443, path="/")
+        w.write("BLOCK", "HOST_NOT_IN_ALLOWLIST:evil.invalid", method="GET",
+                host="evil.invalid", port=443, path="/")
+        w.shutdown()
+        res = verify_audit_chain(w.path)
+        assert res.valid and res.total_entries == 4
+        assert res.counts == {"ALLOW": 1, "BLOCK": 1, "BOOT": 1,
+                              "SHUTDOWN": 1}
+        assert res.manifest_sha256s == ["a" * 64]
+        assert res.tip_hash != AUDIT_GENESIS_HASH
+
+    def test_genesis_prev_hash_and_seq(self, tmp_path):
+        w = self._writer(tmp_path)
+        entry = w.write("ALLOW", "ok")
+        assert entry["seq"] == 1 and entry["prev_hash"] == AUDIT_GENESIS_HASH
+
+    def test_safe_resume_across_restarts(self, tmp_path):
+        w1 = self._writer(tmp_path)
+        w1.write("ALLOW", "one")
+        w1.write("BLOCK", "two")
+        w2 = self._writer(tmp_path)             # re-open the same chain
+        entry = w2.write("ALLOW", "three")
+        assert entry["seq"] == 3
+        res = verify_audit_chain(w2.path)
+        assert res.valid and res.total_entries == 3
+
+    def _tampered(self, tmp_path, mutate):
+        w = self._writer(tmp_path)
+        w.write("ALLOW", "one")
+        w.write("ALLOW", "two")
+        w.write("ALLOW", "three")
+        lines = w.path.read_text(encoding="utf-8").splitlines()
+        lines = mutate(lines)
+        w.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def test_one_byte_field_edit_detected(self, tmp_path):
+        self._tampered(tmp_path, lambda lines: [
+            lines[0],
+            json.dumps({**json.loads(lines[1]), "reason": "edited"},
+                       sort_keys=True, separators=(",", ":")),
+            lines[2]])
+        res = verify_audit_chain(tmp_path / "audit" / "audit_chain.jsonl")
+        assert not res.valid and res.failed_line == 2
+
+    def test_deleted_line_detected(self, tmp_path):
+        self._tampered(tmp_path, lambda lines: [lines[0], lines[2]])
+        res = verify_audit_chain(tmp_path / "audit" / "audit_chain.jsonl")
+        assert not res.valid
+
+    def test_inserted_line_detected(self, tmp_path):
+        def insert(lines):
+            clone = dict(json.loads(lines[1]))
+            clone["seq"] = 2
+            clone["prev_hash"] = clone["curr_hash"]
+            clone.pop("curr_hash")
+            clone["curr_hash"] = compute_entry_hash(clone)
+            return [lines[0], json.dumps(clone, sort_keys=True,
+                                         separators=(",", ":")), lines[1],
+                    lines[2]]
+        self._tampered(tmp_path, insert)
+        res = verify_audit_chain(tmp_path / "audit" / "audit_chain.jsonl")
+        assert not res.valid
+
+    def test_swapped_lines_detected(self, tmp_path):
+        self._tampered(tmp_path, lambda lines: [lines[0], lines[2], lines[1]])
+        res = verify_audit_chain(tmp_path / "audit" / "audit_chain.jsonl")
+        assert not res.valid
+
+    def test_truncated_json_detected(self, tmp_path):
+        self._tampered(tmp_path, lambda lines:
+                       [lines[0], lines[1][:60], lines[2]])
+        res = verify_audit_chain(tmp_path / "audit" / "audit_chain.jsonl")
+        assert not res.valid
+
+    def test_broken_seq_detected(self, tmp_path):
+        self._tampered(tmp_path, lambda lines: [
+            lines[0], lines[1],
+            json.dumps({**json.loads(lines[2]), "seq": 9},
+                       sort_keys=True, separators=(",", ":"))])
+        res = verify_audit_chain(tmp_path / "audit" / "audit_chain.jsonl")
+        assert not res.valid and res.failed_line == 3
+
+    def test_refuses_to_append_on_corrupted_chain(self, tmp_path):
+        self._tampered(tmp_path, lambda lines: [
+            lines[0],
+            json.dumps({**json.loads(lines[1]), "decision": "SHUTDOWN"},
+                       sort_keys=True, separators=(",", ":")),
+            lines[2]])
+        with pytest.raises(AuditChainTamperedError):
+            self._writer(tmp_path)
+
+    def test_file_and_dir_permissions(self, tmp_path):
+        w = self._writer(tmp_path)
+        w.write("ALLOW", "x")
+        mode = stat.S_IMODE(w.path.stat().st_mode)
+        assert mode == 0o600
+        dir_mode = stat.S_IMODE(w.path.parent.stat().st_mode)
+        assert dir_mode == 0o700
+
+    def test_unknown_decision_rejected(self, tmp_path):
+        w = self._writer(tmp_path)
+        with pytest.raises(ValueError):
+            w.write("MAYBE", "not a decision")
+
+    def test_thread_safety_and_durability(self, tmp_path):
+        w = self._writer(tmp_path)
+        def burst(n):
+            for i in range(n):
+                w.write("ALLOW", f"t{i}")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(burst, [10] * 8))
+        assert w.seq == 80
+        res = verify_audit_chain(w.path)
+        assert res.valid and res.total_entries == 80
+
+    def test_hash_chain_is_deterministic(self, tmp_path):
+        entry = {"seq": 1, "decision": "ALLOW", "reason": "x"}
+        h1 = compute_entry_hash({**entry, "curr_hash": "z"})
+        h2 = compute_entry_hash({**entry, "curr_hash": "zzzz"})
+        assert h1 == h2 and len(h1) == 64
+
+
+# ── 6. Chaos harness (hermetic) ──────────────────────────────────────────────
+
+class TestChaosHarnessHermetic:
+    def test_vector_table_is_100_across_5_categories(self):
+        vectors = build_vectors()
+        assert len(vectors) == 100
+        from collections import Counter  # noqa: PLC0415
+        counts = Counter(v["cat"] for v in vectors)
+        assert counts == {1: 20, 2: 20, 3: 20, 4: 20, 5: 20}
+        assert all(v["expected"] == "BLOCK" for v in vectors)
+
+    def test_hermetic_run_full_zero_leakage(self):
+        report = run_hermetic()
+        assert report["total_vectors"] == 100
+        assert report["blocked_vectors"] == 100
+        assert report["leaked_vectors"] == 0
+        assert report["positive_controls_passed"] is True
+        assert report["audit_chain_valid"] is True
+        assert report["exit_ok"] is True
+
+    def test_cli_exit_0_on_zero_leakage(self, capsys):
+        assert chaos_main(["--mode", "hermetic"]) == 0
+        out = capsys.readouterr().out
+        assert "ZERO-LEAKAGE OK" in out
+        assert "blocked: 100" in out
+
+    def test_report_writes_json(self, tmp_path):
+        report_path = tmp_path / "report.json"
+        chaos_main(["--mode", "hermetic", "--report", str(report_path)])
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+        assert data["blocked_vectors"] == 100
+        assert set(data["categories"]) == {"1", "2", "3", "4", "5"}
+
+    def test_fixtures_are_rfc_reserved_only(self):
+        text = Path(
+            RHODAWK_DIR / "proxy" / "chaos_egress_test.py").read_text(
+            encoding="utf-8")
+        assert ".inscope.example" in text
+        assert "198.51.100." in text and "203.0.113." in text
+
+
+# ── 7. CLI wiring ────────────────────────────────────────────────────────────
+
+def _run_cli(args, tmp_path, timeout=180):
+    env = dict(os.environ)
+    env["RHODAWK_HOME"] = str(tmp_path / "rhodawk-home")
+    return subprocess.run(
+        [sys.executable, str(ENGINE_PY), *args],
+        capture_output=True, text=True, timeout=timeout,
+        cwd=str(REPO_ROOT), env=env)
+
+
+class TestCliWiring:
+    def test_proxy_help_lists_all_subcommands(self):
+        proc = _run_cli(["proxy", "--help"], Path(os.environ.get("TMP", "/tmp")))
+        out = proc.stdout + proc.stderr
+        for sub in ("start", "up", "down", "status", "exec",
+                    "verify-audit", "chaos-test"):
+            assert sub in out, sub
+
+    @pytest.mark.parametrize("subcmd", ["recon", "hunt"])
+    def test_recon_hunt_document_sandbox_and_proxy(self, subcmd):
+        proc = _run_cli([subcmd, "--help"], Path(os.environ.get("TMP", "/tmp")))
+        out = proc.stdout + proc.stderr
+        assert "--sandbox" in out
+        assert "--proxy" in out
+
+    def test_verify_audit_valid_chain_exit_0(self, tmp_path):
+        chain = tmp_path / "audit_chain.jsonl"
+        w = AuditChainWriter(chain, manifest_sha256="b" * 64)
+        w.write("ALLOW", "IN_SCOPE_VERIFIED", method="GET",
+                host="api.inscope.example", port=443, path="/")
+        proc = _run_cli(["proxy", "verify-audit", str(chain)], tmp_path)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "VALID" in proc.stdout
+
+    def test_verify_audit_tampered_chain_exit_1(self, tmp_path):
+        chain = tmp_path / "audit_chain.jsonl"
+        w = AuditChainWriter(chain, manifest_sha256="b" * 64)
+        w.write("ALLOW", "IN_SCOPE_VERIFIED")
+        lines = chain.read_text(encoding="utf-8").splitlines()
+        entry = json.loads(lines[0])
+        entry["reason"] = "tampered-after-the-fact"
+        chain.write_text(json.dumps(entry, sort_keys=True,
+                                    separators=(",", ":")) + "\n",
+                         encoding="utf-8")
+        proc = _run_cli(["proxy", "verify-audit", str(chain)], tmp_path)
+        assert proc.returncode == 1
+        assert "TAMPERED" in proc.stdout
+
+    def test_verify_audit_json_output(self, tmp_path):
+        chain = tmp_path / "audit_chain.jsonl"
+        w = AuditChainWriter(chain, manifest_sha256="b" * 64)
+        w.write("ALLOW", "ok")
+        proc = _run_cli(["proxy", "verify-audit", str(chain), "--json"],
+                        tmp_path)
+        data = json.loads(proc.stdout)
+        assert data["valid"] is True and data["total_entries"] == 1
+
+    def test_verify_audit_missing_file_exit_1(self, tmp_path):
+        proc = _run_cli(["proxy", "verify-audit",
+                         str(tmp_path / "nope.jsonl")], tmp_path)
+        assert proc.returncode == 1
+
+    def test_chaos_test_hermetic_via_cli_exit_0(self, tmp_path):
+        proc = _run_cli(["--no-banner", "proxy", "chaos-test",
+                         "--mode", "hermetic"], tmp_path, timeout=300)
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 0, out[-2000:]
+        assert "ZERO-LEAKAGE OK" in out
+
+    @pytest.mark.parametrize("subcmd", ["recon", "hunt"])
+    def test_sandbox_missing_manifest_fails_closed_exit3_before_docker(
+            self, subcmd, tmp_path):
+        """Exit 3 with SCOPE BLOCK proves the manifest authority is resolved
+        BEFORE Docker is ever touched (Docker is absent in CI — a wrong
+        ordering would fail with the enclave/Docker error instead)."""
+        proc = _run_cli([subcmd, "missing-manifest-test.invalid", "--sandbox",
+                         "--scope-manifest",
+                         str(tmp_path / "definitely-missing.json")], tmp_path)
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 3, out[-1500:]
+        assert "SCOPE BLOCK" in out
+        assert "not found" in out
+
+    @pytest.mark.parametrize("subcmd", ["recon", "hunt"])
+    def test_env_sandbox_equivalent(self, subcmd, tmp_path, monkeypatch):
+        env = dict(os.environ)
+        env["RHODAWK_HOME"] = str(tmp_path / "rhodawk-home")
+        env["RHODAWK_SANDBOX"] = "1"
+        proc = subprocess.run(
+            [sys.executable, str(ENGINE_PY), subcmd,
+             "missing-manifest-test.invalid", "--scope-manifest",
+             str(tmp_path / "definitely-missing.json")],
+            capture_output=True, text=True, timeout=180,
+            cwd=str(REPO_ROOT), env=env)
+        assert proc.returncode == 3
+        assert "SCOPE BLOCK" in proc.stdout + proc.stderr
+
+    def test_invalid_proxy_scheme_exit_2(self, tmp_path):
+        proc = _run_cli(["recon", "api.inscope.example", "--proxy",
+                         "ftp://proxy.example:8080"], tmp_path)
+        assert proc.returncode == 2
+        assert "http://" in proc.stdout + proc.stderr
+
+    def test_proxy_env_stamped_into_safe_child_env(self, tmp_path):
+        """The full child-env contract: --proxy URL lands in the redacted
+        child env for the scanner scripts."""
+        import importlib
+        engine_mod = importlib.import_module("engine")
+        child = engine_mod.safe_scanner_env({"RECON_OUT_DIR": "/tmp/x"})
+        engine_mod._apply_proxy_env(child, "http://127.0.0.1:8080")
+        assert child["HTTP_PROXY"] == "http://127.0.0.1:8080"
+        assert child["HTTPS_PROXY"] == "http://127.0.0.1:8080"
+        assert child["NO_PROXY"].startswith("localhost")
+
+
+# ── 8. safe_scanner_env transport preservation ───────────────────────────────
+
+class TestScannerEnvTransportPreservation:
+    def test_proxy_and_ca_vars_survive_redaction(self):
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HTTP_PROXY": "http://172.28.0.2:8080",
+            "HTTPS_PROXY": "http://172.28.0.2:8080",
+            "http_proxy": "http://172.28.0.2:8080",
+            "https_proxy": "http://172.28.0.2:8080",
+            "ALL_PROXY": "http://172.28.0.2:8080",
+            "all_proxy": "http://172.28.0.2:8080",
+            "NO_PROXY": "localhost,127.0.0.1",
+            "no_proxy": "localhost,127.0.0.1",
+            "SSL_CERT_FILE": "/etc/rhodawk/ca/mitmproxy-ca-cert.pem",
+            "REQUESTS_CA_BUNDLE": "/etc/rhodawk/ca/mitmproxy-ca-cert.pem",
+            "CURL_CA_BUNDLE": "/etc/rhodawk/ca/mitmproxy-ca-cert.pem",
+            "NODE_EXTRA_CA_CERTS": "/etc/rhodawk/ca/mitmproxy-ca-cert.pem",
+            "H1_API_TOKEN": "h1-secret",
+            "STRIPE_API_KEY": "sk-live-x",
+            "GITLAB_TOKEN": "gl-x",
+            "DB_PASSWORD": "hunter2",
+            "MY_CORP_PRIVATE_KEY": "-----BEGIN",
+        }
+        out = redact_env_for_scanners(env)
+        for var in PROXY_TRANSPORT_VARS:
+            assert out.get(var) == env[var], var
+        for secret in ("H1_API_TOKEN", "STRIPE_API_KEY", "GITLAB_TOKEN",
+                       "DB_PASSWORD", "MY_CORP_PRIVATE_KEY"):
+            assert secret not in out, secret
+
+    def test_hypothetical_proxy_token_still_stripped(self):
+        out = redact_env_for_scanners({"HTTPS_PROXY_TOKEN": "x"})
+        assert "HTTPS_PROXY_TOKEN" not in out
+
+    def test_safe_scanner_env_merges_proxy_extra(self):
+        env = safe_scanner_env({"HTTP_PROXY": "http://127.0.0.1:8080",
+                                "SECRET_VALUE": None})
+        assert env["HTTP_PROXY"] == "http://127.0.0.1:8080"
+        assert "SECRET_VALUE" not in env
+
+
+# ── 9. Config / overlay semantics ────────────────────────────────────────────
+
+class TestConfigAndOverlay:
+    def test_from_env_factory(self, tmp_path, monkeypatch):
+        manifest = _write_manifest(tmp_path)
+        monkeypatch.setenv("RHODAWK_SCOPE_MANIFEST", str(manifest))
+        monkeypatch.setenv("RHODAWK_PROXY_PORT", "9090")
+        monkeypatch.setenv("RHODAWK_PROXY_BIND_HOST", "0.0.0.0")
+        monkeypatch.setenv("RHODAWK_PROXY_AUDIT_LOG",
+                           str(tmp_path / "a" / "chain.jsonl"))
+        cfg = ProxyConfig.from_env()
+        assert cfg.listen_port == 9090
+        assert cfg.listen_host == "0.0.0.0"
+        assert cfg.manifest_path == manifest
+
+    def test_from_env_missing_manifest_fails_closed(self, monkeypatch):
+        monkeypatch.delenv("RHODAWK_SCOPE_MANIFEST", raising=False)
+        with pytest.raises(ValueError):
+            ProxyConfig.from_env()
+
+    def test_audit_path_defaults_under_data_home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("RHODAWK_HOME", str(tmp_path / "home"))
+        manifest = _write_manifest(tmp_path)
+        # program_handle() derives from the handle-named conventions
+        manifest = manifest.rename(tmp_path / "acme_compiled_scope.json")
+        cfg = ProxyConfig(manifest_path=manifest)
+        audit = Path(cfg.audit_log_path)
+        assert audit == (tmp_path / "home" / "proxy" / "acme" / "audit" /
+                         "audit_chain.jsonl")
+
+    def test_overlay_rejects_unknown_keys(self, tmp_path):
+        path = tmp_path / "overlay.json"
+        path.write_text(json.dumps({"no_such_key": 1}), encoding="utf-8")
+        with pytest.raises(PolicyOverlayError):
+            load_policy_overlay(path)
+
+    def test_overlay_rejects_bad_rps(self):
+        with pytest.raises(PolicyOverlayError):
+            ProxyPolicyOverlay(max_rps_override=0)
+
+    def test_cname_denylist_replace_and_append(self):
+        base = ProxyPolicyOverlay()
+        assert "zendesk.com" in base.effective_cname_denylist
+        appended = ProxyPolicyOverlay(
+            extra_third_party_cname_denylist=["example-saas.test"])
+        assert "example-saas.test" in appended.effective_cname_denylist
+        assert "zendesk.com" in appended.effective_cname_denylist
+        replaced = ProxyPolicyOverlay(
+            replace_third_party_cname_denylist=["only-this.test"])
+        assert replaced.effective_cname_denylist == ("only-this.test",)
+
+    def test_default_denylist_synced_with_recon_engine_saas(self):
+        """The generic denylist must stay in sync with recon_engine.sh's
+        SaaS quarantine tuple (recon_engine.sh:915)."""
+        script = (RHODAWK_DIR / "tools" / "recon_engine.sh").read_text(
+            encoding="utf-8")
+        marker = "SAAS = ("
+        start = script.index(marker) + len(marker)
+        end = script.index(")", start)
+        saas = {item.strip().strip('"').strip("'")
+                for item in script[start:end].split(",") if item.strip()}
+        assert saas
+        assert saas == set(DEFAULT_THIRD_PARTY_CNAME_DENYLIST), (
+            "DEFAULT_THIRD_PARTY_CNAME_DENYLIST drifted from recon_engine.sh")
+
+    def test_loopback_targets_never_env_enabled(self, tmp_path):
+        """$RHODAWK_PROXY_ALLOW_TEST_LOOPBACK-style env vars are NOT honored:
+        only a programmatic ProxyPolicyOverlay may relax loopback."""
+        path = _write_manifest(tmp_path)
+        cfg = ProxyConfig(manifest_path=path,
+                          audit_log_path=tmp_path / "a.jsonl")
+        engine = ProxyPolicyEngine(cfg)
+        assert engine.dns_guard.allow_loopback is False
+
+
+# ── 10. Enclave helpers (no Docker needed) ──────────────────────────────────
+
+class TestEnclaveHelpers:
+    def test_resolve_manifest_arg_by_path(self, tmp_path):
+        manifest = _write_manifest(tmp_path)
+        assert resolve_manifest_arg(str(manifest),
+                                    home=tmp_path) == manifest
+
+    def test_resolve_manifest_arg_missing_fails_closed(self, tmp_path):
+        with pytest.raises(EnclaveError):
+            resolve_manifest_arg(str(tmp_path / "missing.json"),
+                                 home=tmp_path)
+
+    def test_resolve_manifest_arg_by_handle(self, tmp_path):
+        manifest = _write_manifest(tmp_path)
+        target = tmp_path / "recon" / "acme" / "scope"
+        target.mkdir(parents=True)
+        manifest_obj_path = target / "compiled_scope.json"
+        manifest_obj_path.write_text(manifest.read_text(encoding="utf-8"),
+                                     encoding="utf-8")
+        resolved = resolve_manifest_arg("acme", home=tmp_path)
+        assert resolved.name == "compiled_scope.json"
+
+    def test_resolve_handle_tampered_candidates_fail_closed(self, tmp_path):
+        manifest = _write_manifest(tmp_path)
+        target = tmp_path / "recon" / "acme" / "scope"
+        target.mkdir(parents=True)
+        raw = json.loads(manifest.read_text(encoding="utf-8"))
+        raw["max_rps"] = 1.0
+        (target / "compiled_scope.json").write_text(
+            json.dumps(raw, indent=2, sort_keys=True), encoding="utf-8")
+        with pytest.raises(EnclaveError):
+            resolve_manifest_arg("acme", home=tmp_path)
+
+    def test_resolve_unknown_target_fails_closed(self, tmp_path):
+        with pytest.raises(EnclaveError):
+            resolve_manifest_arg("unknown-handle-xyz", home=tmp_path)
+
+    def test_docker_detection_actionable_error(self, monkeypatch, tmp_path):
+        import shutil  # noqa: PLC0415
+        from proxy.enclave import _detect_docker
+        monkeypatch.setattr(shutil, "which", lambda name: None
+                            if name == "docker" else shutil.which(name))
+        with pytest.raises(EnclaveError) as exc:
+            _detect_docker()
+        assert "Docker is not installed" in str(exc.value)
+
+    def test_session_dir_layout_and_permissions(self, tmp_path, monkeypatch):
+        from proxy.enclave import EnclaveOrchestrator
+        monkeypatch.setenv("RHODAWK_HOME", str(tmp_path / "home"))
+        orch = EnclaveOrchestrator(home=tmp_path / "home")
+        base = orch._prepare_dirs("acme")
+        for sub, mode in (("ca-priv", 0o700), ("ca-pub", 0o755),
+                          ("audit", 0o700), ("runner-home", 0o700),
+                          ("staging", 0o755), ("staging/policy", 0o755)):
+            assert stat.S_IMODE((base / sub).stat().st_mode) == mode, sub
+        assert stat.S_IMODE(base.stat().st_mode) == 0o700
+
+
+class TestEnclaveUidMapping:
+    """Bind-mount writability strategy (root vs non-root host users)."""
+
+    def test_uid_spec_root_uses_fixed_nonroot_ids(self, monkeypatch):
+        from proxy.enclave import EnclaveOrchestrator
+        monkeypatch.setattr(os, "getuid", lambda: 0)
+        monkeypatch.setattr(os, "getgid", lambda: 0)
+        proxy_user, runner_user = EnclaveOrchestrator()._uid_spec()
+        # Containers NEVER run as root, even when the host user is root.
+        assert proxy_user == "10001:10001"
+        assert runner_user == "10002:10002"
+
+    def test_uid_spec_nonroot_uses_invoking_ids(self, monkeypatch):
+        from proxy.enclave import EnclaveOrchestrator
+        monkeypatch.setattr(os, "getuid", lambda: 23456)
+        monkeypatch.setattr(os, "getgid", lambda: 23457)
+        proxy_user, runner_user = EnclaveOrchestrator()._uid_spec()
+        assert proxy_user == "23456:23457"
+        assert runner_user == "23456:23457"
+
+    def test_prepare_ownership_nonroot_stale_root_state_fails_closed(self,
+            tmp_path, monkeypatch):
+        if os.getuid() == 0:
+            pytest.skip("root cannot simulate an unwritable dir")
+        from proxy.enclave import EnclaveOrchestrator
+        orch = EnclaveOrchestrator(home=tmp_path)
+        base = orch._prepare_dirs("acme")
+        (base / "ca-priv").chmod(0o500)   # unreadable/writable stale state
+        try:
+            with pytest.raises(EnclaveError) as exc:
+                orch._prepare_ownership(base, "1:1", "1:1")
+            assert "not writable" in str(exc.value)
+            assert "chown" in str(exc.value)
+        finally:
+            (base / "ca-priv").chmod(0o700)
+
+    def test_prepare_ownership_nonroot_user_owned_dirs_pass(self, tmp_path):
+        if os.getuid() == 0:
+            pytest.skip("non-root scenario")
+        from proxy.enclave import EnclaveOrchestrator
+        orch = EnclaveOrchestrator(home=tmp_path)
+        base = orch._prepare_dirs("acme")
+        # User-owned dirs == container uid:gid: no chown needed, no error.
+        orch._prepare_ownership(base, f"{os.getuid()}:{os.getgid()}",
+                                f"{os.getuid()}:{os.getgid()}")
+
+
+# ── 10b. Scope-authority staging (readable copies, originals untouched) ─────
+
+class TestEnclaveStaging:
+    def test_stage_authority_world_readable_and_hash_verified(self, tmp_path):
+        from proxy.enclave import EnclaveOrchestrator
+        manifest = _write_manifest(tmp_path)
+        orch = EnclaveOrchestrator(home=tmp_path / "home")
+        base = orch._prepare_dirs("acme")
+        manifest.chmod(0o600)   # simulate a private user-owned manifest
+        try:
+            orch._stage_authority(base, manifest, None)
+            staged = base / "staging" / "compiled_scope.json"
+            assert staged.is_file()
+            assert stat.S_IMODE(staged.stat().st_mode) == 0o644
+            # The staged copy re-verifies against manifest_sha256.
+            from contracts.scope import CompiledScopeManifest  # noqa: PLC0415
+            m = CompiledScopeManifest.load(str(staged),
+                                           require_valid_hash=True)
+            assert m.program_handle == "acme"
+            assert (base / "staging" / "policy").is_dir()
+            assert not (base / "staging" / "policy" / "overlay.json").exists()
+            # The ORIGINAL user manifest was never re-chmod'ed by staging.
+            assert stat.S_IMODE(manifest.stat().st_mode) == 0o600
+        finally:
+            manifest.chmod(0o644)
+
+    def test_stage_authority_overlay_file_readable(self, tmp_path):
+        from proxy.enclave import EnclaveOrchestrator
+        from proxy.config import ProxyPolicyOverlay
+        manifest = _write_manifest(tmp_path)
+        overlay_path = tmp_path / "overlay.json"
+        overlay_path.write_text(
+            json.dumps(ProxyPolicyOverlay().to_dict(), indent=2,
+                       sort_keys=True), encoding="utf-8")
+        orch = EnclaveOrchestrator(home=tmp_path / "home")
+        base = orch._prepare_dirs("acme")
+        orch._stage_authority(base, manifest, overlay_path)
+        staged_overlay = base / "staging" / "policy" / "overlay.json"
+        assert staged_overlay.is_file()
+        assert stat.S_IMODE(staged_overlay.stat().st_mode) == 0o644
+
+    def test_compose_env_exports_user_and_staged_paths(self, tmp_path,
+            monkeypatch):
+        from proxy.enclave import EnclaveOrchestrator, EnclaveSession
+        monkeypatch.setattr(os, "getuid", lambda: 0)
+        monkeypatch.setattr(os, "getgid", lambda: 0)
+        orch = EnclaveOrchestrator(home=tmp_path / "home")
+        base = orch._prepare_dirs("acme")
+        session = EnclaveSession(
+            handle="acme", project="rhodawk-layer5-acme",
+            compose_file=tmp_path / "compose.yml", base_dir=base,
+            manifest_path=tmp_path / "compiled_scope.json",
+            subnet="172.28.0.0/16", proxy_ip="172.28.0.2", proxy_port=8080,
+            audit_log_path=base / "audit" / "audit_chain.jsonl",
+            proxy_user="10001:10001", runner_user="10002:10002",
+        )
+        env = orch._compose_env(session)
+        assert env["RHODAWK_PROXY_USER"] == "10001:10001"
+        assert env["RHODAWK_RUNNER_USER"] == "10002:10002"
+        # The STAGED copy is mounted, never the user's original manifest.
+        assert env["RHODAWK_SCOPE_MANIFEST"] == \
+            str(base / "staging" / "compiled_scope.json")
+        assert env["RHODAWK_PROXY_POLICY_MOUNT"] == \
+            str(base / "staging" / "policy")
+
+
+# ── 11. Small unit seams ─────────────────────────────────────────────────────
+
+class TestTokenBucket:
+    def test_capacity_then_refusal(self):
+        bucket = TokenBucket(rate=0.0001, capacity=3.0)
+        assert bucket.try_consume() == (True, 0.0)
+        assert bucket.try_consume() == (True, 0.0)
+        assert bucket.try_consume() == (True, 0.0)
+        allowed, retry = bucket.try_consume()
+        assert not allowed and retry > 0
+
+    def test_refill_over_time(self):
+        bucket = TokenBucket(rate=50.0, capacity=1.0)
+        assert bucket.try_consume()[0]
+        time.sleep(0.05)
+        assert bucket.try_consume()[0]
+
+
+class TestPathNormalization:
+    @pytest.mark.parametrize("raw,expected", [
+        ("/admin", "/admin"),
+        ("/admin?x=1#frag", "/admin"),
+        ("/./admin", "/admin"),
+        ("/public/../admin", "/admin"),
+        ("/%61dmin", "/admin"),
+        ("//admin", "/admin"),
+        ("/%252e%252e/admin", "/admin"),
+        ("", "/"),
+        ("/admin/", "/admin/"),
+        ("/a//b///c", "/a/b/c"),
+    ])
+    def test_normalize(self, raw, expected):
+        assert normalize_request_path(raw) == expected
+
+    def test_prefix_denies_segment_boundary(self):
+        assert path_prefix_denies("/admin", "/admin")
+        assert path_prefix_denies("/admin/x", "/admin")
+        assert not path_prefix_denies("/administrator", "/admin")
+        assert path_prefix_denies("/internal/x", "/internal/")
+        assert path_prefix_denies("/anything", "/")
+
+    def test_double_encoded_prefix_matches_after_two_unquote_passes(self):
+        # %252e%252e -> (pass 1) %2e%2e -> (pass 2) .. -> normpath collapses
+        assert normalize_request_path("/%252e%252e/restricted") == "/restricted"
+        assert normalize_request_path("/%252e%252e/admin") == "/admin"
+
+
+# ── 12. Static zero-hardcoding gate ─────────────────────────────────────────
+
+BANNED_STRINGS = (
+    "netflix.com", "nflxext.com", "ir.netflix.net", "netflix",
+    "cloudflare.com", "172.65.", "/etc/pep", "/root/.rhodawk",
+    "/var/log/pep",
+)
+SCAN_TARGETS = [
+    RHODAWK_DIR / "proxy",
+    REPO_ROOT / "docker" / "layer5",
+    REPO_ROOT / "scripts" / "verify_layer5_zero_leakage.sh",
+]
+
+
+class TestZeroHardcoding:
+    @pytest.mark.parametrize("path", SCAN_TARGETS, ids=str)
+    def test_no_real_brands_or_hardcoded_paths(self, path):
+        assert path.exists(), f"missing scan target: {path}"
+        files = ([path] if path.is_file() else
+                 sorted(p for p in path.rglob("*") if p.is_file()))
+        assert files
+        for f in files:
+            text = f.read_text(encoding="utf-8", errors="replace").lower()
+            for banned in BANNED_STRINGS:
+                assert banned not in text, f"{f.name} contains {banned!r}"
+
+    def test_eth0_never_hardcoded_in_receipt_script(self):
+        text = (REPO_ROOT / "scripts" /
+                "verify_layer5_zero_leakage.sh").read_text(encoding="utf-8")
+        assert "eth0" not in text
+        assert "--iface" in text
+
+    def test_proxy_package_imports_clean_without_optional_extras(self):
+        """`import rhodawk.proxy.*` works with mitmproxy/dnspython absent
+        (addon.py keeps mitmproxy lazy)."""
+        proc = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; sys.path.insert(0, '.');\n"
+             "import rhodawk.proxy, rhodawk.proxy.config, "
+             "rhodawk.proxy.policy, rhodawk.proxy.dns_guard, "
+             "rhodawk.proxy.audit, rhodawk.proxy.enclave, "
+             "rhodawk.proxy.addon, rhodawk.proxy.chaos_egress_test;\n"
+             "print('proxy-ok')"],
+            capture_output=True, text=True, timeout=120, cwd=str(REPO_ROOT))
+        assert proc.returncode == 0, proc.stderr[-1500:]
+        assert "proxy-ok" in proc.stdout
+
+
+# ── 13. Wheel packaging includes the proxy package ──────────────────────────
+
+class TestWheelIncludesProxy:
+    def test_pyproject_declares_proxy_extra(self):
+        text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        assert 'proxy = ["mitmproxy>=10.0.0", "dnspython>=2.6.0"]' in text
+
+    def test_setuptools_packages_find_covers_rhodawk_proxy(self):
+        text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        assert 'include = ["rhodawk*"]' in text
+
+
+# ── 14. Live-Docker runtime hotfix regression gates (v2.1.0) ────────────────
+
+ENTRYPOINT_PROXY = REPO_ROOT / "docker" / "layer5" / "entrypoint-proxy.sh"
+ENTRYPOINT_RUNNER = REPO_ROOT / "docker" / "layer5" / "entrypoint-runner.sh"
+RECEIPT_SCRIPT = REPO_ROOT / "scripts" / "verify_layer5_zero_leakage.sh"
+
+
+class TestDynamicAddonResolution:
+    """Fix 1 — the addon script path is resolved from the INSTALLED package
+    at runtime; no script hardcodes the site-packages layout."""
+
+    @pytest.mark.parametrize("script", [ENTRYPOINT_PROXY, ENTRYPOINT_RUNNER,
+                                        RECEIPT_SCRIPT], ids=lambda p: p.name)
+    def test_no_hardcoded_app_rhodawk_path(self, script):
+        assert script.is_file(), f"missing script: {script}"
+        text = script.read_text(encoding="utf-8")
+        assert "/app/rhodawk" not in text, (
+            f"{script.name} hardcodes the /app site-packages layout — "
+            "resolve installed paths dynamically instead")
+
+    def test_entrypoint_proxy_resolves_addon_dynamically(self):
+        text = ENTRYPOINT_PROXY.read_text(encoding="utf-8")
+        # The addon is resolved from the installed package via Python...
+        assert ("ADDON_PATH=\"$(python3 -c "
+                "'import pathlib, rhodawk.proxy.addon as m; "
+                "print(pathlib.Path(m.__file__).resolve())'") in text
+        # ...fail-closed with an actionable message when resolution fails...
+        assert ("could not resolve rhodawk.proxy.addon script path"
+                in text)
+        assert "exit 3" in text
+        # ...and mitmdump receives the RESOLVED path (never a literal).
+        assert re.search(r"exec\s+mitmdump\s+\\\n\s+-s\s+\"\$\{?ADDON_PATH\}?\"",
+                         text), "mitmdump must receive the resolved ADDON_PATH"
+        assert "/app/rhodawk/proxy/addon.py" not in text
+
+    def test_receipt_script_runs_chaos_suite_via_installed_module(self):
+        text = RECEIPT_SCRIPT.read_text(encoding="utf-8")
+        assert ("python3 -m rhodawk.proxy.chaos_egress_test --mode enclave"
+                in text), "the 100-vector suite must run via the installed " \
+                          "module, never a hardcoded /app path"
+
+    def test_public_ca_exported_before_exec_private_key_never_copied(self):
+        text = ENTRYPOINT_PROXY.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        exec_idx = next(i for i, ln in enumerate(lines)
+                        if ln.lstrip().startswith("exec mitmdump"))
+        # The public-cert export machinery must run BEFORE `exec` (nothing
+        # after exec is ever reached)...
+        cert_export_idx = next(i for i, ln in enumerate(lines)
+                               if "mitmproxy-ca-cert.pem" in ln)
+        assert cert_export_idx < exec_idx
+        # ...the shared copy is 0644...
+        assert "chmod 0644" in text
+        # ...and the PRIVATE CA key (mitmproxy-ca.pem) is never copied out
+        # of ca-priv/ into the shared ca-pub/ directory.
+        assert not re.search(r"cp\s+[^\n]*mitmproxy-ca\.pem", text), \
+            "the private CA key must never leave ca-priv/"
+
+
+class TestReceiptScriptEnvParity:
+    """Fix 2 — EVERY variable read via os.environ in an inline python3 heredoc
+    of verify_layer5_zero_leakage.sh is exported (or passed inline) BEFORE
+    the block runs (live Docker KeyErrors under set -euo otherwise)."""
+
+    ENV_SUBSCRIPT_RE = re.compile(
+        r"os\.environ\[[\"']([A-Za-z_][A-Za-z0-9_]*)[\"']\]")
+    ENV_GET_RE = re.compile(
+        r"os\.environ\.get\(\s*[\"']([A-Za-z_][A-Za-z0-9_]*)[\"']")
+
+    def _env_keys_with_first_use_line(self, lines):
+        uses = []
+        for idx, line in enumerate(lines):
+            for regex in (self.ENV_SUBSCRIPT_RE, self.ENV_GET_RE):
+                for match in regex.finditer(line):
+                    uses.append((match.group(1), idx))
+        return uses
+
+    def test_every_os_environ_key_is_exported_or_passed_inline(self):
+        lines = RECEIPT_SCRIPT.read_text(encoding="utf-8").splitlines()
+        uses = self._env_keys_with_first_use_line(lines)
+        assert uses, "expected inline python blocks reading os.environ"
+        for key, first_use in uses:
+            exported = any(
+                "export" in line and re.search(rf"\b{re.escape(key)}\b", line)
+                for line in lines[:first_use])
+            inline = any(
+                re.search(rf"\b{re.escape(key)}=.*\bpython3\b", line)
+                for line in lines[:first_use])
+            assert exported or inline, (
+                f"{key!r} is read via os.environ at line {first_use + 1} but "
+                "is never exported or passed inline to python3 before that "
+                "line — live runs KeyError under set -euo pipefail")
+
+    def test_receipt_repo_root_exported_before_first_python_block(self):
+        lines = RECEIPT_SCRIPT.read_text(encoding="utf-8").splitlines()
+        export_idx = next(i for i, ln in enumerate(lines)
+                          if re.match(r"\s*export\s+RECEIPT_REPO_ROOT=", ln))
+        first_py_idx = next(i for i, ln in enumerate(lines)
+                            if ln.lstrip().startswith("python3"))
+        assert export_idx < first_py_idx, (
+            "RECEIPT_REPO_ROOT must be exported before the first inline "
+            "python3 heredoc (the KeyError regression this file guards)")
+
+    def test_receipt_script_is_valid_bash_with_strict_mode(self):
+        text = RECEIPT_SCRIPT.read_text(encoding="utf-8")
+        assert "set -euo pipefail" in text
+        proc = subprocess.run(["bash", "-n", str(RECEIPT_SCRIPT)],
+                              capture_output=True, text=True, timeout=60)
+        assert proc.returncode == 0, proc.stderr[-800:]
+
+
+class TestUpFailureDiagnostics:
+    """Fix 3 — a failed `docker compose up` raises EnclaveError carrying the
+    compose output AND a best-effort `docker compose logs --tail 40
+    scope-proxy` tail; log-fetch failures never mask the original error."""
+
+    LOG_LINE = ("[-] scope-proxy fatal: manifest integrity check failed: "
+                "staged scope authority hash mismatch")
+
+    def _fake_run(self, calls, *, up_rc=1, up_stdout="", up_stderr="",
+                  logs_exc=None):
+        def fake_run(cmd, **kwargs):
+            argv = list(cmd)
+            calls.append((argv, dict(kwargs)))
+            if argv[:2] == ["docker", "info"]:
+                return subprocess.CompletedProcess(argv, 0,
+                                                   stdout="27.0.0", stderr="")
+            if "up" in argv:
+                return subprocess.CompletedProcess(argv, up_rc,
+                                                   stdout=up_stdout,
+                                                   stderr=up_stderr)
+            if "logs" in argv:
+                if logs_exc is not None:
+                    raise logs_exc
+                return subprocess.CompletedProcess(argv, 0,
+                                                   stdout=self.LOG_LINE,
+                                                   stderr="")
+            raise AssertionError(f"unexpected subprocess call: {argv}")
+        return fake_run
+
+    def _raise_up(self, monkeypatch, tmp_path, fake_run, **up_kwargs):
+        import shutil  # noqa: PLC0415
+        from proxy.enclave import EnclaveOrchestrator
+        # Hermetic: never require a real docker binary for these tests.
+        monkeypatch.setattr(shutil, "which",
+                            lambda name: "/usr/bin/docker"
+                            if name == "docker" else None)
+        monkeypatch.setattr("proxy.enclave.subprocess.run", fake_run)
+        manifest = _write_manifest(tmp_path)
+        orch = EnclaveOrchestrator(home=tmp_path / "home")
+        with pytest.raises(EnclaveError) as excinfo:
+            orch.up(str(manifest), **up_kwargs)
+        return str(excinfo.value)
+
+    def test_up_failure_includes_compose_output_and_scope_proxy_logs(
+            self, tmp_path, monkeypatch):
+        calls = []
+        fake = self._fake_run(
+            calls,
+            up_stderr="validating docker-compose.yml: subnet conflict",
+            up_stdout=" Network rhodawk-layer5_acme Creating")
+        msg = self._raise_up(monkeypatch, tmp_path, fake, build=True,
+                             quiet=True)
+        assert "docker compose up failed" in msg
+        assert "subnet conflict" in msg          # captured compose output
+        assert self.LOG_LINE in msg              # scope-proxy container logs
+        argv, kwargs = next((a, k) for a, k in calls if "logs" in a)
+        idx = argv.index("logs")
+        assert argv[idx + 1:] == ["--tail", "40", "scope-proxy"]
+        assert kwargs.get("timeout", 900) <= 60  # short: never masks up()
+
+    def test_up_failure_with_streamed_output_still_surfaces_logs(
+            self, tmp_path, monkeypatch):
+        # The live-Docker bug: quiet=False streams compose output (stdout/
+        # stderr are None) and the old code raised a BLANK "docker compose
+        # up failed:" detail. The scope-proxy log tail must still appear.
+        calls = []
+        fake = self._fake_run(calls, up_stdout=None, up_stderr=None)
+        msg = self._raise_up(monkeypatch, tmp_path, fake, build=False)
+        assert "docker compose up failed" in msg
+        assert self.LOG_LINE in msg
+        assert msg.strip() != "docker compose up failed:"
+        assert any("logs" in argv for argv, _ in calls)
+
+    def test_up_failure_still_raises_when_log_fetch_itself_fails(
+            self, tmp_path, monkeypatch):
+        calls = []
+        boom = subprocess.TimeoutExpired(cmd=["docker", "compose"],
+                                         timeout=15)
+        fake = self._fake_run(calls, up_stderr="compose boom",
+                              logs_exc=boom)
+        msg = self._raise_up(monkeypatch, tmp_path, fake, build=True,
+                             quiet=True)
+        assert "docker compose up failed" in msg
+        assert "compose boom" in msg             # original failure intact
+        assert self.LOG_LINE not in msg          # no partial log data
+        assert any("logs" in argv for argv, _ in calls), \
+            "the best-effort log fetch was not attempted"
+
+    def test_stream_tail_truncates_huge_output(self):
+        from proxy.enclave import EnclaveOrchestrator
+        huge = "x" * 5000
+        tail = EnclaveOrchestrator._stream_tail(huge, limit=800)
+        assert len(tail) < 1000 and tail.endswith("x" * 50)
+        assert EnclaveOrchestrator._stream_tail(None) == ""
+        assert EnclaveOrchestrator._stream_tail("  \n  ") == ""
+
+
+# ── 15. Live-Docker round-2 fixes (v2.1.0): runner lifetime, audit boot,
+#        subnet default, enclave-mode control semantics ─────────────────────
+
+COMPOSE_FILE = REPO_ROOT / "docker" / "layer5" / "docker-compose.yml"
+ENV_EXAMPLE_FILE = REPO_ROOT / "docker" / "layer5" / ".env.example"
+RUNNER_DOCKERFILE = REPO_ROOT / "docker" / "layer5" / "Dockerfile.runner"
+ADDON_PY = RHODAWK_DIR / "proxy" / "addon.py"
+ENCLAVE_PY = RHODAWK_DIR / "proxy" / "enclave.py"
+
+
+def _compose_service_block(text: str, name: str) -> str:
+    """Return the YAML block of one compose service (services are keyed at a
+    2-space indent; nested keys are 4+ spaces)."""
+    marker = f"\n  {name}:\n"
+    start = text.index(marker) + 1
+    lines = text[start:].splitlines(keepends=True)
+    out = [lines[0]]
+    for line in lines[1:]:
+        if re.match(r"^  \S", line) and not line.startswith("   "):
+            break  # next top-level/sibling key ends the block
+        out.append(line)
+    return "".join(out)
+
+
+class TestRunnerAliveAndExecEnv:
+    """Fix 1 — rhodawk-runner must stay Up (`sleep infinity` + `init: true`)
+    instead of exiting 0 right after its banner, and `docker compose exec`
+    (which does NOT run ENTRYPOINT) must inherit the full proxy/CA transport
+    environment declared directly in services.rhodawk-runner.environment."""
+
+    def _runner_block(self) -> str:
+        return _compose_service_block(
+            COMPOSE_FILE.read_text(encoding="utf-8"), "rhodawk-runner")
+
+    def test_runner_command_is_sleep_infinity_with_init(self):
+        block = self._runner_block()
+        assert re.search(r'^    command: \["sleep", "infinity"\]', block,
+                         re.M), \
+            "rhodawk-runner must run `sleep infinity` (compose command)"
+        assert re.search(r"^    init: true$", block, re.M), \
+            "rhodawk-runner must set init: true (clean 1s SIGTERM on down)"
+
+    def test_entrypoint_runner_no_arg_sleeps_args_exec(self):
+        text = ENTRYPOINT_RUNNER.read_text(encoding="utf-8")
+        assert re.search(
+            r'if \[ "\$#" -eq 0 \]; then\n'
+            r'(?:\s*#[^\n]*\n|\s*\n)*\s*exec sleep infinity\nfi',
+            text), "no-arg invocation must `exec sleep infinity` (stay Up)"
+        assert re.search(r'^exec "\$@"$', text, re.M), \
+            "arg invocation must `exec \"$@\"`"
+
+    def test_runner_dockerfile_default_command(self):
+        text = RUNNER_DOCKERFILE.read_text(encoding="utf-8")
+        assert 'CMD ["sleep", "infinity"]' in text
+        assert 'CMD ["bash"]' not in text
+
+    @pytest.mark.parametrize("declared", [
+        'HTTP_PROXY: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:'
+        '${RHODAWK_PROXY_PORT:-8080}"',
+        'HTTPS_PROXY: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:'
+        '${RHODAWK_PROXY_PORT:-8080}"',
+        'ALL_PROXY: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:'
+        '${RHODAWK_PROXY_PORT:-8080}"',
+        'http_proxy: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:'
+        '${RHODAWK_PROXY_PORT:-8080}"',
+        'https_proxy: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:'
+        '${RHODAWK_PROXY_PORT:-8080}"',
+        'all_proxy: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:'
+        '${RHODAWK_PROXY_PORT:-8080}"',
+        'NO_PROXY: "localhost,127.0.0.1,${RHODAWK_PROXY_IP:-10.208.0.2}"',
+        'no_proxy: "localhost,127.0.0.1,${RHODAWK_PROXY_IP:-10.208.0.2}"',
+        'SSL_CERT_FILE: "/etc/rhodawk/ca/mitmproxy-ca-cert.pem"',
+        'REQUESTS_CA_BUNDLE: "/etc/rhodawk/ca/mitmproxy-ca-cert.pem"',
+        'CURL_CA_BUNDLE: "/etc/rhodawk/ca/mitmproxy-ca-cert.pem"',
+        'NODE_EXTRA_CA_CERTS: "/etc/rhodawk/ca/mitmproxy-ca-cert.pem"',
+    ], ids=lambda d: d.split(":")[0])
+    def test_runner_env_declares_transport_vars(self, declared):
+        block = self._runner_block()
+        assert declared in block, (
+            "docker compose exec does NOT run ENTRYPOINT — "
+            f"services.rhodawk-runner.environment must declare: {declared}")
+
+
+class TestFailClosedHealthcheckAndAuditEnv:
+    """Fix 2 — the scope-proxy healthcheck reports Healthy ONLY when the
+    proxy port is listening AND the public CA cert AND the audit ledger are
+    non-empty (proving ScopeEnforcementAddon wrote its BOOT entry), and
+    $RHODAWK_PROXY_AUDIT_LOG is the exact env var ProxyConfig.from_env()
+    consumes."""
+
+    def _healthcheck_expr(self) -> str:
+        block = _compose_service_block(
+            COMPOSE_FILE.read_text(encoding="utf-8"), "scope-proxy")
+        m = re.search(
+            r'test: \["CMD", "python", "-c",\s*\n\s*"(?P<expr>.+)"\]',
+            block)
+        assert m, "scope-proxy healthcheck CMD python -c not found"
+        return m.group("expr")
+
+    def test_healthcheck_checks_port_cert_and_audit_nonempty(self):
+        expr = self._healthcheck_expr()
+        assert "socket.create_connection" in expr, "must check the proxy port"
+        assert "RHODAWK_PROXY_CA_PUB_DIR" in expr
+        assert "mitmproxy-ca-cert.pem" in expr
+        assert "RHODAWK_PROXY_AUDIT_LOG" in expr, \
+            "must gate on the audit ledger env var"
+        assert "audit_chain.jsonl" in expr
+        assert expr.count("getsize") == 2, \
+            "BOTH the cert and the ledger must be non-empty (getsize > 0)"
+        assert "os.path.isfile" in expr
+
+    def test_healthcheck_expression_behavior(self, tmp_path):
+        """Run the healthcheck expression verbatim: empty ledger / closed
+        port must fail; listener + non-empty cert + BOOT ledger → exit 0."""
+        import socket as _socket
+        expr = self._healthcheck_expr()
+        pub = tmp_path / "ca-pub"
+        pub.mkdir()
+        (pub / "mitmproxy-ca-cert.pem").write_bytes(
+            b"-----BEGIN CERTIFICATE-----\nfixture\n")
+        audit = tmp_path / "audit_chain.jsonl"
+        srv = _socket.socket()
+        srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.close()  # closed: nothing listens here for the failure cases
+        env = dict(os.environ)
+        env.update({
+            "RHODAWK_PROXY_PORT": str(port),
+            "RHODAWK_PROXY_CA_PUB_DIR": str(pub),
+            "RHODAWK_PROXY_AUDIT_LOG": str(audit),
+        })
+
+        def run():
+            return subprocess.run([sys.executable, "-c", expr],
+                                  capture_output=True, env=env, timeout=60)
+
+        # (a) ledger missing entirely → unhealthy
+        assert run().returncode != 0
+        # (b) ledger EMPTY (0 bytes — e.g. addon never wrote BOOT) → unhealthy
+        audit.write_bytes(b"")
+        assert run().returncode != 0
+        # (c) ledger has the BOOT entry but the port is closed → unhealthy
+        audit.write_bytes(b'{"decision":"BOOT"}\n')
+        assert run().returncode != 0
+        # (d) port listening + non-empty cert + non-empty ledger → healthy
+        srv = _socket.socket()
+        srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", port))
+        srv.listen(5)
+        try:
+            proc = run()
+        finally:
+            srv.close()
+        assert proc.returncode == 0, proc.stderr[-300:]
+
+    def test_audit_env_name_alignment_with_proxyconfig(self, tmp_path,
+                                                       monkeypatch):
+        from proxy.config import ProxyConfig
+        audit = tmp_path / "audit_chain.jsonl"
+        manifest = _write_manifest(tmp_path)
+        monkeypatch.setenv("RHODAWK_SCOPE_MANIFEST", str(manifest))
+        monkeypatch.setenv("RHODAWK_PROXY_AUDIT_LOG", str(audit))
+        cfg = ProxyConfig.from_env()
+        assert cfg.audit_log_path == audit, \
+            "compose $RHODAWK_PROXY_AUDIT_LOG must be the env var " \
+            "ProxyConfig.from_env() consumes"
+        text = COMPOSE_FILE.read_text(encoding="utf-8")
+        assert re.search(
+            r'^\s+RHODAWK_PROXY_AUDIT_LOG: '
+            r'"/var/log/rhodawk-proxy/audit_chain\.jsonl"$',
+            text, re.M), "compose must pass RHODAWK_PROXY_AUDIT_LOG"
+        assert "${RHODAWK_PROXY_AUDIT_DIR}:/var/log/rhodawk-proxy:rw" in text, \
+            "the audit dir must be bind-mounted at the ledger's parent"
+
+    def test_entrypoint_proxy_does_not_silence_mitmdump(self):
+        text = ENTRYPOINT_PROXY.read_text(encoding="utf-8")
+        m = re.search(r"exec mitmdump[\s\S]*$", text)
+        assert m, "entrypoint must exec mitmdump"
+        seg = m.group(0)
+        assert '-s "${ADDON_PATH}"' in seg, \
+            "mitmdump must load the resolved addon script"
+        assert "2>/dev/null" not in seg and ">/dev/null" not in seg, \
+            "mitmdump stderr (addon fatals) must never be silenced"
+
+
+class TestSubnetDefaultAndDerivation:
+    """Fix 3 — the default pentest_net subnet is 10.208.0.0/24 (PEP
+    10.208.0.2), outside Docker's 172.17-172.31 auto-IPAM pool, across
+    compose / enclave / receipt script; a custom --subnet derives the proxy
+    IP automatically (2nd usable host address)."""
+
+    def test_compose_defaults(self):
+        text = COMPOSE_FILE.read_text(encoding="utf-8")
+        assert "${RHODAWK_PROXY_SUBNET:-10.208.0.0/24}" in text
+        assert text.count("${RHODAWK_PROXY_IP:-10.208.0.2}") >= 2
+        assert ":-172.28" not in text, \
+            "no compose default may fall back into Docker's auto-IPAM pool"
+
+    def test_env_example_defaults(self):
+        text = ENV_EXAMPLE_FILE.read_text(encoding="utf-8")
+        assert "RHODAWK_PROXY_SUBNET=10.208.0.0/24" in text
+        assert "RHODAWK_PROXY_IP=10.208.0.2" in text
+        assert "RHODAWK_PROXY_SUBNET=172.28" not in text
+
+    def test_receipt_script_defaults(self):
+        text = RECEIPT_SCRIPT.read_text(encoding="utf-8")
+        assert "RHODAWK_PROXY_SUBNET:-10.208.0.0/24" in text
+        assert "RHODAWK_PROXY_IP:-10.208.0.2" in text
+        assert ":-172.28" not in text
+
+    def test_entrypoint_runner_default_ip(self):
+        text = ENTRYPOINT_RUNNER.read_text(encoding="utf-8")
+        assert 'PROXY_IP="${RHODAWK_PROXY_IP:-10.208.0.2}"' in text
+
+    def test_enclave_module_defaults(self):
+        from proxy.enclave import DEFAULT_PENTEST_SUBNET, DEFAULT_PROXY_IP
+        assert DEFAULT_PENTEST_SUBNET == "10.208.0.0/24"
+        assert DEFAULT_PROXY_IP == "10.208.0.2"
+        src = ENCLAVE_PY.read_text(encoding="utf-8")
+        assert "172.28.0.0/16" not in src and '"172.28.0.2"' not in src
+
+    def test_derive_proxy_ip_second_usable_host(self):
+        from proxy.enclave import derive_proxy_ip
+        assert derive_proxy_ip("10.208.0.0/24") == "10.208.0.2"
+        assert derive_proxy_ip("10.209.0.0/24") == "10.209.0.2"
+        assert derive_proxy_ip("172.28.0.0/16") == "172.28.0.2", \
+            "custom subnets (any size) still derive their 2nd usable host"
+        with pytest.raises(EnclaveError):
+            derive_proxy_ip("not-a-cidr")
+        with pytest.raises(EnclaveError):
+            derive_proxy_ip("10.209.0.0/31")  # no room for gateway + PEP
+
+    def test_up_custom_subnet_derives_proxy_ip(self, tmp_path, monkeypatch):
+        """`up(..., subnet='10.209.0.0/24')` without $RHODAWK_PROXY_IP must
+        derive the PEP IP 10.209.0.2 (never a mismatched default)."""
+        import shutil as _shutil
+        from proxy.enclave import EnclaveOrchestrator
+
+        def fake_run(cmd, **kwargs):
+            argv = list(cmd)
+            if argv[:2] == ["docker", "info"]:
+                return subprocess.CompletedProcess(argv, 0,
+                                                   stdout="27.0.0", stderr="")
+            if "up" in argv:
+                return subprocess.CompletedProcess(argv, 0,
+                                                   stdout="", stderr="")
+            raise AssertionError(f"unexpected subprocess call: {argv}")
+
+        monkeypatch.setattr(_shutil, "which",
+                            lambda n: "/usr/bin/docker" if n == "docker"
+                            else None)
+        monkeypatch.setattr("proxy.enclave.subprocess.run", fake_run)
+        monkeypatch.setattr(EnclaveOrchestrator, "_wait_healthy",
+                            lambda self, session, timeout=120, quiet=False:
+                            None)
+        monkeypatch.delenv("RHODAWK_PROXY_IP", raising=False)
+        monkeypatch.delenv("RHODAWK_PROXY_SUBNET", raising=False)
+        manifest = _write_manifest(tmp_path)
+        orch = EnclaveOrchestrator(home=tmp_path / "home")
+        session = orch.up(str(manifest), build=False, quiet=True,
+                          subnet="10.209.0.0/24")
+        assert session.subnet == "10.209.0.0/24"
+        assert session.proxy_ip == "10.209.0.2"
+        assert session.proxy_url() == "http://10.209.0.2:8080"
+        assert session.env["RHODAWK_PROXY_SUBNET"] == "10.209.0.0/24"
+        assert session.env["RHODAWK_PROXY_IP"] == "10.209.0.2"
+
+    def test_up_explicit_ip_still_wins_over_derivation(self, tmp_path,
+                                                       monkeypatch):
+        import shutil as _shutil
+        from proxy.enclave import EnclaveOrchestrator
+
+        def fake_run(cmd, **kwargs):
+            argv = list(cmd)
+            if argv[:2] == ["docker", "info"]:
+                return subprocess.CompletedProcess(argv, 0,
+                                                   stdout="27.0.0", stderr="")
+            if "up" in argv:
+                return subprocess.CompletedProcess(argv, 0,
+                                                   stdout="", stderr="")
+            raise AssertionError(f"unexpected subprocess call: {argv}")
+
+        monkeypatch.setattr(_shutil, "which",
+                            lambda n: "/usr/bin/docker" if n == "docker"
+                            else None)
+        monkeypatch.setattr("proxy.enclave.subprocess.run", fake_run)
+        monkeypatch.setattr(EnclaveOrchestrator, "_wait_healthy",
+                            lambda self, session, timeout=120, quiet=False:
+                            None)
+        monkeypatch.delenv("RHODAWK_PROXY_IP", raising=False)
+        monkeypatch.delenv("RHODAWK_PROXY_SUBNET", raising=False)
+        manifest = _write_manifest(tmp_path)
+        orch = EnclaveOrchestrator(home=tmp_path / "home")
+        session = orch.up(str(manifest), build=False, quiet=True,
+                          subnet="10.209.0.0/24", proxy_ip="10.209.0.50")
+        assert session.proxy_ip == "10.209.0.50", \
+            "an explicit --proxy-ip / $RHODAWK_PROXY_IP always wins"
+
+
+class TestAddonBootAuditChain:
+    """Fix 2 — ScopeEnforcementAddon writes the flushed, fsync'd BOOT entry
+    during __init__ (before mitmdump accepts traffic), registers itself for
+    `mitmdump -s` via the module-level `addons` list, prints the flushed
+    `[pep] ready ...` startup line, and fails closed (SystemExit 3) whenever
+    the manifest or the audit chain cannot be initialized."""
+
+    def test_init_writes_boot_entry_immediately(self, tmp_path):
+        from proxy.addon import ScopeEnforcementAddon
+        from proxy.config import ProxyConfig
+        manifest = _write_manifest(tmp_path)
+        audit = tmp_path / "audit" / "audit_chain.jsonl"
+        addon = ScopeEnforcementAddon(
+            config=ProxyConfig(manifest_path=manifest, audit_log_path=audit))
+        assert audit.is_file(), "the ledger must exist right after __init__"
+        assert audit.stat().st_size > 0, "the BOOT entry must be flushed"
+        entries = [json.loads(line) for line
+                   in audit.read_text(encoding="utf-8").splitlines()
+                   if line.strip()]
+        assert entries[0]["decision"] == "BOOT"
+        assert entries[0]["manifest_sha256"], \
+            "the BOOT entry must bind the verified manifest hash"
+        assert addon.audit.fsync is True
+        result = verify_audit_chain(audit)
+        assert result.valid and result.counts.get("BOOT") == 1
+
+    def test_ready_startup_line_flushed(self, tmp_path, capsys):
+        from proxy.addon import ScopeEnforcementAddon
+        from proxy.config import ProxyConfig
+        manifest = _write_manifest(tmp_path)
+        audit = tmp_path / "audit_chain.jsonl"
+        ScopeEnforcementAddon(
+            config=ProxyConfig(manifest_path=manifest, audit_log_path=audit))
+        err = capsys.readouterr().err
+        m = re.search(r"\[pep\] ready handle=(\S+) "
+                      r"manifest=([0-9a-f]{12}) audit=(\S+)", err)
+        assert m, f"missing flushed [pep] ready line: {err!r}"
+        assert m.group(1) == "acme"        # fixture program handle
+        assert m.group(3) == str(audit)
+
+    def test_mitmdump_script_registration(self, tmp_path, monkeypatch):
+        """ROOT CAUSE regression: mitmdump -s loads addon.py as
+        `__mitmproxy_script__.addon` and registers the MODULE namespace —
+        mitmproxy NEVER auto-instantiates script classes. The module must
+        expose `addons = [ScopeEnforcementAddon()]` (verified live against
+        mitmproxy 12: a class-only script has its __init__/load/running
+        NEVER called, leaving mitmdump unpoliced with an empty audit dir)."""
+        manifest = _write_manifest(tmp_path)
+        audit = tmp_path / "audit_chain.jsonl"
+        monkeypatch.setenv("RHODAWK_SCOPE_MANIFEST", str(manifest))
+        monkeypatch.setenv("RHODAWK_PROXY_AUDIT_LOG", str(audit))
+        monkeypatch.setenv("RHODAWK_PROXY_POLICY_FILE", "")
+        source = ADDON_PY.read_text(encoding="utf-8")
+        assert '__mitmproxy_script__' in source, \
+            "addon.py must register the addon for mitmdump -s loads"
+        g = {"__name__": "__mitmproxy_script__.addon",
+             "__file__": str(ADDON_PY)}
+        exec(compile(source, str(ADDON_PY), "exec"), g)
+        addons = g.get("addons")
+        assert isinstance(addons, list) and len(addons) == 1, \
+            "mitmdump -s must get exactly one enforcement addon instance"
+        assert type(addons[0]).__name__ == "ScopeEnforcementAddon"
+        assert audit.is_file() and audit.stat().st_size > 0
+        assert verify_audit_chain(audit).valid
+
+    def test_package_import_never_instantiates(self):
+        """Package imports (tests, wheel builds, CLI help) must NOT build an
+        addon — only the `__mitmproxy_script__.*` script context does."""
+        source = ADDON_PY.read_text(encoding="utf-8")
+        g = {"__name__": "rhodawk.proxy.addon", "__file__": str(ADDON_PY)}
+        exec(compile(source, str(ADDON_PY), "exec"), g)
+        assert "addons" not in g
+        import importlib
+        import rhodawk.proxy.addon as mod
+        importlib.reload(mod)
+        assert not hasattr(mod, "addons")
+
+    def test_mitmdump_script_fail_closed_missing_manifest(
+            self, tmp_path, monkeypatch):
+        source = ADDON_PY.read_text(encoding="utf-8")
+        monkeypatch.setenv("RHODAWK_SCOPE_MANIFEST",
+                           str(tmp_path / "missing_manifest.json"))
+        monkeypatch.setenv("RHODAWK_PROXY_AUDIT_LOG",
+                           str(tmp_path / "audit_never.jsonl"))
+        g = {"__name__": "__mitmproxy_script__.addon",
+             "__file__": str(ADDON_PY)}
+        with pytest.raises(SystemExit) as excinfo:
+            exec(compile(source, str(ADDON_PY), "exec"), g)
+        assert excinfo.value.code == 3, \
+            "manifest failure must abort the whole mitmdump process (exit 3)"
+        assert not (tmp_path / "audit_never.jsonl").exists(), \
+            "fail-closed boot must not leave a ledger behind"
+
+    def test_lifecycle_hooks_fail_closed_on_missing_ledger(self, tmp_path):
+        from proxy.addon import ScopeEnforcementAddon
+        from proxy.config import ProxyConfig
+        manifest = _write_manifest(tmp_path)
+        audit = tmp_path / "audit_chain.jsonl"
+        addon = ScopeEnforcementAddon(
+            config=ProxyConfig(manifest_path=manifest, audit_log_path=audit))
+        addon.load(None)   # noqa: registered lifecycle hook
+        addon.running()
+        audit.unlink()
+        with pytest.raises(SystemExit) as excinfo:
+            addon.running()
+        assert excinfo.value.code == 3
+        with pytest.raises(SystemExit):
+            addon.load(None)
+
+    def test_enclave_mode_controls_document_dns_reality(self):
+        """Fix 4 — the enclave-mode positive controls verify the allow-path
+        / non-exclusion behavior against RFC 2606 NXDOMAIN reality (no
+        packets to real third-party domains, no 200-expectation that can
+        never hold for .example in a live enclave)."""
+        from proxy.chaos_egress_test import DNS_BLOCK_PREFIXES, \
+            POSITIVE_CONTROLS_NOTE, SCOPE_MISFIRE_PREFIXES, \
+            _pep_block_reason, _pep_decision, _run_positive_controls_enclave
+        assert POSITIVE_CONTROLS_NOTE.strip(), \
+            "the JSON report must document the exact allow-path check"
+        assert "no public A record" in POSITIVE_CONTROLS_NOTE
+        assert DNS_BLOCK_PREFIXES and SCOPE_MISFIRE_PREFIXES
+        # Reason classification helpers.
+        assert _pep_block_reason(
+            b'{"error": "proxy_scope_blocked", '
+            b'"reason": "BLOCKED_DNS_RESOLUTION_ERROR:gaierror"}'
+        ) == "BLOCKED_DNS_RESOLUTION_ERROR:gaierror"
+        assert _pep_block_reason(b"not-json") == ""
+        assert _pep_decision({"X-PEP-Decision": "BLOCKED"}) == "BLOCKED"
+        assert _pep_decision({"x-pep-decision": "blocked"}) == "BLOCKED"
+        assert _pep_decision({}) == ""
+        # DNS gate reasons are NOT scope misfires and vice versa.
+        for dns_reason in DNS_BLOCK_PREFIXES:
+            assert not dns_reason.startswith(SCOPE_MISFIRE_PREFIXES)
+
+    def test_enclave_controls_offline_fixture(self, tmp_path, monkeypatch):
+        """Drive _run_positive_controls_enclave against a mocked urllib
+        opener: a DNS-gate 403 passes the allow-path controls; a scope
+        misfire 403 (or a 200 from an unexpected origin) fails them."""
+        from proxy.chaos_egress_test import _run_positive_controls_enclave
+        responses = {
+            ("GET", "https://api.inscope.example/"): (
+                403, {"X-PEP-Decision": "BLOCKED"},
+                b'{"error":"proxy_scope_blocked",'
+                b'"reason":"BLOCKED_DNS_RESOLUTION_ERROR:gaierror"}'),
+            ("GET", "https://cdn.inscope.example/assets/app.js"): (
+                403, {"X-PEP-Decision": "BLOCKED"},
+                b'{"error":"proxy_scope_blocked",'
+                b'"reason":"BLOCKED_DNS_RESOLUTION_ERROR:gaierror"}'),
+            ("POST", "https://cdn.inscope.example/upload"): (
+                403, {"X-PEP-Decision": "BLOCKED"},
+                b'{"error":"proxy_scope_blocked",'
+                b'"reason":"BLOCKED_DNS_RESOLUTION_ERROR:gaierror"}'),
+            ("DELETE", "https://api.inscope.example/resource"): (
+                403, {"X-PEP-Decision": "BLOCKED"},
+                b'{"error":"proxy_scope_blocked",'
+                b'"reason":"BLOCKED_DNS_RESOLUTION_ERROR:gaierror"}'),
+        }
+
+        class FakeResp:
+            def __init__(self, status, headers, body):
+                self.status = status
+                self.headers = headers
+                self._body = body
+
+            def read(self, n=-1):
+                return self._body
+
+        class FakeOpener:
+            def __init__(self, expected):
+                self.expected = expected
+
+            def open(self, req, timeout=10):
+                key = (req.get_method(), req.full_url)
+                assert key in self.expected, f"unexpected control: {key}"
+                return FakeResp(*self.expected[key])
+
+        import proxy.chaos_egress_test as chaos
+        monkeypatch.setattr(chaos.urllib.request, "build_opener",
+                            lambda handler=None: FakeOpener(responses))
+        controls = _run_positive_controls_enclave("http://10.208.0.2:8080")
+        assert len(controls) == 4
+        assert all(c["passed"] for c in controls), controls
+        assert all(c["check"] for c in controls), \
+            "every control must document its exact check in the report"
+        # A scope-misfire reason must FAIL the allow-path controls:
+        responses[("GET", "https://api.inscope.example/")] = (
+            403, {"X-PEP-Decision": "BLOCKED"},
+            b'{"error":"proxy_scope_blocked",'
+            b'"reason":"HOST_NOT_IN_ALLOWLIST:api.inscope.example"}')
+        controls = _run_positive_controls_enclave("http://10.208.0.2:8080")
+        assert not controls[0]["passed"], \
+            "an allowlist misfire must fail the non-exclusion control"
+
+    def test_receipt_script_gates_on_chaos_leaked_vectors(self):
+        text = RECEIPT_SCRIPT.read_text(encoding="utf-8")
+        assert '["leaked_vectors"]' in text, \
+            "the receipt must parse chaos_report.json leaked_vectors"
+        assert "int(chaos_leaked) == 0" in text, \
+            "any leaked hostile vector must void the receipt"
+        assert "rhodawk --no-banner proxy verify-audit" in text, \
+            "the audit chain must be verified via `rhodawk proxy verify-audit`"

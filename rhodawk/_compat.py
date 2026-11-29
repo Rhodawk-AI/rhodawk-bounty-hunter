@@ -76,6 +76,24 @@ def get_env(new_name: str, *legacy_names: str, default=None):
     return default
 
 
+def data_home() -> Path:
+    """The shared runtime data home: ``$RHODAWK_HOME`` when set, else
+    ``~/.rhodawk``.
+
+    Single authority for every subsystem that writes runtime data (v2.1.0
+    Layer 5: the proxy audit chain, CA dirs and enclave state all derive
+    their paths from here — no module may hardcode ``/root/.rhodawk`` or any
+    other absolute home). Mirrors ``engine._data_home()`` and
+    ``credentials.vault_dir()``; kept here so low-level modules that must not
+    import the engine (rhodawk/proxy/config.py, rhodawk/proxy/audit.py)
+    share the exact same contract without a circular import.
+    """
+    env = get_env("RHODAWK_HOME")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".rhodawk"
+
+
 def ensure_home_migrated() -> None:
     """Migrate the pre-2.0 data home to ~/.rhodawk once (best effort)."""
     home = Path.home()
