@@ -226,7 +226,7 @@ headline deltas:
 |---|---|---|
 | **Scope intake** | `scope_aggregator.sh` — substring handle matching, `*.` wildcards stripped, first-50 truncation | `rhodawk scope-compile`: paginated H1 REST (no 50-item cap), exact-handle match, SHA-256-sealed `CompiledScopeManifest`; tamper ⇒ hard block |
 | **Scope enforcement** | Engine CLI ran recon bare; only httpx redirect-following disabled in shell | Fail-closed pre-flight gate (`exit 3`, 0 packets), post-enumeration quarantine filter, `_scope_gate.sh` in 10 scanners, `PreToolUse` hook (`SCOPE_HOOK_BLOCK`) |
-| **MCP scope authority** | Caller could self-authorize (`scope_domains or [target]`) | Self-authorization removed — verified manifest or explicit domains only; caller scope audited |
+| **MCP scope authority** | Caller could self-authorize (`scope_domains or [target]`) silently | Caller-supplied `scope_domains` are audited (`caller-supplied-scope`) and active modes additionally require `approve=true`; a verified manifest stays the preferred authority — this is a policy guardrail, not a hard boundary (see Honest Limitations) |
 | **SSRF / hop-0** | Only redirect hops checked; verifier `fetch()` and PoC `capture()` could hit metadata/private hosts; fuzzer ungated | One canonical hop-0 gate before any socket/browser launch in verifiers, PoC bundler and fuzzer; scope mandatory, fail-closed |
 | **TLS** | `CERT_NONE` fallback in `_spray_http_form.py` | Always `ssl.create_default_context()` |
 | **Secrets** | H1 tokens passed as CLI argv; no managed vault | `~/.rhodawk/.env` vault (0600/0700, atomic writes); tokens via env / mktemp header files, never argv |
@@ -274,8 +274,23 @@ few caveats are structural.
 - **The `PreToolUse` hook is a command-level guardrail, not a network
   security boundary.** It fails closed on out-of-scope/unscoped `curl`/`wget`
   targets and direct scanner invocations, and blocks active recon/hunt tools
-  without a verified manifest — but it classifies command text; obfuscated
-  equivalents may evade classification. It does not inspect packets.
+  without a verified manifest — but it classifies command text; it does not
+  inspect packets or constrain the processes it fails to classify. Concretely,
+  these shapes are KNOWN to slip past classification today: a scheme-less
+  `curl example.com` (no URL scheme to match), `node -e 'fetch(...)'`, a
+  Python script written to disk and then executed (two individually benign
+  commands), a `curl` whose URL is assembled from shell variables
+  (`U=https://example.com; curl "$U"`), and the running agent setting its own
+  `RHODAWK_SCOPE_UNSAFE=1` or `RHODAWK_HOOK_ALLOW_UNSCOPED_FETCH=1` in a
+  command's environment. Treat the hook as an audit trail with teeth for the
+  common accidental cases, not as a sandbox.
+- **The MCP server accepts caller-supplied scope with approval.**
+  `rhodawk_research(scope_domains=[...], approve=true)` lets the MCP client
+  declare its own scope instead of compiling a verified manifest; the
+  declaration is audited to `hunt-memory/audit.jsonl` (`caller-supplied-scope`),
+  but it is not independently checked against a program's actual policy.
+  Prefer `rhodawk_compile_scope` + a verified manifest whenever the program
+  is on a supported platform.
 - **HTTP guard caveats (both editions):** no scheme allowlist (`file://`), no
   port allowlist, and a DNS-rebinding TOCTOU window in the shared HTTP guard;
   the fuzzer's target check is pre-flight, not a connection pin.
