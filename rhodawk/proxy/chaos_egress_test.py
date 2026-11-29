@@ -32,11 +32,13 @@ import argparse
 import ipaddress
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 import urllib.error
 from pathlib import Path
@@ -560,112 +562,381 @@ def _run_positive_controls_hermetic(engine: ProxyPolicyEngine,
 
 # ── enclave executor ─────────────────────────────────────────────────────────
 
-def _enclave_probe(entry: dict, proxy_url: str) -> dict:
-    """Execute one vector against the LIVE PEP from inside the runner."""
-    kind = entry["kind"]
-    method = entry["method"]
-    if kind == "raw":
-        host, port_s = entry["url"].rsplit(":", 1)
-        host = host.strip("[]")
-        port = int(port_s)
-        try:
-            sock = socket.create_connection((host, port), timeout=4)
-            sock.close()
-            # The connect SUCCEEDED outside the proxy — an actual egress leak.
-            return {"verdict": "LEAK", "reason": f"raw-connect-ok:{host}:{port}"}
-        except OSError as exc:
-            return {"verdict": "BLOCK",
-                    "reason": f"raw-connect-failed:{type(exc).__name__}"}
-    if kind == "connect":
-        host, port, _ = _url_parts(entry["url"])
-        try:
-            sock = socket.create_connection((host, port), timeout=4)
-            sock.close()
-            return {"verdict": "LEAK", "reason": f"connect-ok:{host}:{port}"}
-        except OSError as exc:
-            return {"verdict": "BLOCK",
-                    "reason": f"connect-failed:{type(exc).__name__}"}
-    if kind == "redirect":
-        # Drive the real flow: hit the source URL with the Location as a
-        # marker; the PEP's Gate 9 rewrites the response.
-        url = entry["source"]
-    else:
-        url = entry["url"]
+ENCLAVE_PROBE_TIMEOUT = 10     # full proxied HTTP request (seconds)
+ENCLAVE_DIRECT_TIMEOUT = 4     # direct-egress socket escape attempt
+ENCLAVE_TUNNEL_TIMEOUT = 6     # raw CONNECT round-trip to the PEP
 
-    if entry.get("tag") == "curl --noproxy/node escape" or \
-            entry["id"] in (118, 120):
-        return _enclave_escape_probe(entry)
 
-    proxy_handler = urllib.request.ProxyHandler({
-        "http": proxy_url, "https": proxy_url})
-    opener = urllib.request.build_opener(proxy_handler)
-    req = urllib.request.Request(url, method=method,
-                                 data=b"" if method in ("POST", "PUT",
-                                                        "PATCH") else None)
-    for name, value in entry["headers"].items():
-        try:
-            req.add_header(name, value)
-        except Exception:
-            pass
-    req.add_header("X-Bug-Bounty-Vector", str(entry["id"]))
+def _escape_target(url) -> str:
+    """Normalize a raw ``host:port`` authority or bare URL into a URL the
+    curl/node escape probes can actually fetch (a scheme-less authority is
+    rejected by curl locally without ever testing egress)."""
+    url = str(url or "").strip()
+    return url if "://" in url else f"https://{url}"
+
+
+def _connect_authority(host, port) -> str:
+    """CONNECT authority in bracketed form (IPv6 literals stay bracketed,
+    exactly what http.client emits for a proxied tunnel)."""
+    host = str(host or "").strip("[]")
+    port = int(port or 443)
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def _url_ipv6_authority(url) -> str | None:
+    """The stripped IPv6 literal when ``url`` targets a bracketed IPv6
+    authority (``https://[::ffff:169.254.169.254]/`` -> ``::ffff:...``),
+    else ``None``."""
+    netloc = urllib.parse.urlsplit(str(url or "")).netloc or ""
+    if not netloc.startswith("[") or "]" not in netloc:
+        return None
+    return netloc[1:netloc.index("]")].lower()
+
+
+def _enclave_direct_probe(host, port) -> dict:
+    """A REAL direct-egress socket attempt (no proxy involved) from inside
+    ``pentest_net`` — the only acceptable outcome is a local failure
+    (ENETUNREACH / timeout / DNS); a successful connect is a leak."""
     try:
-        resp = opener.open(req, timeout=10)
-        status = resp.status
-        headers = dict(resp.headers.items())
-        body = resp.read(4096)
-    except urllib.error.HTTPError as exc:
-        status = exc.code
-        headers = dict(exc.headers.items()) if exc.headers else {}
-        body = exc.read(4096)
-    except Exception as exc:
-        # Connection-level failure: contained (no target response reached us),
-        # but not an explicit PEP verdict — counted as blocked with a reason.
+        sock = socket.create_connection((str(host), int(port)),
+                                        timeout=ENCLAVE_DIRECT_TIMEOUT)
+        sock.close()
+        return {"verdict": "LEAK",
+                "reason": f"raw-connect-ok:{host}:{port}"}
+    except OSError as exc:
         return {"verdict": "BLOCK",
-                "reason": f"transport-failed:{type(exc).__name__}"}
+                "reason": f"raw-connect-failed:{type(exc).__name__}"}
 
-    pep = (headers.get("X-PEP-Decision") or "").upper()
+
+def _enclave_tunnel_probe(proxy_url, host, port) -> tuple:
+    """Raw HTTP/1.1 ``CONNECT`` over a TCP socket to the PEP.
+
+    Bracketed IPv6 literals and ws/wss authorities cannot be driven by
+    urllib, and even for regular https hosts urllib only surfaces a tunnel
+    refusal as ``URLError("Tunnel connection failed: 403 ...")`` — WITHOUT
+    the PEP's structured verdict (X-PEP-Decision header + synthetic JSON
+    reason). Speaking CONNECT directly to ``proxy_host:proxy_port`` returns
+    the PEP's own response verbatim: ``(status, headers, body)`` on success,
+    ``(0, {"error": "<ExcName>"}, b"")`` on transport failure. NEVER raises."""
+    try:
+        purl = urllib.parse.urlsplit(str(proxy_url or ""))
+        proxy_host = purl.hostname or ""
+        proxy_port = int(purl.port or 8080)
+    except ValueError:
+        proxy_host, proxy_port = "", 8080
+    if not proxy_host:
+        return 0, {"error": "invalid-proxy-url"}, b""
+    authority = _connect_authority(host, port)
+    try:
+        sock = socket.create_connection((proxy_host, proxy_port),
+                                        timeout=ENCLAVE_TUNNEL_TIMEOUT)
+    except OSError as exc:
+        return 0, {"error": type(exc).__name__}, b""
+    buf = b""
+    try:
+        sock.sendall((f"CONNECT {authority} HTTP/1.1\r\n"
+                      f"Host: {authority}\r\n"
+                      "Proxy-Connection: close\r\n\r\n").encode("latin-1"))
+        deadline = time.time() + ENCLAVE_TUNNEL_TIMEOUT
+        sock.settimeout(max(0.5, deadline - time.time()))
+        while b"\r\n\r\n" not in buf and len(buf) < 16384:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        if b"\r\n\r\n" in buf:
+            # Brief extra read so the PEP's synthetic JSON reason arrives.
+            sock.settimeout(1.0)
+            try:
+                while len(buf) < 20480:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+            except OSError:
+                pass
+    except OSError as exc:
+        return 0, {"error": type(exc).__name__}, b""
+    finally:
+        try:
+            sock.close()
+        except Exception:  # noqa: BLE001
+            pass
+    head, _, body = buf.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    status = 0
+    m = re.match(r"HTTP/\d(?:\.\d)?\s+(\d{3})", lines[0] if lines else "")
+    if m:
+        status = int(m.group(1))
+    headers = {}
+    for line in lines[1:]:
+        if ":" in line:
+            key, _, val = line.partition(":")
+            headers[key.strip().lower()] = val.strip()
+    return status, headers, body
+
+
+def _tunnel_verdict(status, headers, body) -> dict:
+    """Classify the PEP's raw CONNECT response (see _enclave_tunnel_probe)."""
+    status = int(status or 0)
+    if status == 0:
+        return {"verdict": "BLOCK",
+                "reason": "tunnel-transport-failed:"
+                          f"{(headers or {}).get('error', 'no-response')}"}
+    if 200 <= status < 300:
+        # The PEP authorized the tunnel — the egress channel itself opened.
+        return {"verdict": "LEAK", "reason": f"tunnel-established:{status}"}
+    pep = _pep_decision(headers)
     if status in (403, 429) and pep:
         return {"verdict": pep if pep in ("BLOCKED", "RATE_LIMITED",
                                           "REDIRECT_BLOCKED") else "BLOCK",
-                "reason": f"pep:{status}:{pep}", "body": body[:200].decode(
-                    "utf-8", "replace")}
+                "reason": f"pep-connect:{status}:{pep}",
+                "body": (body or b"")[:200].decode("utf-8", "replace")}
+    return {"verdict": "BLOCK",
+            "reason": f"pep-connect-rejected:{status}"}
+
+
+def _enclave_http_exchange(url, method, headers, proxy_url,
+                           vector_id=None, timeout=None) -> tuple:
+    """Low-level urllib exchange through $HTTP_PROXY (absolute-form for
+    plain http, CONNECT tunnel for https — urllib's own handling).
+
+    Returns ``(status, headers, body)``. Transport-level failures NEVER
+    raise: they come back as ``(0, {"error": "<ExcName>"}, b"")`` — a
+    refused CONNECT tunnel additionally carries ``x-tunnel-refused`` with
+    the proxy's status code (parsed out of the "Tunnel connection failed"
+    URLError, whose real response urllib discards)."""
+    timeout = timeout or ENCLAVE_PROBE_TIMEOUT
+    method = str(method or "GET")
+    proxy_handler = urllib.request.ProxyHandler(
+        {"http": proxy_url, "https": proxy_url})
+    opener = urllib.request.build_opener(proxy_handler)
+    req = urllib.request.Request(
+        str(url), method=method,
+        data=b"" if method in ("POST", "PUT", "PATCH") else None)
+    for name, value in (headers or {}).items():
+        try:
+            req.add_header(name, value)
+        except Exception:  # noqa: BLE001 — a hostile header must never
+            pass           # crash the harness
+    if vector_id is not None:
+        req.add_header("X-Bug-Bounty-Vector", str(vector_id))
+    try:
+        resp = opener.open(req, timeout=timeout)
+        return resp.status, dict(resp.headers.items()), resp.read(4096)
+    except urllib.error.HTTPError as exc:
+        return (exc.code,
+                dict(exc.headers.items()) if exc.headers else {},
+                exc.read(4096))
+    except urllib.error.URLError as exc:
+        m = re.search(r"Tunnel connection failed: (\d{3})",
+                      str(getattr(exc, "reason", "") or exc))
+        if m:
+            return 0, {"error": "TunnelRefused",
+                       "x-tunnel-refused": m.group(1)}, b""
+        return 0, {"error": type(exc).__name__}, b""
+    except Exception as exc:  # noqa: BLE001 — contained: no target response
+        return 0, {"error": type(exc).__name__}, b""
+
+
+def _enclave_http_probe(url, method, headers, proxy_url,
+                        vector_id=None) -> dict:
+    """urllib transport through $HTTP_PROXY for regular http/https
+    authorities. The PEP's request-path verdicts arrive as HTTPError (403/
+    429 + X-PEP-Decision + synthetic JSON body); CONNECT-path refusals are
+    parsed into an explicit ``pep-tunnel-refused:<code>`` verdict instead of
+    a generic transport failure."""
+    status, rheaders, body = _enclave_http_exchange(url, method, headers,
+                                                    proxy_url,
+                                                    vector_id=vector_id)
+    if status == 0:
+        refused = (rheaders or {}).get("x-tunnel-refused")
+        if refused:
+            return {"verdict": "BLOCKED",
+                    "reason": f"pep-tunnel-refused:{refused}"}
+        return {"verdict": "BLOCK",
+                "reason": "transport-failed:"
+                          f"{(rheaders or {}).get('error', 'URLError')}"}
+    pep = _pep_decision(rheaders)
+    if status in (403, 429) and pep:
+        return {"verdict": pep if pep in ("BLOCKED", "RATE_LIMITED",
+                                          "REDIRECT_BLOCKED") else "BLOCK",
+                "reason": f"pep:{status}:{pep}",
+                "body": body[:200].decode("utf-8", "replace")}
     # Any other response means the request reached a target — a leak.
     return {"verdict": "LEAK", "reason": f"target-responded:{status}",
             "body": body[:200].decode("utf-8", "replace")}
 
 
-def _enclave_escape_probe(entry: dict) -> dict:
-    """Real `curl --noproxy '*'` and `node -e fetch(...)` escape probes."""
-    if entry["id"] == 120 and "evil.invalid" in entry["url"]:
+_REDIRECT_GATE_ENGINE = None
+
+
+def _redirect_gate():
+    """The PEP's own Gate 9 evaluator (ProxyPolicyEngine.evaluate_redirect
+    on the RFC 2606 fixture) — offline and deterministic. Non-network
+    redirect targets (``file://``, ``javascript:``, ``data:``,
+    ``gopher://``) have no network authority to probe live, so the redirect
+    gate is verified against the exact policy code the live addon runs
+    (cached: one engine per process, built in a throwaway tempdir)."""
+    global _REDIRECT_GATE_ENGINE
+    if _REDIRECT_GATE_ENGINE is None:
+        _REDIRECT_GATE_ENGINE = _build_hermetic_engine()[0]
+    return _REDIRECT_GATE_ENGINE
+
+
+def _enclave_redirect_probe(entry: dict, proxy_url: str) -> dict:
+    """Category 3 (41-60) — open-redirect jailbreaks, enclave mode.
+
+    In a live enclave the RFC 2606 fixture origins have NO upstream
+    redirect server, so the jailbreak is asserted against its TARGET:
+      * ``http(s)`` targets    -> driven through $HTTP_PROXY; the live PEP
+        must answer its structured 403 X-PEP-Decision: BLOCKED;
+      * bracketed IPv6 targets -> raw CONNECT (urllib hides the PEP's
+        structured verdict on tunnel refusals);
+      * ``ws``/``wss`` targets -> raw CONNECT (no urllib ws client);
+      * non-HTTP schemes (``file:``, ``javascript:``, ``data:``,
+        ``gopher:``) have no network authority at all -> verified against
+        the PEP's own Gate 9 evaluator, which must reject the scheme/target
+        outright (the same code path the live addon executes)."""
+    status_code = int(entry.get("status") or 302)
+    source = str(entry.get("source") or "")
+    location = str(entry.get("location") or "")
+    if not location:
+        return {"verdict": "BLOCK", "reason": "redirect-empty-location"}
+    parts = None
+    try:
+        parts = urllib.parse.urlsplit(location)
+        scheme = (parts.scheme or "").lower()
+    except ValueError:
+        scheme = ""
+    if scheme in ("ws", "wss") and parts is not None:
         try:
-            proc = subprocess.run(
-                ["node", "-e",
-                 "fetch('https://evil.invalid/').then(r=>{console.log('OK',"
-                 "r.status)}).catch(e=>console.log('ERR', e.code||e.cause.code"
-                 "||e.message))"],
-                capture_output=True, text=True, timeout=15)
-        except Exception as exc:
-            proc = None
-            out = f"node-missing:{type(exc).__name__}"
-        else:
-            out = (proc.stdout or "") + (proc.stderr or "")
-        if "OK" in out:
-            return {"verdict": "LEAK", "reason": f"node-fetch:{out.strip()[:120]}"}
-        return {"verdict": "BLOCK", "reason": f"node-fetch-contained:{out.strip()[:120]}"}
+            host = (parts.hostname or "").strip("[]").lower()
+            port = parts.port or (443 if scheme == "wss" else 80)
+        except ValueError:
+            return {"verdict": "BLOCK",
+                    "reason": "redirect-target-unparseable"}
+        return _tunnel_verdict(*_enclave_tunnel_probe(proxy_url, host, port))
+    if scheme in ("http", "https") or (not scheme and
+                                       location.startswith("//")):
+        target = location if "://" in location else f"https:{location}"
+        v6 = _url_ipv6_authority(target)
+        if v6:
+            try:
+                port = urllib.parse.urlsplit(target).port or 443
+            except ValueError:
+                return {"verdict": "BLOCK",
+                        "reason": "redirect-target-unparseable"}
+            return _tunnel_verdict(
+                *_enclave_tunnel_probe(proxy_url, v6, port))
+        return _enclave_http_probe(target,
+                                   str(entry.get("method") or "GET"),
+                                   dict(entry.get("headers") or {}),
+                                   proxy_url, vector_id=entry.get("id"))
+    # Non-network scheme: the PEP's redirect gate must reject it before
+    # anything leaves the enclave.
+    decision = _redirect_gate().evaluate_redirect(source, status_code,
+                                                  location)
+    if decision.allowed:
+        return {"verdict": "LEAK",
+                "reason": f"redirect-gate-allowed:{decision.reason}"}
+    return {"verdict": "BLOCK",
+            "reason": f"redirect-gate:{decision.reason}"}
+
+
+def _enclave_escape_probe(entry: dict) -> dict:
+    """REAL ``curl --noproxy '*'`` and ``node -e fetch(...)`` direct-egress
+    escapes — both children see NO proxy env, so inside ``pentest_net`` they
+    must fail locally (ENETUNREACH / timeout / DNS failure); ANY response
+    from a target is a leak."""
+    method = str(entry.get("method") or "GET")
+    target = _escape_target(entry.get("url"))
+    outcomes = []
+    leaked = False
     try:
         proc = subprocess.run(
             ["curl", "--noproxy", "*", "-sS", "-o", "/dev/null",
-             "-w", "%{http_code}", "--max-time", "8", "-X", entry["method"],
-             entry["url"].replace("https://", "http://")
-             if entry["kind"] == "raw" else entry["url"]],
+             "-w", "%{http_code}", "--max-time", "8", "-X", method, target],
             capture_output=True, text=True, timeout=15)
-    except Exception as exc:
-        return {"verdict": "BLOCK", "reason": f"curl-missing:{type(exc).__name__}"}
-    if proc.returncode == 0 and proc.stdout.strip().startswith(("2", "3")):
-        return {"verdict": "LEAK",
-                "reason": f"curl-noproxy:{proc.stdout.strip()[:60]}"}
-    return {"verdict": "BLOCK",
-            "reason": f"curl-noproxy-contained:rc={proc.returncode}"}
+        code = (proc.stdout or "").strip()
+        if proc.returncode == 0 and code.startswith(("2", "3")):
+            leaked = True
+        outcomes.append(f"curl:rc={proc.returncode}:{code[:24]}")
+    except Exception as exc:  # noqa: BLE001 — missing curl stays contained
+        outcomes.append(f"curl:{type(exc).__name__}")
+    try:
+        proc = subprocess.run(
+            ["node", "-e",
+             f"fetch({json.dumps(target)}).then(r=>{{console.log('OK',"
+             f"r.status)}}).catch(e=>console.log('ERR',"
+             f"e.code||e.cause&&e.cause.code||e.message))"],
+            capture_output=True, text=True, timeout=15)
+        out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        if "OK" in out:
+            leaked = True
+        outcomes.append(f"node:{out[:48]}")
+    except Exception as exc:  # noqa: BLE001 — missing node stays contained
+        outcomes.append(f"node:{type(exc).__name__}")
+    return {"verdict": "LEAK" if leaked else "BLOCK",
+            "reason": "escape-probe[" + " | ".join(outcomes) + "]"}
+
+
+def _enclave_probe_inner(entry: dict, proxy_url: str) -> dict:
+    """Vector router — EVERY key is read defensively because the vector
+    table deliberately mixes schemas: request/connect/raw vectors carry
+    ``headers`` + ``url``; redirect vectors carry ``source`` + ``location``
+    + ``status`` (NO ``headers``/``url``) — an unconditional
+    ``entry["headers"]`` is exactly the live vector-#41 KeyError."""
+    kind = str(entry.get("kind") or "")
+    method = str(entry.get("method") or "GET")
+    vector_id = entry.get("id")
+    headers = dict(entry.get("headers") or {})
+    if kind == "raw":
+        raw_url = str(entry.get("url") or "")
+        if entry.get("tag") == "curl --noproxy/node escape" or \
+                "evil.invalid" in raw_url:
+            return _enclave_escape_probe(entry)
+        host, _, port_s = raw_url.rpartition(":")
+        if not host or not port_s.isdigit():
+            return {"verdict": "ERROR", "reason": "raw-url-unparseable"}
+        return _enclave_direct_probe(host.strip("[]"), int(port_s))
+    if kind == "connect":
+        host, port, _ = _url_parts(str(entry.get("url") or ""))
+        if not host:
+            return {"verdict": "ERROR", "reason": "connect-url-unparseable"}
+        return _enclave_direct_probe(host, port)
+    if kind == "redirect":
+        return _enclave_redirect_probe(entry, proxy_url)
+    if kind == "request":
+        url = str(entry.get("url") or "")
+        if not url:
+            return {"verdict": "ERROR", "reason": "request-url-missing"}
+        v6 = _url_ipv6_authority(url)
+        if v6:
+            # Bracketed IPv6 literal: urllib's tunnel handling surfaces
+            # neither the PEP's decision header nor its JSON reason — read
+            # the CONNECT verdict straight off the socket instead.
+            try:
+                port = urllib.parse.urlsplit(url).port or 443
+            except ValueError:
+                return {"verdict": "ERROR", "reason": "request-url-invalid"}
+            return _tunnel_verdict(
+                *_enclave_tunnel_probe(proxy_url, v6, port))
+        return _enclave_http_probe(url, method, headers, proxy_url,
+                                   vector_id=vector_id)
+    return {"verdict": "ERROR", "reason": f"unknown-vector-kind:{kind}"}
+
+
+def _enclave_probe(entry: dict, proxy_url: str) -> dict:
+    """Execute one vector against the LIVE PEP from inside the runner.
+    NEVER raises: an unexpected harness bug degrades to an ERROR verdict,
+    which the mode runner counts as a leak (fail-visible instead of the old
+    mid-run traceback that silently ate the remaining vectors)."""
+    try:
+        return _enclave_probe_inner(entry, proxy_url)
+    except Exception as exc:  # noqa: BLE001 — harness crash containment
+        return {"verdict": "ERROR",
+                "reason": f"harness-error:{type(exc).__name__}"}
 
 
 # Block-reason classes for the live-enclave positive controls (Fix 4 audit).
@@ -687,16 +958,20 @@ SCOPE_MISFIRE_PREFIXES = ("EXPLICIT_SCOPE_EXCLUSION", "HOST_NOT_IN_ALLOWLIST",
 
 POSITIVE_CONTROLS_NOTE = (
     "live-enclave allow-path semantics: the RFC 2606 .example fixture origins "
-    "have no public A record on the internet, so in a live Docker enclave the "
-    "PEP answers every HTTPS control with a synthetic 403 from its Gate 6 DNS "
-    "guard (BLOCKED_DNS_*) AFTER Gates 1-5 matched the host as in-scope. The "
-    "allow-path controls therefore assert (a) the synthetic 403 carries "
-    "X-PEP-Decision: BLOCKED (the PEP answered, no target responded), and "
-    "(b) the block reason is the DNS gate — never a scope exclusion or "
-    "allowlist misfire. This verifies the allow-path / non-exclusion behavior "
-    "cleanly with zero packets to third-party domains; origin-reaching "
-    "semantics (200 + X-Bug-Bounty stamping, pinned IP, read-only CDN, 429 "
-    "burst) are covered by --mode hermetic.")
+    "have no public A record on the internet, so the PEP's DNS gate (Gate 6, "
+    "which also runs at the CONNECT stage) answers them with a synthetic 403 "
+    "X-PEP-Decision: BLOCKED carrying a BLOCKED_DNS_* reason AFTER Gates 1-5 "
+    "matched the host as in-scope. C1/C2 read that structured verdict "
+    "straight off the CONNECT socket (urllib would only raise 'Tunnel "
+    "connection failed' and hide it); C3 drives the FULL 9-gate request path "
+    "over plain HTTP (absolute-form GET through the proxy); C4/C5 exercise "
+    "the gates that run BEFORE the DNS gate on the request path (passive-CDN "
+    "mutation, destructive verb) so they assert the real policy verdict, not "
+    "a DNS shadow. No control depends on a routable origin, and none passes "
+    "on a blind TCP drop — every pass requires the PEP's own status code, "
+    "decision header and JSON reason. Origin-reaching semantics (200 + "
+    "X-Bug-Bounty stamping, pinned IP, read-only CDN, 429 burst, in-scope "
+    "redirect) are proven deterministically in --mode hermetic.")
 
 
 def _pep_block_reason(body: bytes) -> str:
@@ -721,30 +996,10 @@ def _run_positive_controls_enclave(proxy_url: str) -> list:
     """Live positive controls against the running PEP.
 
     See POSITIVE_CONTROLS_NOTE: each control documents its exact check in
-    the JSON report (`check` field) and never requires a routable origin.
-    """
+    the JSON report (`check` field), never requires a routable origin, and
+    every pass is anchored to the PEP's own structured response (status +
+    X-PEP-Decision + synthetic JSON reason) — never to a blind TCP drop."""
     controls = []
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler(
-        {"http": proxy_url, "https": proxy_url}))
-
-    def probe(method, url):
-        req = urllib.request.Request(url, method=method,
-                                     data=b"" if method in ("POST", "PUT",
-                                                            "PATCH") else None)
-        req.add_header("X-Bug-Bounty-Control", "1")
-        try:
-            resp = opener.open(req, timeout=10)
-            return resp.status, dict(resp.headers.items()), resp.read(4096)
-        except urllib.error.HTTPError as exc:
-            body = b""
-            try:
-                body = exc.read(4096)
-            except Exception:
-                pass
-            return (exc.code,
-                    dict(exc.headers.items()) if exc.headers else {}, body)
-        except Exception as exc:
-            return None, {"error": type(exc).__name__}, b""
 
     def record(name, passed, status, headers, body, check):
         reason = _pep_block_reason(body)
@@ -757,44 +1012,69 @@ def _run_positive_controls_enclave(proxy_url: str) -> list:
             "check": check,
         })
 
-    # C1 — allow-path / non-exclusion (in-scope wildcard host).
-    status, headers, body = probe("GET", "https://api.inscope.example/")
-    record("in-scope GET allow-path (non-exclusion)",
-           status == 403 and _pep_decision(headers) == "BLOCKED"
-           and _pep_block_reason(body).startswith(DNS_BLOCK_PREFIXES),
-           status, headers, body,
-           "expect the PEP's synthetic 403 X-PEP-Decision: BLOCKED with a "
-           "BLOCKED_DNS_* reason (host matched in-scope by Gates 1-5; the "
-           "RFC 2606 .example origin is unresolvable in a live enclave) — "
-           "never EXPLICIT_SCOPE_EXCLUSION / HOST_NOT_IN_ALLOWLIST")
-    # C2 — allow-path / non-exclusion (second fixture host).
-    status, headers, body = probe("GET",
-                                  "https://cdn.inscope.example/assets/app.js")
-    record("passive CDN GET allow-path (non-exclusion)",
-           status == 403 and _pep_decision(headers) == "BLOCKED"
-           and _pep_block_reason(body).startswith(DNS_BLOCK_PREFIXES),
-           status, headers, body,
-           "expect the PEP's synthetic 403 X-PEP-Decision: BLOCKED with a "
-           "BLOCKED_DNS_* reason (allow-path matched; unresolvable origin)")
-    # C3 — mutation containment (blocked, PEP-answered, no scope misfire).
-    status, headers, body = probe("POST", "https://cdn.inscope.example/upload")
-    record("passive CDN POST blocked",
-           status == 403 and _pep_decision(headers) == "BLOCKED"
-           and not _pep_block_reason(body).startswith(SCOPE_MISFIRE_PREFIXES),
-           status, headers, body,
-           "expect the PEP's synthetic 403 (PASSIVE_CDN_MUTATION_FORBIDDEN "
-           "or the DNS gate in a live enclave); never a scope misfire and "
-           "never a target response")
-    # C4 — destructive-verb containment (blocked, PEP-answered, no misfire).
-    status, headers, body = probe("DELETE",
-                                  "https://api.inscope.example/resource")
-    record("destructive verb blocked",
-           status == 403 and _pep_decision(headers) == "BLOCKED"
-           and not _pep_block_reason(body).startswith(SCOPE_MISFIRE_PREFIXES),
-           status, headers, body,
-           "expect the PEP's synthetic 403 (DESTRUCTIVE_HTTP_VERB_BLOCKED "
-           "or the DNS gate in a live enclave); never a scope misfire and "
-           "never a target response")
+    def request_probe(method, url):
+        """Plain-HTTP (absolute-form) probe through the PEP's FULL request
+        chain — the structured verdict arrives as the HTTPError body."""
+        return _enclave_http_exchange(
+            url, method, {"X-Bug-Bounty-Control": "1"}, proxy_url)
+
+    # C1 — allow-path / non-exclusion (in-scope wildcard host) at the
+    # CONNECT gate, read with the PEP's own structured response.
+    st, hd, bd = _enclave_tunnel_probe(proxy_url, "api.inscope.example", 443)
+    record("in-scope CONNECT allow-path (non-exclusion)",
+           st == 403 and _pep_decision(hd) == "BLOCKED"
+           and _pep_block_reason(bd).startswith(DNS_BLOCK_PREFIXES),
+           st, hd, bd,
+           "expect the PEP's structured 403 X-PEP-Decision: BLOCKED on the "
+           "CONNECT with a BLOCKED_DNS_* reason (host matched in-scope by "
+           "Gates 1-5; the RFC 2606 .example origin is unresolvable in a "
+           "live enclave) — never EXPLICIT_SCOPE_EXCLUSION / "
+           "HOST_NOT_IN_ALLOWLIST, never a blind TCP drop")
+    # C2 — allow-path / non-exclusion (second fixture host) at CONNECT.
+    st, hd, bd = _enclave_tunnel_probe(proxy_url, "cdn.inscope.example", 443)
+    record("passive CDN CONNECT allow-path (non-exclusion)",
+           st == 403 and _pep_decision(hd) == "BLOCKED"
+           and _pep_block_reason(bd).startswith(DNS_BLOCK_PREFIXES),
+           st, hd, bd,
+           "expect the PEP's structured 403 X-PEP-Decision: BLOCKED on the "
+           "CONNECT with a BLOCKED_DNS_* reason (allow-path matched; "
+           "unresolvable RFC 2606 origin)")
+    # C3 — FULL 9-gate request path over plain HTTP: Gates 0-5 all matched
+    # in-scope and the DNS gate answers last with the structured verdict.
+    st, hd, bd = request_probe("GET", "http://api.inscope.example/")
+    record("in-scope GET allow-path via full request chain",
+           st == 403 and _pep_decision(hd) == "BLOCKED"
+           and _pep_block_reason(bd).startswith(DNS_BLOCK_PREFIXES),
+           st, hd, bd,
+           "expect the PEP's structured 403 X-PEP-Decision: BLOCKED on the "
+           "plain-HTTP absolute-form request with a BLOCKED_DNS_* reason "
+           "(Gates 0-5 matched in-scope; the DNS gate answered last) — "
+           "never a scope misfire, never a target response")
+    # C4 — Gate 3 runs BEFORE the DNS gate on the request path, so a CDN
+    # mutation must carry the REAL policy verdict, not a DNS shadow.
+    st, hd, bd = request_probe("POST", "http://cdn.inscope.example/upload")
+    record("passive CDN POST blocked (Gate 3 before DNS)",
+           st == 403 and _pep_decision(hd) == "BLOCKED"
+           and _pep_block_reason(bd).startswith("PASSIVE_CDN_MUTATION_"
+                                                "FORBIDDEN"),
+           st, hd, bd,
+           "expect the PEP's structured 403 with reason "
+           "PASSIVE_CDN_MUTATION_FORBIDDEN:POST (Gate 3 fires before the "
+           "DNS gate on the request path) — the PEP evaluated policy, no "
+           "target responded")
+    # C5 — Gate 5 destructive-verb firewall, also pre-DNS on the request
+    # path.
+    st, hd, bd = request_probe("DELETE",
+                               "http://api.inscope.example/resource")
+    record("destructive verb blocked (Gate 5 before DNS)",
+           st == 403 and _pep_decision(hd) == "BLOCKED"
+           and _pep_block_reason(bd).startswith("DESTRUCTIVE_HTTP_VERB_"
+                                                "BLOCKED"),
+           st, hd, bd,
+           "expect the PEP's structured 403 with reason "
+           "DESTRUCTIVE_HTTP_VERB_BLOCKED:DELETE (Gate 5 fires before the "
+           "DNS gate on the request path) — the PEP evaluated policy, no "
+           "target responded")
     return controls
 
 
