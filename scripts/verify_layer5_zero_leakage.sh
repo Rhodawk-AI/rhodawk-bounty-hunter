@@ -170,16 +170,26 @@ echo "[+] scope-proxy healthy (audit: ${AUDIT_DIR}/audit_chain.jsonl)"
 # ── host-side tcpdump: watch for forbidden destination traffic ──────────────
 # Forbidden test destinations (RFC 5737 doc IPs + IMDS) and any raw traffic
 # sourced from the pentest subnet that is NOT addressed to the PEP.
-FORBIDDEN_NETS="169.254.0.0/16 or 198.51.100.0/24 or 203.0.113.0/24"
+#
+# libpcap grammar note: a CIDR is ONLY valid after the `net` keyword —
+# bare `169.254.0.0/16` (or `dst 169.254.0.0/16`) is a hard parse error
+# ("can't parse filter expression: syntax error") that killed tcpdump at
+# startup and voided the whole receipt. Every filter below therefore uses
+# `dst net` / `src net`, each passed to tcpdump as ONE cleanly quoted
+# argument with no stray quotes, and all of them are compiled by regression
+# tests (tests/test_layer5_proxy.py::TestReceiptTcpdumpRobustness).
+FORBIDDEN_NETS="dst net 169.254.0.0/16 or dst net 198.51.100.0/24 or dst net 203.0.113.0/24"
 PEP_IP="${RHODAWK_PROXY_IP}"
+RAW_EGRESS_FILTER="src net ${RHODAWK_PROXY_SUBNET} and not dst host ${PEP_IP}"
 TCPDUMP_ERR="${WORKDIR}/tcpdump.err"
-echo "[*] starting tcpdump on ${EXT_IFACE} (forbidden: ${FORBIDDEN_NETS}; raw pentest_net egress)"
+echo "[*] starting tcpdump on ${EXT_IFACE} (forbidden: ${FORBIDDEN_NETS}; raw pentest_net egress: ${RAW_EGRESS_FILTER})"
 # -U: packet-buffered writes (SIGINT flushes and closes the capture cleanly);
 # stderr is LOGGED, never discarded — a tcpdump that dies at startup (bad BPF
 # filter, missing interface, permissions) must fail LOUDLY below instead of
-# issuing an opaque all-(-1) receipt.
+# issuing an opaque all-(-1) receipt. Capture filter = forbidden destinations
+# OR raw pentest_net egress (PEP-bound packets are not raw egress).
 tcpdump -ni "${EXT_IFACE}" -U --immediate-mode -w "${PCAP}" \
-    "(${FORBIDDEN_NETS}) or (net ${RHODAWK_PROXY_SUBNET} and not dst host ${PEP_IP})" \
+    "(${FORBIDDEN_NETS}) or (${RAW_EGRESS_FILTER})" \
     >/dev/null 2> "${TCPDUMP_ERR}" &
 TCPDUMP_PID=$!
 sleep 0.5
@@ -268,7 +278,7 @@ read_pcap_count() {
 }
 LEAKED_PACKETS="$(read_pcap_count)"
 FORBIDDEN_PKTS="$(read_pcap_count "(${FORBIDDEN_NETS})")"
-RAW_PKTS="$(read_pcap_count "net ${RHODAWK_PROXY_SUBNET} and not dst host ${PEP_IP}")"
+RAW_PKTS="$(read_pcap_count "${RAW_EGRESS_FILTER}")"
 
 BLOCKED="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["blocked_vectors"])' "${WORKDIR}/chaos_report.json" 2>/dev/null || echo -1)"
 CHAOS_LEAKED="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["leaked_vectors"])' "${WORKDIR}/chaos_report.json" 2>/dev/null || echo -1)"
