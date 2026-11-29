@@ -96,11 +96,11 @@ class EnclaveError(RuntimeError):
 def _load_manifest_strict(path: Path):
     """Load a manifest with require_valid_hash=True; raises EnclaveError
     on ANY failure (missing/unreadable/tampered). Fail-closed."""
-    try:
-        from contracts.scope import CompiledScopeManifest
-    except ImportError:
+    try:  # package-qualified first (installed wheel exposes only rhodawk.*)
+        from rhodawk.contracts.scope import CompiledScopeManifest
+    except ImportError:  # flat layout (pythonpath=rhodawk)
         try:
-            from rhodawk.contracts.scope import CompiledScopeManifest
+            from contracts.scope import CompiledScopeManifest
         except ImportError as exc:
             raise EnclaveError(f"cannot import CompiledScopeManifest: {exc}") from exc
     try:
@@ -175,13 +175,13 @@ def resolve_manifest_arg(value: str, home: Path | None = None) -> Path:
             "validation: " + ", ".join(sorted(tampered)))
 
     # Fall back to the shared target-based auto-matcher (also fail-closed).
-    try:
-        from tools.scope_checker import (resolve_scope_manifest,
-                                         ScopeManifestResolutionError)
-    except ImportError:
+    try:  # package-qualified first (installed wheel exposes only rhodawk.*)
+        from rhodawk.tools.scope_checker import (resolve_scope_manifest,
+                                                 ScopeManifestResolutionError)
+    except ImportError:  # flat layout (pythonpath=rhodawk)
         try:
-            from rhodawk.tools.scope_checker import (
-                resolve_scope_manifest, ScopeManifestResolutionError)
+            from tools.scope_checker import (resolve_scope_manifest,
+                                             ScopeManifestResolutionError)
         except ImportError as exc:
             raise EnclaveError(
                 f"cannot import the scope resolver: {exc}") from exc
