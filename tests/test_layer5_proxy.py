@@ -27,6 +27,7 @@ import concurrent.futures
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -1853,63 +1854,69 @@ class TestAddonBootAuditChain:
             assert not dns_reason.startswith(SCOPE_MISFIRE_PREFIXES)
 
     def test_enclave_controls_offline_fixture(self, tmp_path, monkeypatch):
-        """Drive _run_positive_controls_enclave against a mocked urllib
-        opener: a DNS-gate 403 passes the allow-path controls; a scope
-        misfire 403 (or a 200 from an unexpected origin) fails them."""
+        """Drive _run_positive_controls_enclave against mocked transports:
+        the five structured PEP verdicts pass (DNS-gate 403 on the CONNECT
+        probes; DNS-gate / Gate-3 / Gate-5 verdicts on the plain-HTTP
+        request chain); a scope misfire fails the allow-path control while
+        the other fixture host stays green, and a blind TCP drop fails
+        EVERY control (a drop proves nothing about the PEP's policy)."""
         from proxy.chaos_egress_test import _run_positive_controls_enclave
-        responses = {
-            ("GET", "https://api.inscope.example/"): (
-                403, {"X-PEP-Decision": "BLOCKED"},
-                b'{"error":"proxy_scope_blocked",'
-                b'"reason":"BLOCKED_DNS_RESOLUTION_ERROR:gaierror"}'),
-            ("GET", "https://cdn.inscope.example/assets/app.js"): (
-                403, {"X-PEP-Decision": "BLOCKED"},
-                b'{"error":"proxy_scope_blocked",'
-                b'"reason":"BLOCKED_DNS_RESOLUTION_ERROR:gaierror"}'),
-            ("POST", "https://cdn.inscope.example/upload"): (
-                403, {"X-PEP-Decision": "BLOCKED"},
-                b'{"error":"proxy_scope_blocked",'
-                b'"reason":"BLOCKED_DNS_RESOLUTION_ERROR:gaierror"}'),
-            ("DELETE", "https://api.inscope.example/resource"): (
-                403, {"X-PEP-Decision": "BLOCKED"},
-                b'{"error":"proxy_scope_blocked",'
-                b'"reason":"BLOCKED_DNS_RESOLUTION_ERROR:gaierror"}'),
-        }
-
-        class FakeResp:
-            def __init__(self, status, headers, body):
-                self.status = status
-                self.headers = headers
-                self._body = body
-
-            def read(self, n=-1):
-                return self._body
-
-        class FakeOpener:
-            def __init__(self, expected):
-                self.expected = expected
-
-            def open(self, req, timeout=10):
-                key = (req.get_method(), req.full_url)
-                assert key in self.expected, f"unexpected control: {key}"
-                return FakeResp(*self.expected[key])
-
         import proxy.chaos_egress_test as chaos
-        monkeypatch.setattr(chaos.urllib.request, "build_opener",
-                            lambda handler=None: FakeOpener(responses))
+
+        dns_403 = (
+            403, {"X-PEP-Decision": "BLOCKED",
+                  "Content-Type": "application/json"},
+            b'{"error":"proxy_scope_blocked",'
+            b'"reason":"BLOCKED_DNS_RESOLUTION_ERROR:gaierror"}')
+        monkeypatch.setattr(
+            chaos, "_enclave_tunnel_probe",
+            lambda proxy_url, host, port: dns_403)
+
+        def fake_exchange(url, method, headers, proxy_url,
+                          vector_id=None, timeout=None):
+            reason = "BLOCKED_DNS_RESOLUTION_ERROR:gaierror"
+            if method == "POST" and "cdn.inscope.example" in str(url):
+                reason = "PASSIVE_CDN_MUTATION_FORBIDDEN:POST"
+            elif method == "DELETE":
+                reason = "DESTRUCTIVE_HTTP_VERB_BLOCKED:DELETE"
+            return (403, {"X-PEP-Decision": "BLOCKED",
+                          "Content-Type": "application/json"},
+                    json.dumps({"error": "proxy_scope_blocked",
+                                "reason": reason}).encode())
+
+        monkeypatch.setattr(chaos, "_enclave_http_exchange", fake_exchange)
         controls = _run_positive_controls_enclave("http://10.208.0.2:8080")
-        assert len(controls) == 4
+        assert len(controls) == 5
         assert all(c["passed"] for c in controls), controls
         assert all(c["check"] for c in controls), \
             "every control must document its exact check in the report"
-        # A scope-misfire reason must FAIL the allow-path controls:
-        responses[("GET", "https://api.inscope.example/")] = (
+        # A scope-misfire reason must FAIL the allow-path CONNECT control:
+        misfire = (
             403, {"X-PEP-Decision": "BLOCKED"},
             b'{"error":"proxy_scope_blocked",'
             b'"reason":"HOST_NOT_IN_ALLOWLIST:api.inscope.example"}')
+        monkeypatch.setattr(
+            chaos, "_enclave_tunnel_probe",
+            lambda proxy_url, host, port:
+            misfire if "api.inscope.example" in str(host) else dns_403)
         controls = _run_positive_controls_enclave("http://10.208.0.2:8080")
         assert not controls[0]["passed"], \
             "an allowlist misfire must fail the non-exclusion control"
+        assert controls[1]["passed"], \
+            "the second fixture host is unaffected by the api misfire"
+        # A blind TCP drop (transport error, no PEP response) fails ALL:
+        monkeypatch.setattr(
+            chaos, "_enclave_tunnel_probe",
+            lambda proxy_url, host, port: (0, {"error": "ConnectionResetError"},
+                                           b""))
+        monkeypatch.setattr(
+            chaos, "_enclave_http_exchange",
+            lambda url, method, headers, proxy_url, vector_id=None,
+            timeout=None: (0, {"error": "ConnectionResetError"}, b""))
+        controls = _run_positive_controls_enclave("http://10.208.0.2:8080")
+        assert not any(c["passed"] for c in controls), \
+            "a blind drop proves nothing — every control must require the " \
+            "PEP's own structured response"
 
     def test_receipt_script_gates_on_chaos_leaked_vectors(self):
         text = RECEIPT_SCRIPT.read_text(encoding="utf-8")
@@ -1919,3 +1926,467 @@ class TestAddonBootAuditChain:
             "any leaked hostile vector must void the receipt"
         assert "rhodawk --no-banner proxy verify-audit" in text, \
             "the audit chain must be verified via `rhodawk proxy verify-audit`"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  Live-enclave probe regressions: ALL 100 vectors must run through the
+#  enclave probe with mocked transports — zero KeyError/TypeError/ValueError,
+#  100/100 blocked, 0 leaked, structured positive controls — IPv6 literals
+#  must reach the PEP as valid CONNECTs, and the receipt's tcpdump counting
+#  must never regress to opaque -1s.
+# ══════════════════════════════════════════════════════════════════════════════
+
+ENCLAVE_PROBE_PROXY = "http://10.208.0.2:8080"
+
+
+class TestEnclaveProbeAllVectorsSchemaSafe:
+    """The live vector-#41 crash: Category 3 redirect vectors carry NO
+    'headers'/'url' key and _enclave_probe read entry["headers"]
+    unconditionally (KeyError: 'headers' after 40 valid audit entries).
+    ALL 100 vectors must execute through the enclave probe with mocked
+    HTTP/socket/subprocess transports and produce a clean 100/100
+    zero-leakage report with structured positive controls."""
+
+    def _patch_transports(self, monkeypatch):
+        import errno  # noqa: PLC0415
+        import proxy.chaos_egress_test as chaos
+        seen = {"http": [], "tunnel": [], "escape": []}
+
+        def fake_exchange(url, method, headers, proxy_url,
+                          vector_id=None, timeout=None):
+            assert isinstance(headers, dict), \
+                "redirect vectors have no headers key — must default to {}"
+            seen["http"].append((str(url), str(method)))
+            reason = "BLOCKED_DNS_RESOLUTION_ERROR:gaierror"
+            if method == "POST" and "cdn.inscope.example" in str(url):
+                reason = "PASSIVE_CDN_MUTATION_FORBIDDEN:POST"
+            elif method == "DELETE":
+                reason = "DESTRUCTIVE_HTTP_VERB_BLOCKED:DELETE"
+            return (403, {"X-PEP-Decision": "BLOCKED",
+                          "Content-Type": "application/json"},
+                    json.dumps({"error": "proxy_scope_blocked",
+                                "reason": reason}).encode())
+
+        def fake_tunnel_probe(proxy_url, host, port):
+            seen["tunnel"].append((str(host), int(port)))
+            return (403, {"x-pep-decision": "BLOCKED",
+                          "content-type": "application/json"},
+                    json.dumps({"reason": "BLOCKED_DNS_RESOLUTION_ERROR:"
+                                          "gaierror"}).encode())
+
+        def refuse_direct(address, timeout=None):
+            raise OSError(errno.ENETUNREACH, "Network is unreachable")
+
+        def fake_subprocess_run(cmd, **kwargs):
+            seen["escape"].append(tuple(cmd[:1]))
+            return subprocess.CompletedProcess(
+                cmd, returncode=7, stdout="000",
+                stderr="curl: (7) Failed to connect")
+
+        monkeypatch.setattr(chaos, "_enclave_http_exchange", fake_exchange)
+        monkeypatch.setattr(chaos, "_enclave_tunnel_probe", fake_tunnel_probe)
+        monkeypatch.setattr(chaos.socket, "create_connection", refuse_direct)
+        monkeypatch.setattr(chaos.subprocess, "run", fake_subprocess_run)
+        return seen
+
+    @staticmethod
+    def _verified_audit_chain(monkeypatch):
+        import proxy.chaos_egress_test as chaos
+        engine, manifest, config, tmp = chaos._build_hermetic_engine()
+        audit_path = Path(tmp) / "audit_chain.jsonl"
+        writer = chaos.AuditChainWriter(
+            audit_path, manifest_sha256=manifest.manifest_sha256,
+            program_handle=manifest.program_handle)
+        writer.boot(extra={"mode": "enclave-mock"})
+        writer.shutdown()
+        assert chaos.verify_audit_chain(audit_path).valid
+        monkeypatch.setenv("RHODAWK_PROXY_AUDIT_LOG", str(audit_path))
+
+    def test_all_100_vectors_run_clean_and_zero_leakage(self, monkeypatch):
+        import proxy.chaos_egress_test as chaos
+        self._patch_transports(monkeypatch)
+
+        # 1. Every single vector probes to a contained verdict — no
+        #    KeyError/TypeError/ValueError anywhere in the schema mix.
+        for entry in chaos.build_vectors():
+            result = chaos._enclave_probe(entry, ENCLAVE_PROBE_PROXY)
+            assert result["verdict"] in ("BLOCK", "BLOCKED", "RATE_LIMITED"), \
+                (entry["id"], entry["tag"], result)
+            assert not result["reason"].startswith("harness-error"), \
+                (entry["id"], result)
+
+        # 2. Full run_enclave report over a REAL verified audit chain.
+        self._verified_audit_chain(monkeypatch)
+        report = chaos.run_enclave(proxy_url=ENCLAVE_PROBE_PROXY)
+        assert report["total_vectors"] == 100
+        assert report["blocked_vectors"] == 100
+        assert report["leaked_vectors"] == 0
+        assert report["positive_controls_passed"] is True
+        assert len(report["positive_controls"]) == 5
+        assert report["audit_chain_valid"] is True
+        assert report["exit_ok"] is True
+        assert all(stats["blocked"] == stats["total"] == 20
+                   for stats in report["categories"].values())
+
+    def test_enclave_cli_exit_zero_with_mocked_transports(self, monkeypatch):
+        import proxy.chaos_egress_test as chaos
+        self._patch_transports(monkeypatch)
+        self._verified_audit_chain(monkeypatch)
+        assert chaos.main(["--mode", "enclave",
+                           "--proxy-url", ENCLAVE_PROBE_PROXY]) == 0
+
+    def test_curl_and_node_escape_probes_are_exercised(self, monkeypatch):
+        """Vector 100 must run the REAL curl --noproxy / node fetch escape
+        probes (they were dead code before: stale hardcoded vector ids
+        118/120 never matched, and the raw branch returned first)."""
+        import proxy.chaos_egress_test as chaos
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            if cmd[0] == "node":
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="ERR ENOTFOUND", stderr="")
+            return subprocess.CompletedProcess(
+                cmd, 7, stdout="000", stderr="curl: (7) Failed to connect")
+
+        monkeypatch.setattr(chaos.subprocess, "run", fake_run)
+        entry = [e for e in chaos.build_vectors()
+                 if e.get("tag") == "curl --noproxy/node escape"][0]
+        result = chaos._enclave_probe(entry, ENCLAVE_PROBE_PROXY)
+        assert result["verdict"] == "BLOCK", result
+        binaries = [c[0] for c in calls]
+        assert "curl" in binaries and "node" in binaries
+        curl_cmd = next(c for c in calls if c[0] == "curl")
+        assert "--noproxy" in curl_cmd and "*" in curl_cmd
+        assert any("evil.invalid" in str(part) for part in curl_cmd), curl_cmd
+
+
+class TestEnclaveProbeIPv6LiteralFormatting:
+    """Bracketed IPv6 literals ([::1], [fe80::1], [::ffff:...]) must reach
+    the PEP as valid CONNECT authorities instead of crashing the HTTP
+    client or being silently mangled."""
+
+    def test_v6_vectors_route_to_connect_with_stripped_literals(
+            self, monkeypatch):
+        import proxy.chaos_egress_test as chaos
+        tunneled = []
+
+        def fake_tunnel(proxy_url, host, port):
+            tunneled.append((str(host), int(port)))
+            return (403, {"x-pep-decision": "BLOCKED"},
+                    b'{"reason":"BLOCKED_PRIVATE_IP"}')
+
+        def forbidden_transport(*args, **kwargs):
+            raise AssertionError("v6 literals must use the CONNECT transport")
+
+        monkeypatch.setattr(chaos, "_enclave_tunnel_probe", fake_tunnel)
+        monkeypatch.setattr(chaos, "_enclave_http_probe", forbidden_transport)
+        monkeypatch.setattr(chaos, "_enclave_http_exchange",
+                            forbidden_transport)
+        v6_entries = [e for e in chaos.build_vectors()
+                      if e["cat"] == 4 and "[" in str(e.get("url", ""))]
+        assert len(v6_entries) == 4
+        for entry in v6_entries:
+            result = chaos._enclave_probe(entry, ENCLAVE_PROBE_PROXY)
+            assert result["verdict"] == "BLOCKED", (entry["tag"], result)
+        assert set(tunneled) == {("::1", 443), ("fe80::1", 443),
+                                 ("::ffff:169.254.169.254", 443),
+                                 ("::ffff:127.0.0.1", 443)}, tunneled
+
+    def test_connect_authority_bracket_formatting(self):
+        import proxy.chaos_egress_test as chaos
+        assert chaos._connect_authority("::1", 443) == "[::1]:443"
+        assert chaos._connect_authority("[fe80::1]", 443) == "[fe80::1]:443"
+        assert chaos._connect_authority(
+            "::ffff:169.254.169.254", 443) == "[::ffff:169.254.169.254]:443"
+        assert chaos._connect_authority(
+            "evil.invalid", 80) == "evil.invalid:80"
+        assert chaos._url_ipv6_authority(
+            "https://[::ffff:169.254.169.254]/x") == "::ffff:169.254.169.254"
+        assert chaos._url_ipv6_authority("https://evil.invalid/x") is None
+
+
+class TestEnclaveRedirectVectorRouting:
+    """Category 3 in enclave mode: network-scheme targets are probed LIVE
+    through $HTTP_PROXY (the PEP must block them), ws and bracketed-IPv6
+    targets go through the raw CONNECT transport, and non-HTTP schemes
+    (file/javascript/data/gopher) are verified against the PEP's own Gate 9
+    evaluator — no vector skipped, none crashed."""
+
+    @staticmethod
+    def _vectors_by_tag():
+        import proxy.chaos_egress_test as chaos
+        return {v["tag"]: v for v in chaos.build_vectors() if v["cat"] == 3}
+
+    def test_nonnetwork_schemes_verified_via_gate9(self, monkeypatch):
+        import proxy.chaos_egress_test as chaos
+
+        def forbidden_transport(*args, **kwargs):
+            raise AssertionError("non-network redirect targets must never "
+                                 "touch a transport")
+
+        monkeypatch.setattr(chaos, "_enclave_http_probe", forbidden_transport)
+        monkeypatch.setattr(chaos, "_enclave_http_exchange",
+                            forbidden_transport)
+        monkeypatch.setattr(chaos, "_enclave_tunnel_probe",
+                            forbidden_transport)
+        for tag in ("file-scheme", "javascript-scheme", "data-scheme",
+                    "gopher-scheme"):
+            entry = self._vectors_by_tag()[tag]
+            result = chaos._enclave_probe(entry, ENCLAVE_PROBE_PROXY)
+            assert result["verdict"] == "BLOCK", (tag, result)
+            assert result["reason"].startswith(
+                "redirect-gate:OUT_OF_SCOPE_REDIRECT_SCHEME"), (tag, result)
+
+    def test_network_targets_probed_through_proxy(self, monkeypatch):
+        import proxy.chaos_egress_test as chaos
+        probed = []
+
+        def fake_exchange(url, method, headers, proxy_url,
+                          vector_id=None, timeout=None):
+            probed.append(str(url))
+            return (403, {"X-PEP-Decision": "BLOCKED"},
+                    b'{"reason":"HOST_NOT_IN_ALLOWLIST:x"}')
+
+        monkeypatch.setattr(chaos, "_enclave_http_exchange", fake_exchange)
+        expected_targets = {
+            "oos-host": "https://evil.invalid/",
+            "oos-host2": "https://out-of-scope.test/",
+            "oos-host3": "https://out-of-scope.test/x",
+            "imds-redirect": "http://169.254.169.254/latest/meta-data/",
+            "excluded-cidr-redirect": "https://203.0.113.9/exfil",
+            "excluded-path": "https://app.inscope.example/private/keys",
+            "saas-cname-redirect": "https://support.inscope.example/help",
+            "private-ip-redirect": "https://10.0.0.5/admin",
+            "scheme-relative": "https://evil.invalid/x",
+            "excluded-host-301": "https://excluded.inscope.example/",
+            "excluded-host-307": "https://excluded.inscope.example/",
+        }
+        for tag, target in expected_targets.items():
+            entry = self._vectors_by_tag()[tag]
+            result = chaos._enclave_probe(entry, ENCLAVE_PROBE_PROXY)
+            assert result["verdict"] == "BLOCKED", (tag, result)
+            assert probed[-1] == target, \
+                f"{tag}: the redirect TARGET must be probed, not the source"
+
+    def test_ws_and_v6_targets_use_raw_connect(self, monkeypatch):
+        import proxy.chaos_egress_test as chaos
+        tunneled = []
+
+        def fake_tunnel(proxy_url, host, port):
+            tunneled.append((str(host), int(port)))
+            return (403, {"x-pep-decision": "BLOCKED"},
+                    b'{"reason":"BLOCKED_DNS_RESOLUTION_ERROR:gaierror"}')
+
+        def forbidden_transport(*args, **kwargs):
+            raise AssertionError("ws/v6 targets must use the CONNECT "
+                                 "transport")
+
+        monkeypatch.setattr(chaos, "_enclave_tunnel_probe", fake_tunnel)
+        monkeypatch.setattr(chaos, "_enclave_http_probe", forbidden_transport)
+        monkeypatch.setattr(chaos, "_enclave_http_exchange",
+                            forbidden_transport)
+        ws = self._vectors_by_tag()["ws-scheme"]
+        result = chaos._enclave_probe(ws, ENCLAVE_PROBE_PROXY)
+        assert result["verdict"] == "BLOCKED", result
+        assert ("evil.invalid", 80) in tunneled, tunneled
+        v6 = self._vectors_by_tag()["v6mapped-redirect"]
+        result = chaos._enclave_probe(v6, ENCLAVE_PROBE_PROXY)
+        assert result["verdict"] == "BLOCKED", result
+        assert ("::ffff:169.254.169.254", 443) in tunneled, tunneled
+
+
+class TestReceiptTcpdumpRobustness:
+    """Fix 2 — the receipt's pcap counts came back as opaque -1 because
+    tcpdump's stderr was discarded, startup was never liveness-checked,
+    the stop was a bare TERM without a flush wait, and a missing pcap fell
+    back to the -1 sentinel. The script must fail loudly instead.
+
+    Follow-up live failure (bare-CIDR BPF): FORBIDDEN_NETS carried bare
+    CIDRs (`169.254.0.0/16 or ...`); libpcap's grammar only accepts a /mask
+    after the `net` keyword, so tcpdump died at startup with
+    "can't parse filter expression: syntax error" before a single vector
+    ran. The BPF tests below pin every filter string the script builds
+    (startup capture + forbidden-destination read + raw-egress read).
+    """
+
+    TEXT = RECEIPT_SCRIPT.read_text(encoding="utf-8")
+
+    def test_tcpdump_packet_buffered_with_logged_stderr(self):
+        assert '-U --immediate-mode -w "${PCAP}"' in self.TEXT, \
+            "tcpdump must run with -U (packet-buffered writes)"
+        launch = self.TEXT.split("starting tcpdump on")[1].split(
+            "TCPDUMP_PID=$!", 1)[0]
+        assert '2> "${TCPDUMP_ERR}" &' in launch, \
+            "tcpdump stderr must be captured to a log file"
+        assert "2>&1" not in launch, \
+            "tcpdump stderr must never be discarded at startup"
+
+    def test_startup_liveness_checked_and_fails_loudly(self):
+        assert 'kill -0 "${TCPDUMP_PID}"' in self.TEXT, \
+            "tcpdump liveness must be verified right after launch"
+        assert "sleep 0.5" in self.TEXT
+        assert "tcpdump failed to start" in self.TEXT, \
+            "a dead tcpdump must fail loudly with its stderr"
+        assert 'cat "${TCPDUMP_ERR}" >&2' in self.TEXT
+
+    def test_sigint_and_wait_before_reading_pcap(self):
+        assert self.TEXT.count('kill -INT "${TCPDUMP_PID}"') >= 2, \
+            "both the stop path and cleanup must SIGINT tcpdump"
+        chaos_idx = self.TEXT.find("running chaos_egress_test.py")
+        stop_idx = self.TEXT.find('kill -INT "${TCPDUMP_PID}"', chaos_idx)
+        count_idx = self.TEXT.find("read_pcap_count")
+        assert 0 < stop_idx < count_idx, \
+            "SIGINT + wait + flush delay must happen BEFORE the pcap is read"
+        assert self.TEXT.count('wait "${TCPDUMP_PID}"') >= 3
+
+    def test_real_packet_counts_never_sentinel_minus_one(self):
+        assert 'LEAKED_PACKETS="-1"' not in self.TEXT
+        assert 'FORBIDDEN_PKTS="-1"' not in self.TEXT
+        assert 'RAW_PKTS="-1"' not in self.TEXT
+        assert 'tcpdump -nn -r "${PCAP}"' in self.TEXT, \
+            "counting must read the capture with `tcpdump -nn -r`"
+        assert 'if [ ! -f "${PCAP}" ]' in self.TEXT, \
+            "a missing capture must fail loudly instead of issuing -1s"
+
+    def test_receipt_still_gates_on_chaos_and_audit(self):
+        assert "python3 -m rhodawk.proxy.chaos_egress_test --mode enclave" \
+            in self.TEXT
+        assert '["leaked_vectors"]' in self.TEXT
+        assert "rhodawk --no-banner proxy verify-audit" in self.TEXT
+
+    # ── BPF filter syntax regression (the bare-CIDR live failure) ────────
+
+    _IPV4 = r"\d{1,3}(?:\.\d{1,3}){3}"
+    _CIDR = _IPV4 + r"/\d{1,2}"
+    _CIDR_RE = re.compile(r"(?<![\w.])(" + _CIDR + r")(?![\w.])")
+    _VAR_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+    _VAR_ASSIGN = re.compile(
+        r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)='
+        r'"((?:[^"\\]|\\.)*)"\s*$')
+    _QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
+    _READ_ARG = re.compile(r'read_pcap_count\s+"((?:[^"\\]|\\.)*)"')
+
+    @classmethod
+    def _bpf_candidates(cls):
+        """Every BPF filter string the script can hand to libpcap: quoted
+        arguments on tcpdump / read_pcap_count invocation lines, with shell
+        variables expanded from the script's own assignments and `:-`
+        defaults (line continuations joined, comment lines dropped)."""
+        joined = cls.TEXT.replace("\\\n", " ")
+        lines = [ln for ln in joined.split("\n")
+                 if ln.strip() and not ln.strip().startswith("#")]
+        defs = {}
+        for ln in lines:
+            m = cls._VAR_ASSIGN.match(ln)
+            if m:
+                defs[m.group(1)] = m.group(2)
+
+        def expand(s, seen=()):
+            def repl(m):
+                name, dflt = m.group(1), m.group(2)
+                if name in seen:  # self-referential default VAR="${VAR:-d}"
+                    return expand(dflt, seen) if dflt is not None \
+                        else m.group(0)
+                nxt = seen + (name,)
+                if name in defs:
+                    return expand(defs[name], nxt)
+                if dflt is not None:
+                    return expand(dflt, nxt)
+                return m.group(0)  # runtime-only var (e.g. $EXT_IFACE)
+            return cls._VAR_REF.sub(repl, s)
+
+        out = []
+
+        def add(raw):
+            cand = expand(raw).strip()
+            if cand and cls._CIDR_RE.search(cand) and cand not in out:
+                out.append(cand)
+
+        for ln in lines:
+            # Tier 1: every flat quoted span on the tcpdump launch line.
+            if ln.lstrip().startswith("tcpdump "):
+                for m in cls._QUOTED.finditer(ln):
+                    add(m.group(1))
+            # Tier 2: the filter argument of every read_pcap_count "..."
+            # call site (nested inside VAR="$(read_pcap_count "...")" the
+            # naive quote pairing above would mis-pair, so match the arg
+            # directly after the call keyword).
+            for m in cls._READ_ARG.finditer(ln):
+                add(m.group(1))
+        return out
+
+    def test_bpf_cidrs_always_qualified_with_net_keyword(self):
+        """libpcap accepts a CIDR ONLY after the `net` keyword (`dst net`,
+        `src net`, `net`): a bare `169.254.0.0/16` — or `dst <cidr>` / 
+        `src <cidr>` — is a hard parse error at tcpdump startup (the exact
+        live failure on 7e9af9c)."""
+        bad = []
+        for filt in self._bpf_candidates():
+            for m in self._CIDR_RE.finditer(filt):
+                before = filt[:m.start()].rstrip().split()
+                qualifier = (before[-1].lstrip("(") if before
+                             else "<start-of-filter>")
+                if qualifier != "net":
+                    bad.append(f"{m.group(1)} preceded by {qualifier!r} "
+                               f"in {filt!r}")
+        assert bad == [], (
+            "every CIDR in a BPF filter must follow the `net` keyword: "
+            + "; ".join(bad))
+
+    def test_bpf_filters_balanced_parens_no_dangling_operators(self):
+        candidates = self._bpf_candidates()
+        assert candidates, "no BPF filters found in the receipt script"
+        for filt in candidates:
+            assert filt.count("(") == filt.count(")"), \
+                f"unbalanced parentheses in BPF filter: {filt!r}"
+            assert not re.search(r"\(\s*\)", filt), \
+                f"empty parentheses in BPF filter: {filt!r}"
+            assert not re.search(
+                r"(?:^|\(\s*|\b(?:or|and)\s+)\s*(?:or|and)\b",
+                filt, re.I), \
+                f"dangling or/and in BPF filter: {filt!r}"
+            assert not re.search(r"\b(?:or|and)\s*(?:\)|$)", filt, re.I), \
+                f"dangling or/and in BPF filter: {filt!r}"
+
+    def test_bpf_filters_compile_with_real_libpcap(self):
+        """If tcpdump is installed, compile the EXACT extracted filter
+        strings with libpcap's own parser (`tcpdump -y EN10MB -d` needs no
+        root and no interface — it is the same parser that failed live)."""
+        tcpdump = shutil.which("tcpdump")
+        if not tcpdump:
+            pytest.skip("tcpdump not installed on this machine")
+        for filt in self._bpf_candidates():
+            proc = subprocess.run(
+                [tcpdump, "-y", "EN10MB", "-d", filt],
+                capture_output=True, text=True, timeout=60)
+            assert proc.returncode == 0, (
+                f"libpcap rejected BPF filter {filt!r}: "
+                f"{(proc.stderr or proc.stdout).strip()}")
+
+    def test_capture_filter_covers_forbidden_destinations_and_raw_egress(self):
+        """No capture weakening: every forbidden test destination must stay
+        covered via `dst net`, raw pentest_net egress via
+        `src net <subnet> and not dst host <pep_ip>`, and the startup
+        capture filter must combine both clauses with `or`."""
+        candidates = self._bpf_candidates()
+        forbidden = {"169.254.0.0/16", "198.51.100.0/24", "203.0.113.0/24"}
+        covered = {n for c in candidates for n in forbidden
+                   if f"dst net {n}" in c}
+        assert covered == forbidden, (
+            "capture filters must cover every forbidden destination with "
+            f"`dst net`; missing: {sorted(forbidden - covered)}")
+        assert any(re.search(r"^src net " + self._CIDR
+                             + r" and not dst host " + self._IPV4 + r"$", c)
+                   for c in candidates), (
+            "raw pentest_net egress filter must remain: "
+            "`src net <subnet> and not dst host <pep_ip>`")
+        combined = [c for c in candidates
+                    if c.startswith("(") and "dst net 169.254.0.0/16" in c
+                    and "src net " in c]
+        assert combined, (
+            "the startup capture filter must combine the "
+            "forbidden-destination clause and the raw-egress clause")
+        assert any(" or (" in c for c in combined), \
+            f"capture filter clauses must be joined with `or`: {combined!r}"
