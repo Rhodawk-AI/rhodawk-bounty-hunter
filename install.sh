@@ -726,6 +726,20 @@ install_standalone() {
     # ── Install rhodawk + rhodawk-agent system commands ──────────────────────
     install_cli_commands
 
+    # v2.0.7 review fix: record that THIS install owns the CLI links + the
+    # managed venv, so `uninstall.sh --agent claude` can tell a SHARED
+    # installation (keep the links; the standalone uninstall removes them)
+    # from a Claude-only fallback install (reclaim them). 0600, no secrets —
+    # install provenance only.
+    local standalone_marker="${RHODAWK_HOME:-$HOME/.rhodawk}/.standalone-installed"
+    mkdir -p "${RHODAWK_HOME:-$HOME/.rhodawk}" 2>/dev/null || true
+    if printf 'installed_by=install.sh --agent standalone\n' > "$standalone_marker" 2>/dev/null; then
+        chmod 0600 "$standalone_marker" 2>/dev/null || true
+        echo "[+] Standalone install marker written: $standalone_marker"
+    else
+        echo "[!] Could not write the standalone install marker: $standalone_marker" >&2
+    fi
+
     # ── Optional: Ollama ──────────────────────────────────────────────────────
     echo ""
     if ! command -v ollama &>/dev/null; then

@@ -52,6 +52,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import textwrap
 from pathlib import Path
 try:
@@ -730,19 +731,30 @@ def _add_scope_args(parser) -> None:
                              "immediately — it never falls back to auto-match.")
 
 
+def _cli_pattern_values(raw_values) -> list[str]:
+    """Normalize repeatable, comma-separable scope flag values ("a,b", "c")
+    into one flat list of non-empty patterns."""
+    out: list[str] = []
+    for v in raw_values or []:
+        for part in str(v).split(","):
+            part = part.strip()
+            if part:
+                out.append(part)
+    return out
+
+
 def _scope_flag_args(args) -> list[str]:
     """Build the recon_engine.sh scope-forwarding argv fragment."""
     out: list[str] = []
     if getattr(args, "no_scope_check", False):
         out.append("--no-scope-check")
         return out
-    for vals, flag in ((getattr(args, "scope_domain", []) or [], "--scope-domain"),
-                       (getattr(args, "scope_exclude", []) or [], "--scope-exclude")):
-        for v in vals:
-            for part in str(v).split(","):
-                part = part.strip()
-                if part:
-                    out += [flag, part]
+    for vals, flag in ((_cli_pattern_values(getattr(args, "scope_domain", [])),
+                        "--scope-domain"),
+                       (_cli_pattern_values(getattr(args, "scope_exclude", [])),
+                        "--scope-exclude")):
+        for part in vals:
+            out += [flag, part]
     return out
 
 
@@ -781,6 +793,104 @@ def _resolve_scope_manifest_for(args, target) -> "tuple[str, str]":
     except ScopeManifestResolutionError as exc:
         return "", str(exc)
     return (str(path) if path else ""), ""
+
+
+def _import_scope_types():
+    """Resolve (ScopeChecker, CompiledScopeManifest) under either import style
+    (package import or flat/script execution) — same shim as
+    _resolve_scope_manifest_for uses."""
+    try:
+        from rhodawk.tools.scope_checker import ScopeChecker
+        from rhodawk.contracts.scope import CompiledScopeManifest
+        return ScopeChecker, CompiledScopeManifest
+    except ImportError:
+        pass
+    tools_dir = Path(__file__).resolve().parent / "tools"
+    if str(tools_dir) not in sys.path:
+        sys.path.insert(0, str(tools_dir))
+    from scope_checker import ScopeChecker
+    pkg_dir = tools_dir.parent
+    if str(pkg_dir) not in sys.path:
+        sys.path.insert(0, str(pkg_dir))
+    from contracts.scope import CompiledScopeManifest
+    return ScopeChecker, CompiledScopeManifest
+
+
+def _build_ephemeral_scope_manifest(allow_patterns, exclude_patterns,
+                                    base_manifest_path=None, target=""):
+    """v2.0.7 review fix: turn the CLI scope flags into a hash-verified
+    ephemeral CompiledScopeManifest so `rhodawk hunt --scope-domain /
+    --scope-exclude` authorizes BOTH phases (recon_engine.sh AND
+    vuln_scanner.sh) without ever weakening _scope_gate.sh or writing
+    anything under $RHODAWK_HOME.
+
+    Case A (base_manifest_path is None): the explicit --scope-domain patterns
+        ARE the authority. auth_mode="cli_flags"; the target must already be
+        in scope (checked HERE via ScopeChecker, so an out-of-scope target or
+        an invalid/dangerous pattern fails closed with 0 spawns).
+    Case B (base_manifest_path set): the compiled manifest stays the sole
+        authority; the extra --scope-exclude patterns are unioned into an
+        ephemeral NARROWED copy — allow_patterns are never widened, and the
+        denylist wins (excluded hosts cannot reach the scanner).
+
+    Returns (CompiledScopeManifest, block_message_or_""). A non-empty block
+    message means the caller must abort (exit 3) BEFORE spawning anything —
+    the same fail-closed contract as _resolve_scope_manifest_for.
+    """
+    try:
+        ScopeChecker, CompiledScopeManifest = _import_scope_types()
+        if base_manifest_path:
+            # Tampered base -> ValueError -> block (never widen / fall back).
+            base = CompiledScopeManifest.load(str(base_manifest_path),
+                                              require_valid_hash=True)
+            manifest = CompiledScopeManifest(
+                program_handle=base.program_handle,
+                program_name=base.program_name,
+                auth_mode=base.auth_mode,
+                sources=list(base.sources) + ["cli:scope-exclude"],
+                # never widened: the CLI flags may only REMOVE targets
+                allow_patterns=list(base.allow_patterns),
+                exclude_patterns=(list(base.exclude_patterns)
+                                  + list(exclude_patterns)),
+                excluded_classes=list(base.excluded_classes),
+                mandatory_headers=dict(base.mandatory_headers),
+                max_rps=base.max_rps,
+            )
+        else:
+            manifest = CompiledScopeManifest(
+                program_handle="cli",
+                program_name="CLI --scope-domain authority",
+                auth_mode="cli_flags",
+                sources=["cli:scope-domain"],
+                allow_patterns=list(allow_patterns),
+                exclude_patterns=list(exclude_patterns),
+            )
+        # from_manifest() re-verifies the SHA-256 integrity and parses every
+        # pattern (ScopeError on a dangerous wildcard, e.g. over a public
+        # suffix) — an unusable authority blocks instead of degrading.
+        checker = ScopeChecker.from_manifest(manifest)
+        if base_manifest_path is None and target:
+            if not checker.is_in_scope(target):
+                return None, (f"target '{target}' is outside the --scope-domain "
+                              f"patterns {sorted(manifest.allow_patterns)}")
+        return manifest, ""
+    except Exception as exc:  # noqa: BLE001 — any unusable authority blocks
+        return None, f"invalid scope authority: {exc}"
+
+
+def _save_ephemeral_manifest(manifest_obj) -> "tuple[str, tempfile.TemporaryDirectory]":
+    """Write an ephemeral compiled manifest into a TemporaryDirectory owned by
+    the CALLER (cmd_hunt/cmd_recon clean it up in a finally: block) so a
+    CLI-flag-authorized run never pollutes $RHODAWK_HOME/recon/ or
+    $RHODAWK_HOME/scope/ with unmanaged scope artifacts. The directory must
+    stay alive for as long as the child scanners can still read the manifest
+    file — clean it up only after the last phase finishes."""
+    tmp = tempfile.TemporaryDirectory(prefix="rhodawk-cli-scope-")
+    try:
+        return str(manifest_obj.save(Path(tmp.name) / "compiled_scope.json")), tmp
+    except BaseException:
+        tmp.cleanup()
+        raise
 
 
 def cmd_recon(args):
@@ -878,83 +988,139 @@ def cmd_hunt(args):
     if manifest_block:
         err(f"SCOPE BLOCK: {manifest_block}")
         sys.exit(3)
-    manifest_argv = ["--scope-manifest", manifest_path] if manifest_path else []
 
-    # v2.0.7 §7 (revised after review): quick mode no longer delegates to
-    # tools/hunt.py. The delegation dropped --scope-domain / --scope-exclude /
-    # --no-scope-check / --js-crawl on the floor, ran httpx WITH
-    # -follow-redirects (an in-scope host could 302 the probe out of scope),
-    # skipped AI analysis, and exited 0 even when hunt.py's own scope gate
-    # blocked the run. `--quick` now rides the normal phases below as a plain
-    # argv flag to recon_engine.sh and vuln_scanner.sh — both natively define
-    # quick mode (skip amass, shrink fuzz/dalfox budgets) WITHOUT touching the
-    # scope gates, the redirect policy, or the exit contract.
-    quick_argv = ["--quick"] if getattr(args, "quick", False) else []
+    # v2.0.7 review fix (CLI scope flags -> scanner handoff): the previous
+    # candidate forwarded --scope-domain/--scope-exclude ONLY to
+    # recon_engine.sh, so the hunt ran recon (whose own gate accepts explicit
+    # patterns) and then died at vuln_scanner.sh with exit 3 ("0 probes sent")
+    # — _scope_gate.sh requires a compiled manifest and never saw the flags.
+    # Worse, --scope-exclude never reached the scanner even WITH a compiled
+    # manifest (recon_engine.sh ignores CLI patterns whenever a manifest is
+    # present), so an excluded host could still be probed by Phase 2. The fix
+    # compiles the CLI scope geometry into an EPHEMERAL SHA-256
+    # CompiledScopeManifest (never touching $RHODAWK_HOME) and hands the SAME
+    # authority to both phases, keeping _scope_gate.sh verbatim:
+    #   Case A: --scope-domain, no compiled manifest  -> cli_flags authority
+    #           (target membership validated HERE, before any spawn);
+    #   Case B: compiled manifest + --scope-exclude   -> narrowed ephemeral
+    #           copy (allow_patterns never widened, denylist wins);
+    #   Case C: neither authority nor opt-out         -> unchanged fail-closed
+    #           behavior (recon pre-flight gate blocks, 0 packets, exit 3);
+    #   Case D: --no-scope-check                      -> unchanged explicit
+    #           opt-out (child-env RHODAWK_SCOPE_UNSAFE=1 only, never
+    #           os.environ).
+    no_scope_opt_out = getattr(args, "no_scope_check", False)
+    scope_domain_vals = _cli_pattern_values(getattr(args, "scope_domain", []))
+    scope_exclude_vals = _cli_pattern_values(getattr(args, "scope_exclude", []))
+    ephemeral_scope_dir = None
+    try:
+        if manifest_path and scope_exclude_vals and not no_scope_opt_out:
+            # Case B: narrow the compiled authority with the extra excludes.
+            narrowed, narrow_block = _build_ephemeral_scope_manifest(
+                [], scope_exclude_vals, base_manifest_path=manifest_path)
+            if narrow_block or narrowed is None:
+                err(f"SCOPE BLOCK: {narrow_block}")
+                sys.exit(3)
+            manifest_path, ephemeral_scope_dir = _save_ephemeral_manifest(narrowed)
+        elif (not manifest_path and scope_domain_vals
+              and not no_scope_opt_out):
+            # Case A: the CLI patterns are the authority — validate (and
+            # fail closed) BEFORE recon spawns a single tool.
+            ephemeral, ephemeral_block = _build_ephemeral_scope_manifest(
+                scope_domain_vals, scope_exclude_vals, target=target)
+            if ephemeral_block or ephemeral is None:
+                err(f"SCOPE BLOCK: {ephemeral_block}")
+                sys.exit(3)
+            manifest_path, ephemeral_scope_dir = _save_ephemeral_manifest(ephemeral)
+            info("Scope authority: compiled ephemeral manifest from "
+                 "--scope-domain/--scope-exclude (cli_flags)")
 
-    # Run recon
-    script = TOOLS / "recon_engine.sh"
-    if script.exists():
-        info("Phase 1: Recon...")
-        # B2: scope-enforced mode whenever scoping is active (see cmd_recon).
-        # full_env=True + redaction: vault/platform/LLM secrets never reach
-        # scanner subprocesses (mission fix 4); RECON_OUT_DIR still pinned.
-        child_env = safe_scanner_env({"RECON_OUT_DIR": str(recon_dir)})
-        if manifest_path:
-            child_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path
-        if not getattr(args, "no_scope_check", False):
-            child_env["SCOPE_ENFORCED"] = "1"
-        _rc_success, _rc_output = _run_shell(
-            ["bash", str(script), target, *quick_argv,
-             *_scope_flag_args(args),
-             *manifest_argv, *_js_crawl_args(args)],
-            env=child_env, full_env=True)
-        if "SCOPE BLOCK" in _rc_output:
-            # Live-run fix: never let the hunt continue (the vuln scanner
-            # probes the target itself) once the pre-flight scope gate has
-            # blocked recon — abort with a non-zero exit.
-            err("Hunt blocked by the pre-flight scope gate — aborting")
-            sys.exit(3)
+        manifest_argv = ["--scope-manifest", manifest_path] if manifest_path else []
 
-    # Run vuln scan
-    vuln_script = TOOLS / "vuln_scanner.sh"
-    if vuln_script.exists() and recon_dir.exists():
-        info("Phase 2: Vuln scan...")
-        # Layer 2 hardening: tools/_scope_gate.sh fails closed when no
-        # compiled manifest resolves. An explicit --no-scope-check hunt stays
-        # a seamless authorized local-testing flow by propagating the opt-out
-        # downstream (the gate still prints its visible bypass warning; a
-        # tampered manifest still hard-stops).
-        # B-5: the opt-out travels ONLY in the child env dict — mutating
-        # os.environ here leaked RHODAWK_SCOPE_UNSAFE=1 into every later
-        # subprocess of this same process (post-hunt AI analysis, MCP tools
-        # served from the same interpreter, ...).
-        vuln_env = safe_scanner_env(
-            {"RHODAWK_SCOPE_UNSAFE": "1"}
-            if getattr(args, "no_scope_check", False) else None)
-        if manifest_path:
-            vuln_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path
-        _rc_success, _rc_output = _run_shell(
-            ["bash", str(vuln_script), str(recon_dir), *quick_argv],
-            env=vuln_env, full_env=True)
-        if "SCOPE BLOCK" in _rc_output:
-            # Same fail-closed contract as the recon phase: a vuln scan whose
-            # scope gate blocked must abort the whole hunt with a non-zero
-            # exit — never limp into AI analysis and exit 0 on an unresolved
-            # authority (the v2.0.7 review catch: blocked quick runs used to
-            # report success).
-            err("Hunt blocked by the vuln-scan scope gate — aborting")
-            sys.exit(3)
+        # v2.0.7 §7 (revised after review): quick mode no longer delegates to
+        # tools/hunt.py. The delegation dropped --scope-domain / --scope-exclude /
+        # --no-scope-check / --js-crawl on the floor, ran httpx WITH
+        # -follow-redirects (an in-scope host could 302 the probe out of scope),
+        # skipped AI analysis, and exited 0 even when hunt.py's own scope gate
+        # blocked the run. `--quick` now rides the normal phases below as a plain
+        # argv flag to recon_engine.sh and vuln_scanner.sh — both natively define
+        # quick mode (skip amass, shrink fuzz/dalfox budgets) WITHOUT touching the
+        # scope gates, the redirect policy, or the exit contract.
+        quick_argv = ["--quick"] if getattr(args, "quick", False) else []
 
-    # AI analysis
-    info("Phase 3: AI analysis...")
-    brain = _get_brain()
-    findings_dir = FINDINGS / host
-    if findings_dir.exists():
-        brain.interpret_scan(str(findings_dir))
-    elif recon_dir.exists():
-        brain.analyze_recon(str(recon_dir))
-    else:
-        warn(f"No data for {host} — run recon first")
+        # Run recon
+        script = TOOLS / "recon_engine.sh"
+        if script.exists():
+            info("Phase 1: Recon...")
+            # B2: scope-enforced mode whenever scoping is active (see cmd_recon).
+            # full_env=True + redaction: vault/platform/LLM secrets never reach
+            # scanner subprocesses (mission fix 4); RECON_OUT_DIR still pinned.
+            child_env = safe_scanner_env({"RECON_OUT_DIR": str(recon_dir)})
+            if manifest_path:
+                child_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path
+            if not no_scope_opt_out:
+                child_env["SCOPE_ENFORCED"] = "1"
+            _rc_success, _rc_output = _run_shell(
+                ["bash", str(script), target, *quick_argv,
+                 *_scope_flag_args(args),
+                 *manifest_argv, *_js_crawl_args(args)],
+                env=child_env, full_env=True)
+            if "SCOPE BLOCK" in _rc_output:
+                # Live-run fix: never let the hunt continue (the vuln scanner
+                # probes the target itself) once the pre-flight scope gate has
+                # blocked recon — abort with a non-zero exit.
+                err("Hunt blocked by the pre-flight scope gate — aborting")
+                sys.exit(3)
+
+        # Run vuln scan
+        vuln_script = TOOLS / "vuln_scanner.sh"
+        if vuln_script.exists() and recon_dir.exists():
+            info("Phase 2: Vuln scan...")
+            # Layer 2 hardening: tools/_scope_gate.sh fails closed when no
+            # compiled manifest resolves. An explicit --no-scope-check hunt stays
+            # a seamless authorized local-testing flow by propagating the opt-out
+            # downstream (the gate still prints its visible bypass warning; a
+            # tampered manifest still hard-stops).
+            # B-5: the opt-out travels ONLY in the child env dict — mutating
+            # os.environ here leaked RHODAWK_SCOPE_UNSAFE=1 into every later
+            # subprocess of this same process (post-hunt AI analysis, MCP tools
+            # served from the same interpreter, ...).
+            vuln_env = safe_scanner_env(
+                {"RHODAWK_SCOPE_UNSAFE": "1"} if no_scope_opt_out else None)
+            if manifest_path:
+                # Case A/B: the SAME ephemeral manifest that authorized recon
+                # now authorizes (and narrows) the scanner — excluded hosts
+                # are dropped by rhodawk_scope_gate_filter before the first
+                # probe, exactly like a scope-compiled manifest.
+                vuln_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path
+            _rc_success, _rc_output = _run_shell(
+                ["bash", str(vuln_script), str(recon_dir), *quick_argv],
+                env=vuln_env, full_env=True)
+            if "SCOPE BLOCK" in _rc_output:
+                # Same fail-closed contract as the recon phase: a vuln scan whose
+                # scope gate blocked must abort the whole hunt with a non-zero
+                # exit — never limp into AI analysis and exit 0 on an unresolved
+                # authority (the v2.0.7 review catch: blocked quick runs used to
+                # report success).
+                err("Hunt blocked by the vuln-scan scope gate — aborting")
+                sys.exit(3)
+
+        # AI analysis
+        info("Phase 3: AI analysis...")
+        brain = _get_brain()
+        findings_dir = FINDINGS / host
+        if findings_dir.exists():
+            brain.interpret_scan(str(findings_dir))
+        elif recon_dir.exists():
+            brain.analyze_recon(str(recon_dir))
+        else:
+            warn(f"No data for {host} — run recon first")
+    finally:
+        # Ephemeral cleanup runs on EVERY exit path (blocked runs included):
+        # the CLI-derived manifest is per-run state and must never leak into
+        # $RHODAWK_HOME/recon/ or $RHODAWK_HOME/scope/.
+        if ephemeral_scope_dir is not None:
+            ephemeral_scope_dir.cleanup()
 
 
 def cmd_validate(args):
