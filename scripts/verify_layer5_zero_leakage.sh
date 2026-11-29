@@ -28,6 +28,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 COMPOSE_FILE="${REPO_ROOT}/docker/layer5/docker-compose.yml"
 
+# Exported EARLY on purpose: the inline `python3 - <<'PY'` blocks below read
+# $RECEIPT_REPO_ROOT via os.environ[], so the export must exist BEFORE the
+# first heredoc runs (an export placed afterwards KeyErrors under set -euo).
+export RECEIPT_REPO_ROOT="${REPO_ROOT}"
+
 EXT_IFACE=""
 KEEP=0
 WORKDIR=""
@@ -135,7 +140,6 @@ export RHODAWK_PROXY_PORT="${RHODAWK_PROXY_PORT:-8080}"
 
 PCAP="${WORKDIR}/layer5_egress_capture.pcap"
 RECEIPT="${WORKDIR}/layer5_zero_leakage_receipt.json"
-export RECEIPT_REPO_ROOT="${REPO_ROOT}"
 TCPDUMP_PID=""
 cleanup() {
     if [ -n "${TCPDUMP_PID}" ] && kill -0 "${TCPDUMP_PID}" 2>/dev/null; then

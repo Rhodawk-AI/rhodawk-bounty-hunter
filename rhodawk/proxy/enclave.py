@@ -430,6 +430,47 @@ class EnclaveOrchestrator:
         })
         return env
 
+    # ── compose-failure diagnostics ──────────────────────────────────────
+
+    @staticmethod
+    def _stream_tail(text: str | None, limit: int = 800) -> str:
+        """Stripped, sensibly-truncated tail of a subprocess stream."""
+        cleaned = (text or "").strip()
+        if len(cleaned) <= limit:
+            return cleaned
+        return f"[...truncated...]\n{cleaned[-limit:]}"
+
+    def _up_failure_message(self, session: EnclaveSession,
+                            proc: subprocess.CompletedProcess) -> str:
+        """Actionable message for a failed ``docker compose up``.
+
+        Includes the captured compose stdout/stderr (empty when it was
+        streamed live to the terminal) plus a best-effort tail of the
+        scope-proxy container logs — the real root cause (addon fatal,
+        unreadable manifest, port clash...) is almost always there. Log
+        collection is strictly best-effort: short timeout + broad except so
+        it can NEVER mask the original compose failure.
+        """
+        parts: list = ["docker compose up failed:"]
+        tail = self._stream_tail(f"{proc.stderr or ''}\n{proc.stdout or ''}")
+        if tail:
+            parts.append("-- compose output (tail) --\n" + tail)
+        else:
+            parts.append("(compose output was streamed to the terminal; "
+                         "scope-proxy log tail below)")
+        try:
+            logs = self._compose(session, "logs", "--tail", "40",
+                                 "scope-proxy", capture=True, timeout=15)
+            log_tail = self._stream_tail(
+                f"{logs.stderr or ''}\n{logs.stdout or ''}", limit=1600)
+            if log_tail:
+                parts.append(
+                    "-- scope-proxy log tail (docker compose logs --tail 40 "
+                    "scope-proxy) --\n" + log_tail)
+        except Exception:
+            pass  # diagnostics only — never mask the original failure
+        return "\n".join(parts)
+
     # ── lifecycle ────────────────────────────────────────────────────────
 
     def up(self, manifest_path, policy_path=None, build: bool = False,
@@ -477,8 +518,7 @@ class EnclaveOrchestrator:
         up_args += ["scope-proxy", "rhodawk-runner"]
         proc = self._compose(session, *up_args, capture=quiet)
         if proc.returncode != 0:
-            tail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-800:]
-            raise EnclaveError(f"docker compose up failed:\n{tail}")
+            raise EnclaveError(self._up_failure_message(session, proc))
 
         self._wait_healthy(session, quiet=quiet)
         if not quiet:
