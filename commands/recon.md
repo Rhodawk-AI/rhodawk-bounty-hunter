@@ -45,14 +45,26 @@ rhodawk recon path/to/scope.txt --scope-manifest "${RHODAWK_HOME:-$HOME/.rhodawk
 rhodawk recon target.com --quick
 ```
 
-If the installed CLI is unavailable and the engine script must be invoked directly, resolve the script through the installed package with an interpreter that can actually import it. **`rhodawk` (and everything under `rhodawk/tools/`) is deliberately private to the managed venv — the system `python3` usually cannot import it.** Use the managed-venv interpreter first:
+If the installed CLI is unavailable and the engine script must be invoked directly, resolve the script through the installed package with an interpreter that can **actually import `rhodawk`** — test the import, never trust a Python binary just because it exists. **`rhodawk` (and everything under `rhodawk/tools/`) is deliberately private to the managed venv — and on an offline install the venv may exist WITHOUT the package inside it** (`pip install -e .` failed offline), so `~/.rhodawk/venv/bin/python` being executable proves nothing. Try the managed-venv interpreter, then system `python3`, then the linked `rhodawk` binary itself, then the repo checkout:
 
 ```bash
-RHODAWK_PY="${RHODAWK_HOME:-$HOME/.rhodawk}/venv/bin/python"
-[ -x "$RHODAWK_PY" ] || RHODAWK_PY="python3"   # last resort only
-ENGINE="$($RHODAWK_PY -c 'import pathlib, rhodawk; print(pathlib.Path(rhodawk.__file__).parent / "tools" / "recon_engine.sh")')"
-bash "$ENGINE" target.com --scope-manifest "${RHODAWK_HOME:-$HOME/.rhodawk}/recon/<handle>/scope/compiled_scope.json"
+RECON_SH=""
+for py in "${RHODAWK_HOME:-$HOME/.rhodawk}/venv/bin/python" python3; do
+  if [ -x "$py" ] || command -v "$py" >/dev/null 2>&1; then
+    RECON_SH="$("$py" -c 'import pathlib, rhodawk; print(pathlib.Path(rhodawk.__file__).parent / "tools" / "recon_engine.sh")' 2>/dev/null || true)"
+    [ -f "$RECON_SH" ] && break || RECON_SH=""
+  fi
+done
+if [ -z "$RECON_SH" ] && command -v rhodawk >/dev/null 2>&1; then
+  LINK_TARGET="$(readlink -f "$(command -v rhodawk)" 2>/dev/null || true)"
+  CANDIDATE="$(dirname "$LINK_TARGET")/tools/recon_engine.sh"
+  [ -f "$CANDIDATE" ] && RECON_SH="$CANDIDATE"
+fi
+[ -z "$RECON_SH" ] && [ -f "./rhodawk/tools/recon_engine.sh" ] && RECON_SH="./rhodawk/tools/recon_engine.sh"
+bash "$RECON_SH" target.com --scope-manifest "${RHODAWK_HOME:-$HOME/.rhodawk}/recon/<handle>/scope/compiled_scope.json"
 ```
+
+If `RECON_SH` is still empty, the package is not installed anywhere resolvable — re-run the installer online (`./install.sh --agent claude`) or `pip install -e .` inside the venv. Do not fall back to a bare `python3` that cannot import `rhodawk`; it will either crash with `ModuleNotFoundError` or, worse, run a stale copy of the engine.
 
 The engine auto-detects target type:
 - Path to a readable file → loads it as a host list (one per line, `#` comments OK) and **skips subdomain enumeration entirely**.

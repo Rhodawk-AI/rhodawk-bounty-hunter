@@ -18,10 +18,30 @@ Covers the teardown defects fixed in this release:
    ``vuln_scanner.sh`` — no ``tools/hunt.py`` delegation, no
    ``-follow-redirects`` while scope enforcement is on, scope flags
    preserved, and scope-blocked runs exit 3 (never 0).
-3. ``safe_scanner_env()`` strips GITHUB_TOKEN / GH_TOKEN /
+3. CLI scope-flag handoff (post-``66ca744`` review): ``rhodawk hunt
+   --scope-domain/--scope-exclude`` compiles an EPHEMERAL SHA-256
+   ``CompiledScopeManifest`` (``tempfile.TemporaryDirectory``
+   ``rhodawk-cli-scope-*``, ``finally``-cleaned) and passes it to BOTH
+   phases — Case A (``--scope-domain``, no compiled manifest,
+   ``auth_mode="cli_flags"``, target membership validated pre-spawn),
+   Case B (compiled manifest + ``--scope-exclude`` → narrowed copy,
+   ``allow_patterns`` never widened), Case C (no authority → unchanged
+   fail-closed exit 3), Case D (``--no-scope-check`` → child-env opt-out
+   only). ``vuln_scanner.sh`` drops excluded hosts via its scope filter.
+4. Uninstall ownership (post-``66ca744`` review): fallback symlinks to
+   ``rhodawk/agent.py`` / ``rhodawk/engine.py`` are recognized managed
+   commands; ``uninstall.sh --agent claude`` reclaims the CLI links +
+   marker-guarded venv for Claude-only installs, while an explicit
+   ``--agent standalone`` install (``.standalone-installed`` marker) keeps
+   its links until its own uninstall runs.
+5. ``/recon`` offline fallback: the doc snippet tests ``import rhodawk``
+   before trusting any Python binary and resolves ``recon_engine.sh`` via
+   the linked ``rhodawk`` binary (``readlink -f``) or the repo checkout
+   when the venv exists but the package does not (offline install).
+6. ``safe_scanner_env()`` strips GITHUB_TOKEN / GH_TOKEN /
    AWS_SECRET_ACCESS_KEY while preserving PDCP_API_KEY.
-4. ``install_tools.sh`` installs ``katana``.
-5. ``commands/recon.md`` invokes the installed CLI as primary (never a
+7. ``install_tools.sh`` installs ``katana``.
+8. ``commands/recon.md`` invokes the installed CLI as primary (never a
    repo-relative engine path) and carries zero phantom output-path claims.
 """
 
@@ -30,6 +50,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -44,6 +66,8 @@ SCOPE_CHECKER = RHODAWK_DIR / "tools" / "scope_checker.py"
 SCOPE_GATE = RHODAWK_DIR / "tools" / "_scope_gate.sh"
 VULN_SCANNER = RHODAWK_DIR / "tools" / "vuln_scanner.sh"
 INSTALL_TOOLS = REPO_ROOT / "install_tools.sh"
+INSTALL_SH = REPO_ROOT / "install.sh"
+UNINSTALL_SH = REPO_ROOT / "uninstall.sh"
 RECON_DOC = REPO_ROOT / "commands" / "recon.md"
 
 for _p in (str(RHODAWK_DIR), str(RHODAWK_DIR / "tools")):
@@ -802,12 +826,16 @@ class TestReconDocAccuracy:
 
     def test_location_independent_fallback_present(self):
         text = RECON_DOC.read_text(encoding="utf-8")
-        # The engine must be resolved with an interpreter that can actually
-        # import the package: the managed venv first — system python3 is a
-        # last resort (the package is private to the venv).
+        # The engine fallback must (a) try the managed venv interpreter,
+        # (b) TEST `import rhodawk` instead of trusting an executable binary
+        # (offline installs create the venv WITHOUT the package), and
+        # (c) resolve through the linked rhodawk binary via `readlink -f`.
         assert "${RHODAWK_HOME:-$HOME/.rhodawk}/venv/bin/python" in text
-        assert '[ -x "$RHODAWK_PY" ] || RHODAWK_PY="python3"' in text
-        assert "import pathlib, rhodawk" in text
+        assert 'import pathlib, rhodawk' in text
+        assert 'RECON_SH=""' in text
+        assert 'readlink -f' in text
+        assert '[ -f "$RECON_SH" ] && break || RECON_SH=""' in text
+        assert '[ -f "./rhodawk/tools/recon_engine.sh" ]' in text
 
     def test_no_unguarded_rhodawk_home_examples(self):
         text = RECON_DOC.read_text(encoding="utf-8")
@@ -840,3 +868,580 @@ class TestReconDocAccuracy:
         text = RECON_DOC.read_text(encoding="utf-8")
         for phantom in ("gf", "Arjun", "x8", "Chaos"):
             assert phantom not in text, f"phantom tool reference: {phantom}"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 5. CLI scope flags -> BOTH phases via an ephemeral compiled manifest
+#    (post-66ca744 review: vuln_scanner.sh never saw --scope-domain /
+#    --scope-exclude and exited 3 with "0 probes sent"; the excludes also
+#    never narrowed the scanner when a compiled manifest WAS present)
+# ──────────────────────────────────────────────────────────────────────────────
+
+class TestHuntScopeFlagHandoff:
+    """`rhodawk hunt --scope-domain/--scope-exclude` must authorize recon
+    AND vuln_scanner with the SAME ephemeral SHA-256 CompiledScopeManifest,
+    living in a TemporaryDirectory (rhodawk-cli-scope-*) that is cleaned up
+    on every exit path — $RHODAWK_HOME/recon/ and $RHODAWK_HOME/scope/ must
+    stay untouched."""
+
+    @staticmethod
+    def _args(**kw):
+        base = dict(target=TARGET, quick=False, no_scope_check=False,
+                    scope_manifest="", scope_domain=[], scope_exclude=[],
+                    js_crawl=False, cmd_provider=None, cmd_model=None)
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    @staticmethod
+    def _fake_tools(tmp_path):
+        fake_tools = tmp_path / "fake-tools"
+        fake_tools.mkdir(exist_ok=True)
+        (fake_tools / "recon_engine.sh").write_text("#!/bin/bash\nexit 0\n")
+        (fake_tools / "vuln_scanner.sh").write_text("#!/bin/bash\nexit 0\n")
+        return fake_tools
+
+    def _run_hunt(self, monkeypatch, tmp_path, capsys, *, quick=False, **kw):
+        from rhodawk import engine
+
+        monkeypatch.setattr(engine, "TOOLS", self._fake_tools(tmp_path))
+        monkeypatch.setattr(engine, "RECON", tmp_path / "recon")
+        monkeypatch.setattr(engine, "FINDINGS", tmp_path / "findings")
+        (tmp_path / "recon" / TARGET).mkdir(parents=True, exist_ok=True)
+        home = tmp_path / "home"
+        home.mkdir(exist_ok=True)
+        monkeypatch.setenv("RHODAWK_HOME", str(home))
+        monkeypatch.delenv("RHODAWK_SCOPE_MANIFEST", raising=False)
+        monkeypatch.delenv("RHODAWK_SCOPE_UNSAFE", raising=False)
+
+        kept_manifests = []
+        spawns = []
+
+        def fake_run_shell(cmd, cwd=None, timeout=3600, env=None,
+                           full_env=False):
+            spawns.append({"cmd": list(cmd), "env": dict(env or {})})
+            # The ephemeral manifest lives in a TemporaryDirectory that the
+            # finally: block removes after cmd_hunt returns — snapshot the
+            # file NOW so its content/hash can be asserted afterwards.
+            mf = (env or {}).get("RHODAWK_SCOPE_MANIFEST")
+            if mf and os.path.isfile(mf):
+                keep = tmp_path / f"kept-manifest-{len(kept_manifests)}.json"
+                shutil.copyfile(mf, keep)
+                kept_manifests.append({"path": mf, "snapshot": keep})
+            return True, ""
+
+        monkeypatch.setattr(engine, "_run_shell", fake_run_shell)
+
+        class _FakeBrain:
+            def interpret_scan(self, *a, **k):
+                return None
+
+            def analyze_recon(self, *a, **k):
+                return None
+
+        monkeypatch.setattr(engine, "_get_brain", lambda: _FakeBrain())
+
+        exc = None
+        try:
+            engine.cmd_hunt(self._args(quick=quick, **kw))
+        except SystemExit as _exc:
+            exc = _exc
+        return {"spawns": spawns, "kept": kept_manifests, "exc": exc,
+                "home": home, "out": capsys.readouterr().out}
+
+    def _assert_no_leftover_manifests(self, home):
+        leftovers = [p for p in home.rglob("compiled_scope.json")]
+        assert leftovers == [], \
+            f"CLI scope flags must never write manifests under $RHODAWK_HOME: {leftovers}"
+        home_parts = len(home.parts)
+        leftovers_scope = [p for p in home.rglob("*")
+                           if "scope" in p.parts[home_parts:] and p.is_file()]
+        assert leftovers_scope == []
+
+    def test_scope_domain_authorizes_both_phases_full(self, tmp_path,
+                                                      monkeypatch, capsys):
+        """Case A: --scope-domain with NO compiled manifest — both phases run
+        cleanly on the same ephemeral cli_flags manifest (the pre-fix run died
+        at vuln_scanner.sh with exit 3 / '0 probes sent')."""
+        result = self._run_hunt(
+            monkeypatch, tmp_path, capsys,
+            scope_domain=["*.acme.example", "acme.example"])
+        assert result["exc"] is None, result["out"][-1500:]
+        assert len(result["spawns"]) == 2, "recon + vuln, nothing else"
+        recon_spawn, vuln_spawn = result["spawns"]
+        # the SAME authority reaches both phases
+        mf_recon = recon_spawn["env"]["RHODAWK_SCOPE_MANIFEST"]
+        mf_vuln = vuln_spawn["env"]["RHODAWK_SCOPE_MANIFEST"]
+        assert mf_recon and mf_recon == mf_vuln
+        assert "--scope-manifest" in recon_spawn["cmd"]
+        assert (recon_spawn["cmd"][recon_spawn["cmd"].index("--scope-manifest") + 1]
+                == mf_recon)
+        # scoping is active -> redirect suppression stays ON, no opt-out leak
+        assert recon_spawn["env"]["SCOPE_ENFORCED"] == "1"
+        assert "RHODAWK_SCOPE_UNSAFE" not in recon_spawn["env"]
+        assert "RHODAWK_SCOPE_UNSAFE" not in vuln_spawn["env"]
+        # full mode: no --quick anywhere
+        assert "--quick" not in recon_spawn["cmd"]
+        assert "--quick" not in vuln_spawn["cmd"]
+        # the ephemeral manifest is a hash-valid cli_flags manifest
+        assert len(result["kept"]) >= 1
+        from contracts.scope import CompiledScopeManifest as _MF
+        mf = _MF.load(str(result["kept"][0]["snapshot"]), require_valid_hash=True)
+        assert mf.auth_mode == "cli_flags"
+        assert mf.allow_patterns == ["*.acme.example", "acme.example"]
+        # lives outside $RHODAWK_HOME and is gone after cmd_hunt returns
+        mf_path = Path(result["kept"][0]["path"])
+        assert not mf_path.is_relative_to(result["home"])
+        assert not mf_path.exists(), "ephemeral manifest must be cleaned up"
+        assert "rhodawk-cli-scope-" in str(mf_path)
+        self._assert_no_leftover_manifests(result["home"])
+
+    def test_scope_domain_authorizes_both_phases_quick(self, tmp_path,
+                                                       monkeypatch, capsys):
+        """Case A + --quick: the blocked-quick regression stays dead — quick
+        mode rides the same ephemeral-manifest handoff."""
+        result = self._run_hunt(
+            monkeypatch, tmp_path, capsys, quick=True,
+            scope_domain=["acme.example"])
+        assert result["exc"] is None, result["out"][-1500:]
+        recon_spawn, vuln_spawn = result["spawns"]
+        assert "--quick" in recon_spawn["cmd"]
+        assert "--quick" in vuln_spawn["cmd"]
+        assert recon_spawn["env"]["RHODAWK_SCOPE_MANIFEST"] == \
+            vuln_spawn["env"]["RHODAWK_SCOPE_MANIFEST"]
+        assert recon_spawn["env"]["RHODAWK_SCOPE_MANIFEST"]
+        assert recon_spawn["env"]["SCOPE_ENFORCED"] == "1"
+        self._assert_no_leftover_manifests(result["home"])
+
+    def test_scope_exclude_narrows_compiled_manifest_for_scanner(
+            self, tmp_path, monkeypatch, capsys):
+        """Case B: compiled manifest + --scope-exclude — the scanner receives
+        the NARROWED ephemeral manifest (allow never widened, denylist wins),
+        not the un-narrowed original (the pre-fix scanner ignored the
+        exclusion entirely)."""
+        home = tmp_path / "seeded"
+        primary, _ = save_program(home, "acme")
+        result = self._run_hunt(
+            monkeypatch, tmp_path, capsys,
+            scope_manifest=str(primary),
+            scope_exclude=["excluded.acme.example", "secret.acme.example"])
+        assert result["exc"] is None, result["out"][-1500:]
+        recon_spawn, vuln_spawn = result["spawns"]
+        mf_path = recon_spawn["env"]["RHODAWK_SCOPE_MANIFEST"]
+        assert mf_path == vuln_spawn["env"]["RHODAWK_SCOPE_MANIFEST"]
+        assert mf_path != str(primary), \
+            "the scanner must receive the narrowed manifest, not the original"
+        assert "--scope-manifest" in recon_spawn["cmd"]
+        assert (recon_spawn["cmd"][recon_spawn["cmd"].index("--scope-manifest") + 1]
+                == mf_path)
+        assert len(result["kept"]) >= 1
+        from contracts.scope import CompiledScopeManifest as _MF
+        mf = _MF.load(str(result["kept"][0]["snapshot"]), require_valid_hash=True)
+        assert mf.allow_patterns == sorted(ALLOW), "allow_patterns must never widen"
+        assert mf.exclude_patterns == ["excluded.acme.example",
+                                       "secret.acme.example"]
+        assert mf.program_handle == "acme", "program identity is preserved"
+        assert not Path(mf_path).exists(), "ephemeral manifest must be cleaned up"
+        self._assert_no_leftover_manifests(tmp_path / "home")
+
+    def test_scope_domain_out_of_scope_target_blocks_pre_spawn(
+            self, tmp_path, monkeypatch, capsys):
+        """Case A, out-of-scope target: SCOPE BLOCK + exit 3 with 0 spawns —
+        validated BEFORE recon, never a partial run."""
+        result = self._run_hunt(
+            monkeypatch, tmp_path, capsys,
+            target="evil.example", scope_domain=["acme.example"])
+        assert result["exc"] is not None
+        assert result["exc"].code == 3
+        assert result["spawns"] == [], "a blocked run must spawn nothing"
+        assert "SCOPE BLOCK" in result["out"]
+
+    def test_scope_domain_invalid_pattern_blocks_pre_spawn(
+            self, tmp_path, monkeypatch, capsys):
+        """Case A, dangerous pattern (wildcard over a public suffix):
+        ScopeError -> SCOPE BLOCK + exit 3 with 0 spawns."""
+        result = self._run_hunt(
+            monkeypatch, tmp_path, capsys,
+            scope_domain=["*.com"])
+        assert result["exc"] is not None
+        assert result["exc"].code == 3
+        assert result["spawns"] == []
+        assert "SCOPE BLOCK" in result["out"]
+
+    def test_no_scope_check_opt_out_untouched_by_ephemeral_logic(
+            self, tmp_path, monkeypatch, capsys):
+        """Case D regression: --no-scope-check keeps the exact pre-change
+        contract (child-env RHODAWK_SCOPE_UNSAFE=1, no SCOPE_ENFORCED, no
+        ephemeral manifest, no exit-3 pre-check)."""
+        result = self._run_hunt(monkeypatch, tmp_path, capsys, quick=True,
+                                no_scope_check=True)
+        assert result["exc"] is None
+        recon_spawn, vuln_spawn = result["spawns"]
+        assert "--no-scope-check" in recon_spawn["cmd"]
+        assert "SCOPE_ENFORCED" not in recon_spawn["env"]
+        assert "RHODAWK_SCOPE_MANIFEST" not in recon_spawn["env"]
+        assert vuln_spawn["env"].get("RHODAWK_SCOPE_UNSAFE") == "1"
+        assert "RHODAWK_SCOPE_MANIFEST" not in vuln_spawn["env"]
+
+    # ── real-shell enforcement of the ephemeral authority ──────────────────
+
+    @staticmethod
+    def _recording_httpx(stub_bin, monkeypatch):
+        """Replace the fixture's httpx stub with one that records its argv."""
+        args_file = stub_bin / "httpx_args.txt"
+        stub = stub_bin / "httpx"
+        stub.write_text(
+            "#!/bin/bash\n"
+            'if [[ "$1" == "-version" ]]; then echo "httpx 1.3.5 projectdiscovery"; exit 0; fi\n'
+            "printf '%s\\n' \"$@\" >> \"$HTTPX_ARGS_FILE\"\n"
+            'out=""; list=""\n'
+            'while [[ $# -gt 0 ]]; do case "$1" in -o) out="$2";; -l) list="$2";; esac; shift; done\n'
+            '[[ -n "$out" && -n "$list" ]] || exit 0\n'
+            'while IFS= read -r h; do\n'
+            '  [[ -z "$h" ]] && continue\n'
+            '  echo "$h [200] [Welcome] [nginx] [2048]"\n'
+            'done < "$list" > "$out"\n'
+            "exit 0\n")
+        stub.chmod(0o755)
+        monkeypatch.setenv("HTTPX_ARGS_FILE", str(args_file))
+        return args_file
+
+    @pytest.fixture
+    def stub_bin(self, tmp_path, monkeypatch):
+        stub_bin = tmp_path / "stub-bin"
+        stub_bin.mkdir()
+        _stub(stub_bin, "curl", "exit 7\n")
+        for tool in NOOP_TOOLS:
+            _stub(stub_bin, tool, "exit 0\n")
+        _stub(stub_bin, "subfinder", "exit 0\n")
+        return stub_bin
+
+    def test_ephemeral_manifest_quick_run_never_follows_redirects(
+            self, stub_bin, monkeypatch, tmp_path):
+        """Engine-built ephemeral manifest -> REAL recon_engine.sh --quick:
+        quick engages, the gate accepts the cli_flags manifest, and httpx
+        never receives -follow-redirects (the redirect-suppression carrier
+        SCOPE_ENFORCED=1 stays effective for CLI-flag scope authority)."""
+        from rhodawk import engine
+
+        args_file = self._recording_httpx(stub_bin, monkeypatch)
+        monkeypatch.setenv("SCOPE_ENFORCED", "1")  # engine.py exports this
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("RHODAWK_HOME", str(home))
+        monkeypatch.setenv("HOME", str(tmp_path))
+        # handoff_env-style pinning: the recording httpx stub + stubbed tools
+        monkeypatch.setenv("RHODAWK_NO_BIN_PATH", "1")
+        monkeypatch.setenv("RHODAWK_HTTPX_BIN", str(stub_bin / "httpx"))
+        monkeypatch.setenv("PATH", f"{stub_bin}:{os.environ.get('PATH', '')}")
+        manifest_obj, block = engine._build_ephemeral_scope_manifest(
+            ["*.acme.example", "acme.example"], [], target=TARGET)
+        assert block == "", block
+        manifest_path, tmp_dir = engine._save_ephemeral_manifest(manifest_obj)
+        try:
+            proc = run_engine([TARGET, "--quick", "--scope-manifest",
+                               manifest_path])
+        finally:
+            tmp_dir.cleanup()
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 0, out[-2500:]
+        assert "Mode: Quick" in out, "--quick did not engage QUICK_MODE"
+        recorded = args_file.read_text()
+        assert recorded.strip(), "httpx never ran — probe phase never reached"
+        assert "-follow-redirects" not in recorded.splitlines(), \
+            "scope-enforced quick run must not follow redirects"
+
+    def test_scanner_drops_excluded_host_via_ephemeral_manifest(
+            self, stub_bin, monkeypatch, tmp_path):
+        """Case B end-to-end against the REAL vuln_scanner.sh: the narrowed
+        ephemeral manifest drives rhodawk_scope_gate_filter, so the excluded
+        host is quarantined to .scope_dropped.txt and never scanned."""
+        from rhodawk import engine
+
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("RHODAWK_HOME", str(home))
+        monkeypatch.setenv("HOME", str(tmp_path))
+        primary, _ = save_program(home, "acme")
+        manifest_obj, block = engine._build_ephemeral_scope_manifest(
+            [], ["excluded.acme.example"], base_manifest_path=str(primary))
+        assert block == "", block
+        manifest_path, tmp_dir = engine._save_ephemeral_manifest(manifest_obj)
+        recon = home / "recon" / TARGET
+        (recon / "live").mkdir(parents=True)
+        (recon / "live" / "urls.txt").write_text(
+            f"https://{TARGET}/page\n"
+            "https://excluded.acme.example/admin\n", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("RHODAWK_SCOPE_MANIFEST", "RHODAWK_SCOPE_UNSAFE",
+                            "FINDINGS_OUT_DIR")}
+        env["RHODAWK_HOME"] = str(home)
+        env["HOME"] = str(tmp_path)
+        env["RHODAWK_SCOPE_MANIFEST"] = manifest_path
+        env["PATH"] = f"{stub_bin}:{os.environ.get('PATH', '')}"
+        try:
+            proc = subprocess.run(
+                ["bash", str(VULN_SCANNER), str(recon)],
+                env=env, capture_output=True, text=True, timeout=300,
+                cwd=str(REPO_ROOT))
+        finally:
+            tmp_dir.cleanup()
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 0, out[-2500:]
+        assert "compiled manifest verified" in out
+        dropped = home / "findings" / TARGET / ".scope_dropped.txt"
+        assert dropped.is_file(), "the excluded host must be quarantined"
+        assert "excluded.acme.example" in dropped.read_text(encoding="utf-8")
+        ordered = home / "findings" / TARGET / "ordered_scan_targets.txt"
+        ordered_text = ordered.read_text(encoding="utf-8")
+        assert "excluded.acme.example" not in ordered_text, \
+            "the excluded host must never reach the scan set"
+        assert TARGET in ordered_text, "the in-scope host must survive filtering"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 6. Uninstall ownership: rhodawk/agent.py fallback links + standalone marker
+#    (post-66ca744 review: uninstall.sh left rhodawk-agent -> rhodawk/agent.py
+#    orphaned, and uninstall --agent claude left BOTH CLI links behind)
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _run_sh(script: Path, args, env, stdin=subprocess.DEVNULL):
+    return subprocess.run(["bash", str(script), *args], cwd=str(REPO_ROOT),
+                          env=env, stdin=stdin, capture_output=True,
+                          text=True, timeout=600)
+
+
+def _rtw_stub(tmp_path: Path) -> str:
+    rtw = tmp_path / "rtw"
+    rtw.mkdir(exist_ok=True)
+    stub = rtw / "reconftw.sh"
+    stub.write_text("#!/bin/bash\nexit 0\n")
+    stub.chmod(0o755)
+    return str(rtw)
+
+
+def _install_env(tmp_path: Path) -> dict:
+    """Isolated install.sh harness: tmp HOME + RHODAWK_HOME + RHODAWK_BIN_DIR,
+    RHODAWK_SKIP_DEPS=1 (offline fallback mode — no venv, raw repo symlinks),
+    and a reconftw.sh stub so the post-dispatch block never clones."""
+    home = tmp_path / "home"
+    (home / ".rhodawk").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "bin").mkdir(exist_ok=True)
+    return {**os.environ,
+            "HOME": str(home),
+            "RHODAWK_HOME": str(home / ".rhodawk"),
+            "RHODAWK_BIN_DIR": str(tmp_path / "bin"),
+            "RTW_HOME": _rtw_stub(tmp_path),
+            "RHODAWK_SKIP_DEPS": "1"}
+
+
+class TestUninstallCliLinkOwnership:
+    """is_managed_bughunter() must recognize the offline fallback symlinks
+    (rhodawk -> rhodawk/engine.py AND rhodawk-agent -> rhodawk/agent.py), and
+    uninstall --agent claude must reclaim the CLI links + marker-guarded venv
+    when no standalone install owns them."""
+
+    def _bin(self, tmp_path):
+        return tmp_path / "bin"
+
+    def test_agent_py_fallback_link_removed_by_standalone_uninstall(
+            self, tmp_path):
+        """The exact reported defect: even
+        `uninstall.sh --agent standalone --yes` left
+        rhodawk-agent -> .../rhodawk/agent.py orphaned on disk."""
+        env = _install_env(tmp_path)
+        bin_dir = self._bin(tmp_path)
+        engine_py = RHODAWK_DIR / "engine.py"
+        agent_py = RHODAWK_DIR / "agent.py"
+        os.symlink(str(engine_py), str(bin_dir / "rhodawk"))
+        os.symlink(str(agent_py), str(bin_dir / "rhodawk-agent"))
+        assert (bin_dir / "rhodawk-agent").is_symlink()
+
+        proc = _run_sh(UNINSTALL_SH, ["--agent", "standalone", "--yes"], env)
+        assert proc.returncode == 0, proc.stderr[-800:]
+        assert not (bin_dir / "rhodawk-agent").is_symlink(), \
+            "rhodawk-agent -> rhodawk/agent.py must be recognized and removed"
+        assert not (bin_dir / "rhodawk").is_symlink()
+        assert "Removed standalone command" in proc.stdout
+        # an unrelated command must still be preserved
+        os.symlink(str(tmp_path / "unrelated"), str(bin_dir / "rhodawk-agent"))
+        proc2 = _run_sh(UNINSTALL_SH, ["--agent", "standalone", "--yes"], env)
+        assert proc2.returncode == 0
+        assert (bin_dir / "rhodawk-agent").is_symlink(), \
+            "a non-managed target must never be removed"
+        assert "Preserved unrelated command" in proc2.stdout
+
+    def test_claude_only_install_uninstall_reclaims_both_cli_links(
+            self, tmp_path):
+        """Offline fallback install (--agent claude, broken/skipped venv pip):
+        uninstall --agent claude --yes removes BOTH rhodawk and rhodawk-agent
+        symlinks (including the agent.py fallback target)."""
+        env = _install_env(tmp_path)
+        bin_dir = self._bin(tmp_path)
+        inst = _run_sh(INSTALL_SH, ["--agent", "claude"], env)
+        assert inst.returncode == 0, inst.stdout[-800:] + inst.stderr[-400:]
+        assert (bin_dir / "rhodawk").is_symlink()
+        assert (bin_dir / "rhodawk-agent").is_symlink()
+        link = os.readlink(str(bin_dir / "rhodawk-agent"))
+        assert link.endswith(os.path.join("rhodawk", "agent.py")), link
+        # Claude-only: no standalone marker was written
+        marker = Path(env["RHODAWK_HOME"]) / ".standalone-installed"
+        assert not marker.exists()
+
+        rm = _run_sh(UNINSTALL_SH, ["--agent", "claude", "--yes"], env)
+        assert rm.returncode == 0, rm.stderr[-800:]
+        assert not (bin_dir / "rhodawk").is_symlink(), \
+            "uninstall --agent claude must reclaim the rhodawk link"
+        assert not (bin_dir / "rhodawk-agent").is_symlink(), \
+            "uninstall --agent claude must reclaim the rhodawk-agent link"
+        assert "Removed standalone command" in rm.stdout
+
+    def test_standalone_owns_links_until_its_own_uninstall(self, tmp_path):
+        """install --agent standalone (+ claude): the standalone marker makes
+        `uninstall --agent claude` PRESERVE the links; only the standalone
+        uninstall removes them and the marker."""
+        env = _install_env(tmp_path)
+        bin_dir = self._bin(tmp_path)
+        home_rh = Path(env["RHODAWK_HOME"])
+        marker = home_rh / ".standalone-installed"
+
+        sa = _run_sh(INSTALL_SH, ["--agent", "standalone"], env)
+        assert sa.returncode == 0, sa.stdout[-800:] + sa.stderr[-400:]
+        assert marker.is_file(), \
+            "install --agent standalone must record .standalone-installed"
+        assert (bin_dir / "rhodawk").is_symlink()
+
+        cl = _run_sh(INSTALL_SH, ["--agent", "claude"], env)
+        assert cl.returncode == 0, cl.stdout[-800:] + cl.stderr[-400:]
+        assert (bin_dir / "rhodawk").is_symlink()
+        assert (bin_dir / "rhodawk-agent").is_symlink()
+
+        rm_claude = _run_sh(UNINSTALL_SH, ["--agent", "claude", "--yes"], env)
+        assert rm_claude.returncode == 0, rm_claude.stderr[-800:]
+        assert (bin_dir / "rhodawk").is_symlink(), \
+            "a standalone-owned install must keep its links on claude uninstall"
+        assert (bin_dir / "rhodawk-agent").is_symlink()
+        assert marker.is_file(), "the marker survives a claude uninstall"
+        assert "Preserved rhodawk CLI links" in rm_claude.stdout
+
+        rm_sa = _run_sh(UNINSTALL_SH, ["--agent", "standalone", "--yes"], env)
+        assert rm_sa.returncode == 0, rm_sa.stderr[-800:]
+        assert not (bin_dir / "rhodawk").is_symlink()
+        assert not (bin_dir / "rhodawk-agent").is_symlink()
+        assert not marker.exists(), \
+            "the standalone uninstall must release ownership (remove the marker)"
+
+    def test_claude_uninstall_removes_marker_guarded_venv(self, tmp_path):
+        """Claude-only install with a rhodawk-managed venv: uninstall claude
+        removes the marker-guarded venv too (user data survives)."""
+        env = _install_env(tmp_path)
+        home_rh = Path(env["RHODAWK_HOME"])
+        venv_dir = home_rh / "venv"
+        (venv_dir / "bin").mkdir(parents=True)
+        (venv_dir / ".rhodawk-managed-venv").touch()
+        (venv_dir / "bin" / "python").write_text("#!/bin/sh\nexit 0\n")
+        (venv_dir / "bin" / "python").chmod(0o755)
+        data_file = home_rh / "config.json"
+        data_file.write_text("{}\n", encoding="utf-8")
+
+        rm = _run_sh(UNINSTALL_SH, ["--agent", "claude", "--yes"], env)
+        assert rm.returncode == 0, rm.stderr[-800:]
+        assert not venv_dir.exists(), \
+            "the marker-guarded venv must be removed with the Claude-only install"
+        assert data_file.exists(), "user data must be preserved"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 7. /recon offline fallback snippet — executed, not just documented
+# ──────────────────────────────────────────────────────────────────────────────
+
+class TestReconDocFallbackSnippet:
+    """The offline-install defect: `${RHODAWK_HOME}/venv/bin/python` EXISTS
+    and is executable after an offline install, but `pip install -e .` failed,
+    so it cannot `import rhodawk` — the old snippet trusted the binary and
+    resolved nothing (or a stale engine). The new snippet tests the import and
+    falls back to the linked `rhodawk` binary (readlink -f) and the repo."""
+
+    @staticmethod
+    def _snippet():
+        text = RECON_DOC.read_text(encoding="utf-8")
+        m = re.search(r"```bash\n(RECON_SH=\"\".*?)\n```", text, re.DOTALL)
+        assert m, "RECON_SH fallback snippet missing from commands/recon.md"
+        return m.group(1)
+
+    def _offline_env(self, tmp_path, bin_dir):
+        home = tmp_path / "home"
+        venv_py = home / ".rhodawk" / "venv" / "bin" / "python"
+        venv_py.parent.mkdir(parents=True, exist_ok=True)
+        # exists + executable, but importing rhodawk always fails
+        venv_py.write_text("#!/bin/sh\ncase \"$1 $2\" in *import*) exit 1;; esac\nexit 0\n")
+        venv_py.chmod(0o755)
+        return {"PATH": f"{bin_dir}:/usr/bin:/bin",
+                "HOME": str(home),
+                "RHODAWK_HOME": str(home / ".rhodawk"),
+                "PYTHONNOUSERSITE": "1"}
+
+    def test_resolves_via_linked_rhodawk_when_all_imports_fail(self, tmp_path):
+        """venv python cannot import rhodawk, system python3 cannot either,
+        CWD is /tmp (no repo checkout) — the snippet must still resolve
+        recon_engine.sh through the LINKED rhodawk binary."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        os.symlink(str(RHODAWK_DIR / "engine.py"), str(bin_dir / "rhodawk"))
+        env = self._offline_env(tmp_path, bin_dir)
+        proc = subprocess.run(
+            ["bash", "-c",
+             self._snippet() + '\nprintf "RESOLVED=%s\\n" "$RECON_SH"'],
+            cwd="/tmp", env=env, capture_output=True, text=True, timeout=120)
+        assert proc.returncode == 0, proc.stderr[-800:]
+        resolved = [ln for ln in proc.stdout.splitlines()
+                    if ln.startswith("RESOLVED=")]
+        assert resolved, proc.stdout[-500:]
+        engine_sh = resolved[0].split("=", 1)[1]
+        assert engine_sh == str(RHODAWK_DIR / "tools" / "recon_engine.sh"), \
+            "the snippet must resolve the engine via the linked rhodawk binary"
+        assert Path(engine_sh).is_file()
+
+    def test_venv_python_that_imports_wins_over_the_link_fallback(
+            self, tmp_path):
+        """The managed-venv-first ordering still works: a venv interpreter
+        that CAN import rhodawk resolves the engine before the readlink
+        fallback is ever consulted."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        expected = RHODAWK_DIR / "tools" / "recon_engine.sh"
+        home = tmp_path / "home"
+        venv_py = home / ".rhodawk" / "venv" / "bin" / "python"
+        venv_py.parent.mkdir(parents=True, exist_ok=True)
+        venv_py.write_text(
+            "#!/bin/sh\n"
+            'case "$1" in -c) case "$2" in "import pathlib, rhodawk"*) '
+            f'printf "%s\\n" "{expected}" ;; esac ;; esac\n'
+            "exit 0\n")
+        venv_py.chmod(0o755)
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(home),
+               "RHODAWK_HOME": str(home / ".rhodawk"),
+               "PYTHONNOUSERSITE": "1"}
+        proc = subprocess.run(
+            ["bash", "-c",
+             self._snippet() + '\nprintf "RESOLVED=%s\\n" "$RECON_SH"'],
+            cwd="/tmp", env=env, capture_output=True, text=True, timeout=120)
+        assert proc.returncode == 0, proc.stderr[-800:]
+        resolved = [ln for ln in proc.stdout.splitlines()
+                    if ln.startswith("RESOLVED=")]
+        assert resolved and resolved[0] == f"RESOLVED={expected}", proc.stdout
+
+    def test_snippet_never_trusts_an_unimportable_python(self, tmp_path):
+        """Pin the regression exactly: with the OLD snippet, an executable
+        venv python that cannot import rhodawk yields an EMPTY resolution and
+        the readlink fallback never runs. The new snippet must not produce an
+        empty RECON_SH while a linked rhodawk binary exists."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        os.symlink(str(RHODAWK_DIR / "engine.py"), str(bin_dir / "rhodawk"))
+        env = self._offline_env(tmp_path, bin_dir)
+        proc = subprocess.run(
+            ["bash", "-c",
+             self._snippet() + '\n[ -n "$RECON_SH" ] && printf "NONEMPTY\\n"'],
+            cwd="/tmp", env=env, capture_output=True, text=True, timeout=120)
+        assert "NONEMPTY" in proc.stdout, \
+            "RECON_SH must not stay empty when a linked rhodawk binary exists"

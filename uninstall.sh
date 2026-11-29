@@ -160,6 +160,34 @@ uninstall_claude() {
         remove_files "$agents_src/*.md" "$root/agents" "Claude agent"
     fi
     remove_claude_scope_guard "$root"
+    # v2.0.7 review fix: the default Claude install now links BOTH `rhodawk`
+    # and `rhodawk-agent` (install_cli_commands) — so the Claude uninstall
+    # must reclaim those links too, or every Claude-only user kept orphaned
+    # rhodawk/rhodawk-agent commands on disk (is_managed_bughunter() did not
+    # even recognize the rhodawk-agent -> rhodawk/agent.py fallback symlink).
+    # Ownership rules, in order:
+    #   1. A marker-guarded explicit standalone install owns the links AND the
+    #      managed venv -> leave both; `./uninstall.sh --agent standalone`
+    #      removes them (its dangling-hook warning tests stay intact).
+    #   2. Another Rhodawk harness/MCP config (OpenCode, Codex, Pi,
+    #      Antigravity, shared agents, a surviving mcpServers entry) still
+    #      invokes the CLI -> leave the links, say why.
+    #   3. Otherwise this was a Claude-only install -> remove the managed
+    #      links and the marker-guarded venv (identical guard rails as the
+    #      standalone path: is_managed_bughunter() + .rhodawk-managed-venv).
+    if [ -f "$(standalone_marker_path)" ]; then
+        echo "Preserved rhodawk CLI links: an explicit standalone install owns them."
+        echo "  (remove them with: ./uninstall.sh --agent standalone --yes)"
+        return 0
+    fi
+    if rhodawk_other_harness_needs_cli; then
+        echo "Preserved rhodawk CLI links: another Rhodawk harness/MCP config still references them."
+        return 0
+    fi
+    remove_managed_cli_links
+    # No dangling-hook warning needed here: uninstall_claude just removed the
+    # guard entry + durable hook copy itself (remove_claude_scope_guard).
+    remove_managed_venv_if_ours || true
 }
 
 # Layer 1 polish (audit item 3): the PreToolUse scope guard lives in
@@ -286,23 +314,73 @@ rhodawk_venv_dir() {
     echo "${RHODAWK_HOME:-$HOME/.rhodawk}/venv"
 }
 
+standalone_marker_path() {
+    # v2.0.7 review fix: install.sh --agent standalone records its ownership of
+    # the CLI links + managed venv here (0600), so uninstall_claude can tell a
+    # SHARED installation (keep the links; standalone's own uninstall removes
+    # them) from a Claude-only fallback install (reclaim them).
+    echo "${RHODAWK_HOME:-$HOME/.rhodawk}/.standalone-installed"
+}
+
+# v2.0.7 review fix: true when another installed Rhodawk harness target
+# (OpenCode, Codex, Pi, Antigravity/Gemini, shared agents, an MCP client
+# config) still ships commands/prompts/config that invoke the `rhodawk` CLI —
+# its CLI links must survive even though standalone itself was never
+# explicitly installed. Content-based (a "rhodawk" reference inside the
+# target's config tree), not name-based, so unrelated user files never count.
+rhodawk_other_harness_needs_cli() {
+    local root
+    for root in \
+        "${OPENCODE_CONFIG_DIR:-$HOME/.config/opencode}" \
+        "${CODEX_HOME:-$HOME/.codex}" \
+        "$HOME/.pi/agent" \
+        "${ANTIGRAVITY_CONFIG_DIR:-$HOME/.gemini/config}" \
+        "$HOME/.agents"; do
+        if [ -d "$root" ] && grep -rliq "rhodawk" "$root" 2>/dev/null; then
+            return 0
+        fi
+    done
+    # --agent mcp --client claude merges a rhodawk mcpServers entry into the
+    # Claude settings; a Claude uninstall strips the PreToolUse hook BEFORE
+    # this check runs, so a match here is a real surviving MCP reference.
+    local s="$HOME/.claude/settings.json"
+    if [ -f "$s" ] && grep -qi "rhodawk" "$s" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
 is_managed_bughunter() {
     local path="$1" link realpath_target venv_dir
     venv_dir="$(rhodawk_venv_dir)"
     if [ -L "$path" ]; then
         link="$(readlink "$path")"
-        if [ "$(basename "$link")" = "engine.py" ]; then
-            return 0
-        fi
         # v2.0.5: standalone venv installs symlink to the venv console scripts
         # (.../venv/bin/rhodawk) — ours too, including dangling links whose
         # target already vanished (so check the link string, not just realpath).
         case "$link" in
             "$venv_dir"/*) return 0 ;;
         esac
+        # v2.0.7 review fix: offline fallback installs symlink the RAW repo
+        # files — historically rhodawk -> rhodawk/engine.py, and since the
+        # v2.0.7 Claude CLI-link fix also rhodawk-agent -> rhodawk/agent.py
+        # (which is_managed_bughunter() did NOT recognize, so even
+        # `uninstall.sh --agent standalone --yes` left rhodawk-agent orphaned
+        # on disk). Recognize BOTH entrypoints under the rhodawk/ AND legacy
+        # bughunter/ package dirs. A bare basename match is deliberately NOT
+        # enough for agent.py — an unrelated tool could ship its own agent.py.
+        case "$link" in
+            */rhodawk/engine.py|*/rhodawk/agent.py|\
+*/bughunter/engine.py|*/bughunter/agent.py) return 0 ;;
+        esac
+        # Legacy rule kept for pre-marker installs: any link named engine.py.
+        if [ "$(basename "$link")" = "engine.py" ]; then
+            return 0
+        fi
         realpath_target="$(realpath "$path" 2>/dev/null || echo "")"
         case "$realpath_target" in
-            "$venv_dir"/*) return 0 ;;
+            "$venv_dir"/*|*/rhodawk/engine.py|*/rhodawk/agent.py|\
+*/bughunter/engine.py|*/bughunter/agent.py) return 0 ;;
         esac
         return 1
     elif [ -f "$path" ]; then
@@ -338,7 +416,10 @@ remove_standalone_path() {
     removed=$((removed + 1))
 }
 
-uninstall_standalone() {
+# Shared v2.0.7: remove the managed rhodawk / rhodawk-agent CLI links (same
+# candidate list + is_managed_bughunter() guard as always — an unrelated
+# command is still never touched).
+remove_managed_cli_links() {
     local active candidate
     local -a candidates=()
     if [ -n "${RHODAWK_BIN_DIR:-}" ]; then
@@ -363,31 +444,50 @@ uninstall_standalone() {
         seen_standalone_paths="${seen_standalone_paths:-} $candidate"
         remove_standalone_path "$candidate"
     done
+}
 
-    # ── Standalone venv cleanup (installed by install.sh --agent standalone) ──
-    # Removes ONLY a rhodawk-managed venv (marker-guarded). ~/.rhodawk/.env,
-    # config.json and all recon/findings/report data are never touched here.
+# Shared v2.0.7: remove ONLY a rhodawk-managed venv (marker-guarded).
+# ~/.rhodawk/.env, config.json and all recon/findings/report data survive.
+remove_managed_venv_if_ours() {
     local venv_dir
     venv_dir="$(rhodawk_venv_dir)"
     if [ -f "$venv_dir/.rhodawk-managed-venv" ]; then
         remove_path "$venv_dir" "standalone venv"
         echo "  (user data preserved: ~/.rhodawk/.env, config.json, recon/, findings/, reports/)"
-        # Layer 1 polish (audit item 3): a Claude-plugin install registers the
-        # scope guard with the venv interpreter when the venv exists. Removing
-        # the venv leaves that registered command pointing at a dead
-        # interpreter — warn loudly with both remediation paths instead of
-        # letting the user discover it as a broken hook later.
+        return 0
+    elif [ -d "$venv_dir" ]; then
+        echo "! $venv_dir has no rhodawk-managed marker — left in place"
+    fi
+    return 1
+}
+
+uninstall_standalone() {
+    remove_managed_cli_links
+
+    # v2.0.7 review fix: release this install's ownership of the CLI links +
+    # venv. Standalone uninstall ALWAYS removes them (pre-marker installs
+    # simply have no marker — the removal below is a no-op for those).
+    remove_path "$(standalone_marker_path)" "standalone install marker"
+
+    # ── Standalone venv cleanup (installed by install.sh --agent standalone) ──
+    # Removes ONLY a rhodawk-managed venv (marker-guarded). Layer 1 polish
+    # (audit item 3): a Claude-plugin install registers the scope guard with
+    # the venv interpreter when the venv exists. Removing the venv leaves
+    # that registered command pointing at a dead interpreter — warn loudly
+    # with both remediation paths instead of letting the user discover it as
+    # a broken hook later. The warning only applies when a venv was ACTUALLY
+    # just removed (the helper returns 0 in exactly that case; a missing or
+    # unmarked venv keeps the warning silent).
+    if remove_managed_venv_if_ours; then
         local claude_settings="$HOME/.claude/settings.json"
         if [ -f "$claude_settings" ] \
            && grep -q "hook_scope_guard.py" "$claude_settings" 2>/dev/null \
-           && grep -q "$venv_dir" "$claude_settings" 2>/dev/null; then
+           && grep -q "$(rhodawk_venv_dir)" "$claude_settings" 2>/dev/null; then
             echo "[!] warning: ~/.claude/settings.json registers hook_scope_guard.py"
-            echo "    with the venv interpreter that was just removed ($venv_dir/bin/python)."
+            echo "    with the venv interpreter that was just removed ($(rhodawk_venv_dir)/bin/python)."
             echo "    fix: ./install.sh --agent claude   # re-registers the hook (durable ~/.rhodawk/hooks copy, system python3 if no venv)"
             echo "    or: ./install.sh --agent standalone   # recreates the managed venv"
         fi
-    elif [ -d "$venv_dir" ]; then
-        echo "! $venv_dir has no rhodawk-managed marker — left in place"
     fi
 }
 
