@@ -26,6 +26,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -1207,3 +1208,211 @@ class TestWheelIncludesProxy:
     def test_setuptools_packages_find_covers_rhodawk_proxy(self):
         text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         assert 'include = ["rhodawk*"]' in text
+
+
+# ── 14. Live-Docker runtime hotfix regression gates (v2.1.0) ────────────────
+
+ENTRYPOINT_PROXY = REPO_ROOT / "docker" / "layer5" / "entrypoint-proxy.sh"
+ENTRYPOINT_RUNNER = REPO_ROOT / "docker" / "layer5" / "entrypoint-runner.sh"
+RECEIPT_SCRIPT = REPO_ROOT / "scripts" / "verify_layer5_zero_leakage.sh"
+
+
+class TestDynamicAddonResolution:
+    """Fix 1 — the addon script path is resolved from the INSTALLED package
+    at runtime; no script hardcodes the site-packages layout."""
+
+    @pytest.mark.parametrize("script", [ENTRYPOINT_PROXY, ENTRYPOINT_RUNNER,
+                                        RECEIPT_SCRIPT], ids=lambda p: p.name)
+    def test_no_hardcoded_app_rhodawk_path(self, script):
+        assert script.is_file(), f"missing script: {script}"
+        text = script.read_text(encoding="utf-8")
+        assert "/app/rhodawk" not in text, (
+            f"{script.name} hardcodes the /app site-packages layout — "
+            "resolve installed paths dynamically instead")
+
+    def test_entrypoint_proxy_resolves_addon_dynamically(self):
+        text = ENTRYPOINT_PROXY.read_text(encoding="utf-8")
+        # The addon is resolved from the installed package via Python...
+        assert ("ADDON_PATH=\"$(python3 -c "
+                "'import pathlib, rhodawk.proxy.addon as m; "
+                "print(pathlib.Path(m.__file__).resolve())'") in text
+        # ...fail-closed with an actionable message when resolution fails...
+        assert ("could not resolve rhodawk.proxy.addon script path"
+                in text)
+        assert "exit 3" in text
+        # ...and mitmdump receives the RESOLVED path (never a literal).
+        assert re.search(r"exec\s+mitmdump\s+\\\n\s+-s\s+\"\$\{?ADDON_PATH\}?\"",
+                         text), "mitmdump must receive the resolved ADDON_PATH"
+        assert "/app/rhodawk/proxy/addon.py" not in text
+
+    def test_receipt_script_runs_chaos_suite_via_installed_module(self):
+        text = RECEIPT_SCRIPT.read_text(encoding="utf-8")
+        assert ("python3 -m rhodawk.proxy.chaos_egress_test --mode enclave"
+                in text), "the 100-vector suite must run via the installed " \
+                          "module, never a hardcoded /app path"
+
+    def test_public_ca_exported_before_exec_private_key_never_copied(self):
+        text = ENTRYPOINT_PROXY.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        exec_idx = next(i for i, ln in enumerate(lines)
+                        if ln.lstrip().startswith("exec mitmdump"))
+        # The public-cert export machinery must run BEFORE `exec` (nothing
+        # after exec is ever reached)...
+        cert_export_idx = next(i for i, ln in enumerate(lines)
+                               if "mitmproxy-ca-cert.pem" in ln)
+        assert cert_export_idx < exec_idx
+        # ...the shared copy is 0644...
+        assert "chmod 0644" in text
+        # ...and the PRIVATE CA key (mitmproxy-ca.pem) is never copied out
+        # of ca-priv/ into the shared ca-pub/ directory.
+        assert not re.search(r"cp\s+[^\n]*mitmproxy-ca\.pem", text), \
+            "the private CA key must never leave ca-priv/"
+
+
+class TestReceiptScriptEnvParity:
+    """Fix 2 — EVERY variable read via os.environ in an inline python3 heredoc
+    of verify_layer5_zero_leakage.sh is exported (or passed inline) BEFORE
+    the block runs (live Docker KeyErrors under set -euo otherwise)."""
+
+    ENV_SUBSCRIPT_RE = re.compile(
+        r"os\.environ\[[\"']([A-Za-z_][A-Za-z0-9_]*)[\"']\]")
+    ENV_GET_RE = re.compile(
+        r"os\.environ\.get\(\s*[\"']([A-Za-z_][A-Za-z0-9_]*)[\"']")
+
+    def _env_keys_with_first_use_line(self, lines):
+        uses = []
+        for idx, line in enumerate(lines):
+            for regex in (self.ENV_SUBSCRIPT_RE, self.ENV_GET_RE):
+                for match in regex.finditer(line):
+                    uses.append((match.group(1), idx))
+        return uses
+
+    def test_every_os_environ_key_is_exported_or_passed_inline(self):
+        lines = RECEIPT_SCRIPT.read_text(encoding="utf-8").splitlines()
+        uses = self._env_keys_with_first_use_line(lines)
+        assert uses, "expected inline python blocks reading os.environ"
+        for key, first_use in uses:
+            exported = any(
+                "export" in line and re.search(rf"\b{re.escape(key)}\b", line)
+                for line in lines[:first_use])
+            inline = any(
+                re.search(rf"\b{re.escape(key)}=.*\bpython3\b", line)
+                for line in lines[:first_use])
+            assert exported or inline, (
+                f"{key!r} is read via os.environ at line {first_use + 1} but "
+                "is never exported or passed inline to python3 before that "
+                "line — live runs KeyError under set -euo pipefail")
+
+    def test_receipt_repo_root_exported_before_first_python_block(self):
+        lines = RECEIPT_SCRIPT.read_text(encoding="utf-8").splitlines()
+        export_idx = next(i for i, ln in enumerate(lines)
+                          if re.match(r"\s*export\s+RECEIPT_REPO_ROOT=", ln))
+        first_py_idx = next(i for i, ln in enumerate(lines)
+                            if ln.lstrip().startswith("python3"))
+        assert export_idx < first_py_idx, (
+            "RECEIPT_REPO_ROOT must be exported before the first inline "
+            "python3 heredoc (the KeyError regression this file guards)")
+
+    def test_receipt_script_is_valid_bash_with_strict_mode(self):
+        text = RECEIPT_SCRIPT.read_text(encoding="utf-8")
+        assert "set -euo pipefail" in text
+        proc = subprocess.run(["bash", "-n", str(RECEIPT_SCRIPT)],
+                              capture_output=True, text=True, timeout=60)
+        assert proc.returncode == 0, proc.stderr[-800:]
+
+
+class TestUpFailureDiagnostics:
+    """Fix 3 — a failed `docker compose up` raises EnclaveError carrying the
+    compose output AND a best-effort `docker compose logs --tail 40
+    scope-proxy` tail; log-fetch failures never mask the original error."""
+
+    LOG_LINE = ("[-] scope-proxy fatal: manifest integrity check failed: "
+                "staged scope authority hash mismatch")
+
+    def _fake_run(self, calls, *, up_rc=1, up_stdout="", up_stderr="",
+                  logs_exc=None):
+        def fake_run(cmd, **kwargs):
+            argv = list(cmd)
+            calls.append((argv, dict(kwargs)))
+            if argv[:2] == ["docker", "info"]:
+                return subprocess.CompletedProcess(argv, 0,
+                                                   stdout="27.0.0", stderr="")
+            if "up" in argv:
+                return subprocess.CompletedProcess(argv, up_rc,
+                                                   stdout=up_stdout,
+                                                   stderr=up_stderr)
+            if "logs" in argv:
+                if logs_exc is not None:
+                    raise logs_exc
+                return subprocess.CompletedProcess(argv, 0,
+                                                   stdout=self.LOG_LINE,
+                                                   stderr="")
+            raise AssertionError(f"unexpected subprocess call: {argv}")
+        return fake_run
+
+    def _raise_up(self, monkeypatch, tmp_path, fake_run, **up_kwargs):
+        import shutil  # noqa: PLC0415
+        from proxy.enclave import EnclaveOrchestrator
+        # Hermetic: never require a real docker binary for these tests.
+        monkeypatch.setattr(shutil, "which",
+                            lambda name: "/usr/bin/docker"
+                            if name == "docker" else None)
+        monkeypatch.setattr("proxy.enclave.subprocess.run", fake_run)
+        manifest = _write_manifest(tmp_path)
+        orch = EnclaveOrchestrator(home=tmp_path / "home")
+        with pytest.raises(EnclaveError) as excinfo:
+            orch.up(str(manifest), **up_kwargs)
+        return str(excinfo.value)
+
+    def test_up_failure_includes_compose_output_and_scope_proxy_logs(
+            self, tmp_path, monkeypatch):
+        calls = []
+        fake = self._fake_run(
+            calls,
+            up_stderr="validating docker-compose.yml: subnet conflict",
+            up_stdout=" Network rhodawk-layer5_acme Creating")
+        msg = self._raise_up(monkeypatch, tmp_path, fake, build=True,
+                             quiet=True)
+        assert "docker compose up failed" in msg
+        assert "subnet conflict" in msg          # captured compose output
+        assert self.LOG_LINE in msg              # scope-proxy container logs
+        argv, kwargs = next((a, k) for a, k in calls if "logs" in a)
+        idx = argv.index("logs")
+        assert argv[idx + 1:] == ["--tail", "40", "scope-proxy"]
+        assert kwargs.get("timeout", 900) <= 60  # short: never masks up()
+
+    def test_up_failure_with_streamed_output_still_surfaces_logs(
+            self, tmp_path, monkeypatch):
+        # The live-Docker bug: quiet=False streams compose output (stdout/
+        # stderr are None) and the old code raised a BLANK "docker compose
+        # up failed:" detail. The scope-proxy log tail must still appear.
+        calls = []
+        fake = self._fake_run(calls, up_stdout=None, up_stderr=None)
+        msg = self._raise_up(monkeypatch, tmp_path, fake, build=False)
+        assert "docker compose up failed" in msg
+        assert self.LOG_LINE in msg
+        assert msg.strip() != "docker compose up failed:"
+        assert any("logs" in argv for argv, _ in calls)
+
+    def test_up_failure_still_raises_when_log_fetch_itself_fails(
+            self, tmp_path, monkeypatch):
+        calls = []
+        boom = subprocess.TimeoutExpired(cmd=["docker", "compose"],
+                                         timeout=15)
+        fake = self._fake_run(calls, up_stderr="compose boom",
+                              logs_exc=boom)
+        msg = self._raise_up(monkeypatch, tmp_path, fake, build=True,
+                             quiet=True)
+        assert "docker compose up failed" in msg
+        assert "compose boom" in msg             # original failure intact
+        assert self.LOG_LINE not in msg          # no partial log data
+        assert any("logs" in argv for argv, _ in calls), \
+            "the best-effort log fetch was not attempted"
+
+    def test_stream_tail_truncates_huge_output(self):
+        from proxy.enclave import EnclaveOrchestrator
+        huge = "x" * 5000
+        tail = EnclaveOrchestrator._stream_tail(huge, limit=800)
+        assert len(tail) < 1000 and tail.endswith("x" * 50)
+        assert EnclaveOrchestrator._stream_tail(None) == ""
+        assert EnclaveOrchestrator._stream_tail("  \n  ") == ""

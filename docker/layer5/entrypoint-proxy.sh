@@ -30,6 +30,17 @@ if ! ( : > "${CA_DIR}/.pep-write-probe" ) 2>/dev/null; then
 fi
 rm -f "${CA_DIR}/.pep-write-probe"
 
+# Resolve the scope-enforcement addon from the INSTALLED package at runtime.
+# Dockerfile.proxy pip-installs rhodawk into site-packages (and removes its
+# build staging dir), so a hardcoded path would point at a file that does
+# not exist in the image. `|| true` keeps the friendly fatal below reachable
+# under set -e when the import itself fails.
+ADDON_PATH="$(python3 -c 'import pathlib, rhodawk.proxy.addon as m; print(pathlib.Path(m.__file__).resolve())' || true)"
+if [ -z "${ADDON_PATH}" ] || [ ! -f "${ADDON_PATH}" ]; then
+    echo "[-] scope-proxy fatal: could not resolve rhodawk.proxy.addon script path" >&2
+    exit 3
+fi
+
 # Wait (bounded) for the addon's BOOT audit entry, i.e. for mitmdump to be
 # up; then keep exporting the public cert as it (re)appears.
 (
@@ -52,7 +63,7 @@ rm -f "${CA_DIR}/.pep-write-probe"
 ) &
 
 exec mitmdump \
-    -s /app/rhodawk/proxy/addon.py \
+    -s "${ADDON_PATH}" \
     --listen-host "${LISTEN_HOST}" \
     --listen-port "${LISTEN_PORT}" \
     --set "confdir=${CA_DIR}" \
