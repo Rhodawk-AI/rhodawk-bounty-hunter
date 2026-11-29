@@ -178,7 +178,7 @@ def test_b2_server_version_resolves_in_plain_clone():
     assert proc.returncode == 0, proc.stderr[-400:]
     data = json.loads(proc.stdout)
     assert data["repo_ok"], "_REPO must point at the repository root (B-2)"
-    assert data["v"] == "2.0.7", f"B-2: stale version {data['v']!r} on plain clone"
+    assert data["v"] == "2.0.8", f"B-2: stale version {data['v']!r} on plain clone"
     # the sibling package marker must not hardcode a version assignment —
     # it used to drift to a stale "0.1.0" while the package moved to 2.0.x
     init_src = (MCP_DIR / "__init__.py").read_text(encoding="utf-8")

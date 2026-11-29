@@ -231,6 +231,47 @@ EXTRA_DEV_CLOUD_SECRET_VARS = (
     "NPM_TOKEN", "PYPI_API_TOKEN", "TWINE_PASSWORD",
 )
 
+# v2.0.8 final audit sweep (REALITY_CHECK_AUDIT.md §3.1): the explicit sets
+# above can never cover secret env vars an operator exports that the vault
+# does not know about (STRIPE_API_KEY, GITLAB_TOKEN, DB_PASSWORD,
+# UNLISTED_CORP_SECRET, ...). Any variable whose NAME carries a secret-like
+# suffix is therefore stripped by case-insensitive pattern too, closing the
+# unlisted-secret gap without enumerating every vendor's spelling. Bare exact
+# forms (TOKEN, PASSWORD, SECRET, ...) are stripped as well. OS/toolchain and
+# runtime vars (PATH, HOME, LANG, TMPDIR, HTTP_PROXY, HTTPS_PROXY, NO_PROXY,
+# RHODAWK_HOME, RHODAWK_SCOPE_MANIFEST, RHODAWK_CREDENTIALS_FILE,
+# RHODAWK_RATE_LIMIT, ...) never carry these suffixes and pass through
+# untouched, and the documented allowlist below is exempt by construction.
+SECRET_LIKE_SUFFIXES = (
+    "_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASSWD", "_PAT",
+    "_PRIVATE_KEY", "_ACCESS_KEY", "_CREDENTIAL", "_CREDENTIALS",
+    "_AUTH_TOKEN", "_CLIENT_SECRET",
+)
+
+# Names/prefixes the pattern-based strip must NEVER touch: the recon-provider
+# inputs (subfinder/chaos consume them at runtime) and the operator auth
+# session wiring that exists precisely to be plumbed into scanners.
+_SECRET_PATTERN_ALLOWLIST_EXACT = tuple(RECON_PROVIDER_KEYS)
+_SECRET_PATTERN_ALLOWLIST_PREFIXES = ("RHODAWK_AUTH_", "BBHUNT_AUTH_")
+
+
+def _matches_secret_pattern(name: str) -> bool:
+    """True when an env var NAME looks like an unlisted secret.
+
+    Case-insensitive suffix match over SECRET_LIKE_SUFFIXES (so GITHUB_TOKEN,
+    github_token and GitLab_Token are all caught), plus the bare exact forms
+    without the leading underscore (TOKEN, PASSWORD, ...). The documented
+    allowlist (recon providers, RHODAWK_AUTH_* / BBHUNT_AUTH_*) is never
+    treated as a pattern secret."""
+    upper = name.upper()
+    if upper.startswith(_SECRET_PATTERN_ALLOWLIST_PREFIXES):
+        return False
+    if upper in _SECRET_PATTERN_ALLOWLIST_EXACT:
+        return False
+    if upper.endswith(SECRET_LIKE_SUFFIXES):
+        return True
+    return upper in {suffix[1:] for suffix in SECRET_LIKE_SUFFIXES}
+
 
 def secret_env_vars_to_strip() -> tuple:
     """Vault secret vars minus the recon-provider allowlist, plus the
@@ -247,11 +288,15 @@ def secret_env_vars_to_strip() -> tuple:
 def redact_env_for_scanners(env: dict) -> dict:
     """Return a copy of `env` safe to hand to a scanner subprocess.
 
-    Vault/platform/LLM secrets are removed; everything else (PATH, scope
-    wiring, auth session, recon-provider keys) passes through unchanged.
-    The input dict is never mutated."""
+    Vault/platform/LLM secrets are removed — both the explicit secret-name
+    sets and, since v2.0.8, ANY unlisted name carrying a secret-like suffix
+    (_API_KEY, _TOKEN, _SECRET, _PASSWORD, ..., case-insensitive — see
+    SECRET_LIKE_SUFFIXES) — while everything else (PATH, scope wiring, auth
+    session, recon-provider keys) passes through unchanged. The input dict is
+    never mutated."""
     strip = set(secret_env_vars_to_strip())
-    return {k: v for k, v in env.items() if k not in strip}
+    return {k: v for k, v in env.items()
+            if k not in strip and not _matches_secret_pattern(k)}
 
 
 def safe_scanner_env(extra: dict[str, str] | None = None) -> dict[str, str]:
