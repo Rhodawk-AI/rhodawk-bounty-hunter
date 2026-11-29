@@ -302,10 +302,14 @@ few caveats are structural.
   the backstop. Never submit without reading the evidence yourself.
 - **Secret stripping is allowlist-shaped, not absolute.** The main scanner
   spawns (`rhodawk recon` / `rhodawk hunt` children) run through
-  `safe_scanner_env()`, which strips known vault, LLM, VCS and cloud tokens
-  (GitHub/AWS/npm/PyPI credentials included); the exploit-exec path runs with a
-  stricter env allowlist. Tools you launch yourself outside those entrypoints
-  still see your full interactive environment.
+  `safe_scanner_env()`, which strips both the named vault, LLM, VCS and cloud
+  token sets (GitHub/AWS/npm/PyPI credentials included) AND any unlisted
+  secret-suffixed variable name (`*_API_KEY`, `*_TOKEN`, `*_SECRET`,
+  `*_PASSWORD`, ..., case-insensitive); the recon-provider keys
+  (`PDCP_API_KEY`, `CHAOS_API_KEY`) and the `RHODAWK_AUTH_*` session wiring
+  stay intact. The exploit-exec path runs with a stricter env allowlist.
+  Tools you launch yourself outside those entrypoints still see your full
+  interactive environment.
 - **Platform coverage:** scope compilation is HackerOne-only today;
   Bugcrowd/Intigriti/YesWeHack are vault-only. No official Docker image.
 - **Benchmarks are environment-specific** (5 authorized vulnweb/scanme domains,

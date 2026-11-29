@@ -3,6 +3,68 @@
 All notable changes to RhodawkAI Bounty Hunter are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [2.0.8] — 2026-11-29
+
+Closes the final three live-audit defects (§3.1–§3.3). No fail-closed security
+gate is weakened; `contracts/scope.py` schema fields and `.github/workflows/*`
+are untouched.
+
+### Fixed
+
+- **Every `hunt.py` spawn hands its child a redacted env (§3.1)**: `run_cmd()`
+  gained an optional `env=` parameter defaulting to `safe_scanner_env()`
+  (caller-supplied `env` is honored verbatim), and `run_zero_day_fuzzer()`
+  passes `env=safe_scanner_env()` to `subprocess.Popen` — the wordlist
+  downloader, `target_selector.py`, `lead_board`, the injection-hunt runner,
+  the WAF analyzer and the zero-day fuzzer previously inherited the FULL
+  `os.environ`. An audit of all remaining `subprocess.Popen`/`subprocess.run`
+  sites in `hunt.py`, `engine.py`, the MCP `adapters.py` and
+  `rtw_adapter.py` confirmed every other spawn already routes through the
+  shared redacted builder.
+- **Unlisted-secret stripping is pattern-based (§3.1)**:
+  `redact_env_for_scanners()` now strips ANY env var whose name carries a
+  secret-like suffix (`_API_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD`, `_PASSWD`,
+  `_PAT`, `_PRIVATE_KEY`, `_ACCESS_KEY`, `_CREDENTIAL`, `_CREDENTIALS`,
+  `_AUTH_TOKEN`, `_CLIENT_SECRET` — case-insensitive, plus the bare exact
+  forms) on top of the explicit vault/LLM/dev sets, so unlisted operator
+  secrets (`STRIPE_API_KEY`, `GITLAB_TOKEN`, `DB_PASSWORD`,
+  `UNLISTED_CORP_SECRET`, ...) can no longer ride into scanner subprocesses.
+  The documented allowlist stays intact: `PDCP_API_KEY`, `CHAOS_API_KEY`,
+  `RHODAWK_AUTH_*` / `BBHUNT_AUTH_*`, and all OS/toolchain/proxy/runtime
+  vars (`PATH`, `HOME`, `LANG`, `TMPDIR`, `HTTP(S)_PROXY`, `NO_PROXY`,
+  `RHODAWK_HOME`, `RHODAWK_SCOPE_MANIFEST`, `RHODAWK_CREDENTIALS_FILE`,
+  `RHODAWK_RATE_LIMIT`, ...).
+- **Last shell-interpolated `python3 -c` sink removed (§3.2)**: the crt.sh
+  parser in `recon_engine.sh` runs as a single-quoted `python3 -c '...'` with
+  the target passed via `sys.argv[1]` — `$TARGET` is never interpolated into
+  the Python source, closing the quote-breaking/command-substitution vector
+  under `--no-scope-check` / `RHODAWK_SCOPE_UNSAFE=1`. A tracked-`*.sh` sweep
+  (`git grep -nE 'python3? +-c' -- '*.sh'`) confirms zero double-quoted
+  `python3 -c` sites interpolate shell variables anywhere under
+  `rhodawk/tools/` or `scripts/`.
+- **Hook mirror-manifest auto-match parity (§3.3)**: `hook_scope_guard.py`'s
+  data-home auto-match now discovers BOTH
+  `${RHODAWK_HOME}/recon/*/scope/compiled_scope.json` AND
+  `${RHODAWK_HOME}/scope/*_compiled_scope.json` (mirroring
+  `scope_checker.resolve_scope_manifest()`), so a manifest compiled with a
+  custom `--output` that leaves only the `scope/` mirror no longer makes
+  `rhodawk recon` succeed while the `PreToolUse` hook blocks. Identical
+  copies deduplicate by `manifest_sha256` with the primary `recon/<handle>/`
+  copy preferred over its mirror; multi-manifest sets disambiguate by unique
+  hash-verified target membership; tampered-only candidates and genuine
+  ambiguity still fail closed with `exit 2`. `Path.cwd()` remains untrusted
+  outside `$RHODAWK_HOME` (B-4 invariant unchanged).
+
+### Tests
+
+- New `tests/test_v208_audit_sweep.py` covers all three fixes at runtime:
+  injected secrets never reach `run_cmd()`/`run_zero_day_fuzzer()` children,
+  pattern stripping preserves the allowlist, the crt.sh parser survives a
+  quote/command-substitution target with zero command execution plus a
+  static no-interpolation sweep over every tracked `.sh`, and the
+  mirror-only hook path allows in-scope targets while tampered-only and
+  ambiguous mirror sets still block.
+
 ## [2.0.7] — 2026-11-29
 
 Fixes the scope-compile → recon → vuln-scanner manifest handoff (P0) plus the

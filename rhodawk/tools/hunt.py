@@ -317,7 +317,7 @@ def log(level, msg):
     print(f"{colors.get(level, '')}{BOLD}[{symbols.get(level, '*')}]{NC} {msg}")
 
 
-def run_cmd(cmd, cwd=None, timeout=600):
+def run_cmd(cmd, cwd=None, timeout=600, env=None):
     """Run a command and return (success, output).
 
     `cmd` should be an argv LIST (executed with shell=False) whenever any part
@@ -326,16 +326,26 @@ def run_cmd(cmd, cwd=None, timeout=600):
     `command -v` with fully hardcoded arguments; never pass interpolated
     untrusted input as a string.
 
+    `env` defaults to safe_scanner_env() (v2.0.8 audit sweep §3.1: this spawn
+    used to inherit the FULL os.environ — GITHUB_TOKEN, H1_API_TOKEN and any
+    other operator secret reached the wordlist downloader, target_selector,
+    lead_board, the injection-hunt runner and the WAF analyzer). An explicit
+    caller-supplied `env` dict is honored verbatim, matching the existing
+    redaction contract (the caller owns full replacement, as in engine.py's
+    full_env=True path).
+
     Uses process groups (os.setsid) so that on timeout the entire child tree
     is killed via os.killpg, preventing orphan processes from accumulating
     during long-running hunts.
     """
     use_shell = isinstance(cmd, str)
     proc = None
+    if env is None:
+        env = safe_scanner_env()
     try:
         proc = subprocess.Popen(
             cmd, shell=use_shell, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, cwd=cwd, start_new_session=True,
+            text=True, cwd=cwd, env=env, start_new_session=True,
         )
         stdout, _ = proc.communicate(timeout=timeout)
         return proc.returncode == 0, stdout or ""
@@ -960,8 +970,14 @@ def run_zero_day_fuzzer(domain, deep=False):
     if deep:
         cmd.append("--deep")
 
+    # v2.0.8 audit sweep §3.1: this spawn inherited the FULL os.environ — the
+    # fuzzer subprocess (which resolves RHODAWK_SCOPE_MANIFEST /
+    # RHODAWK_RATE_LIMIT itself) now gets the same redacted child env as every
+    # other scanner spawn; scope wiring survives redaction, vault/platform/
+    # LLM/dev secrets do not.
     try:
         proc = subprocess.Popen(cmd, shell=False, cwd=BASE_DIR,
+                                env=safe_scanner_env(),
                                 start_new_session=True)
         proc.wait(timeout=900)
         return proc.returncode == 0
