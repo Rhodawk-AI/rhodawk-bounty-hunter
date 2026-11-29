@@ -235,12 +235,15 @@ class TestScopeAggregatorCachePath:
     def test_repo_wide_zero_bbhunt_cache_references(self):
         """No tracked file may still point users at the retired path.
         CHANGELOG.md is excluded: documenting the retirement of the old
-        location is exactly what a changelog is for."""
+        location is exactly what a changelog is for. This test file is
+        excluded too: the grep pattern itself lives here, so once the
+        file is tracked git grep matches it."""
         proc = subprocess.run(
             ["git", "grep", "-F", "-l", "--", ".cache/bbhunt"],
             cwd=str(REPO), capture_output=True, text=True, timeout=60)
+        allowed = {"CHANGELOG.md", "tests/test_v206_blind_audit_fixes.py"}
         hits = [ln for ln in proc.stdout.splitlines() if ln.strip()
-                and ln != "CHANGELOG.md"]
+                and ln not in allowed]
         assert not hits, f"retired .cache/bbhunt path still referenced by: {hits}"
 
 
