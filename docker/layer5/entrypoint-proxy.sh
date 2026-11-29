@@ -17,6 +17,19 @@ export RHODAWK_PROXY_PORT="${LISTEN_PORT}"
 
 mkdir -p "${CA_DIR}" "${CA_PUB_DIR}"
 
+# Fail fast with an actionable message when the bind-mounted confdir is not
+# writable by the (deliberately non-root) container user — otherwise mitmdump
+# dies with bare PermissionError tracebacks on config.yaml / mitmproxy-ca.pem.
+if ! ( : > "${CA_DIR}/.pep-write-probe" ) 2>/dev/null; then
+    echo "[pep] FATAL: confdir ${CA_DIR} is NOT writable by uid=$(id -u) " \
+         "gid=$(id -g) — the host-side bind-mount source must be chowned to " \
+         "the container user (enclave.py does this automatically; for manual " \
+         "docker compose runs see RHODAWK_PROXY_USER in .env.example). " \
+         "Refusing to start (fail-closed)." >&2
+    exit 1
+fi
+rm -f "${CA_DIR}/.pep-write-probe"
+
 # Wait (bounded) for the addon's BOOT audit entry, i.e. for mitmdump to be
 # up; then keep exporting the public cert as it (re)appears.
 (
@@ -43,4 +56,5 @@ exec mitmdump \
     --listen-host "${LISTEN_HOST}" \
     --listen-port "${LISTEN_PORT}" \
     --set "confdir=${CA_DIR}" \
+    --set command_history=false \
     --set block_global=false

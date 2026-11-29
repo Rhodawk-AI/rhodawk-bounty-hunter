@@ -18,6 +18,10 @@
 # Usage:
 #   sudo ./scripts/verify_layer5_zero_leakage.sh [--iface <name>] \
 #        [--keep] [--workdir <dir>]
+#
+# Container UID mapping is automatic: root hosts run the containers as the
+# dedicated non-root UIDs 10001/10002 (with the host-side data dirs chowned
+# to match); non-root hosts run them as the invoking uid:gid.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -84,8 +88,42 @@ m.save(sys.argv[1])
 print("[*] synthetic fixture manifest written:", sys.argv[1])
 PYEOF
 
+# ── container UID mapping (bind-mount writability, never-root containers) ───
+# Mirrors rhodawk/proxy/enclave.py::_uid_spec/_prepare_ownership: the Docker
+# bind mount checks the mounted dir's OWN ownership/mode, so each source dir
+# is aligned with the container uid:gid — no chmod 777 anywhere.
+if [ "$(id -u)" -eq 0 ]; then
+    # Root host (VPS): fixed dedicated non-root container UIDs; the host-side
+    # bind-mount dirs are chowned to match. Containers NEVER run as root.
+    RHODAWK_PROXY_USER="10001:10001"
+    RHODAWK_RUNNER_USER="10002:10002"
+    chown -R 10001:10001 "${CA_PRIV}" "${CA_PUB}" "${AUDIT_DIR}"
+    chown -R 10002:10002 "${RUNNER_DATA}"
+    chmod 0700 "${CA_PRIV}" "${AUDIT_DIR}" "${RUNNER_DATA}"
+    chmod 0755 "${CA_PUB}"
+    if [ -f "${AUDIT_DIR}/audit_chain.jsonl" ]; then
+        chown 10001:10001 "${AUDIT_DIR}/audit_chain.jsonl"
+        chmod 0600 "${AUDIT_DIR}/audit_chain.jsonl"
+    fi
+else
+    # Non-root host: containers run as the invoking uid:gid — the bind-mount
+    # dirs are already user-owned, so zero chown/chmod of user data (the
+    # containers stay unprivileged).
+    RHODAWK_PROXY_USER="$(id -u):$(id -g)"
+    RHODAWK_RUNNER_USER="$(id -u):$(id -g)"
+fi
+export RHODAWK_PROXY_USER RHODAWK_RUNNER_USER
+
+# World-readable staging copy of the scope authority: the containers mount
+# this 0644 copy (never the fixture file with inherited modes), and the
+# policy dir stays 0755 so the container UID can traverse it.
+STAGING="${WORKDIR}/staging"
+mkdir -p "${STAGING}"
+install -m 0644 "${MANIFEST}" "${STAGING}/compiled_scope.json"
+chmod 0755 "${POLICY_DIR}"
+
 export RHODAWK_ENCLAVE_PROJECT="rhodawk-layer5-receipt"
-export RHODAWK_SCOPE_MANIFEST="${MANIFEST}"
+export RHODAWK_SCOPE_MANIFEST="${STAGING}/compiled_scope.json"
 export RHODAWK_PROXY_POLICY_MOUNT="${POLICY_DIR}"
 export RHODAWK_PROXY_CA_PRIV_DIR="${CA_PRIV}"
 export RHODAWK_PROXY_CA_PUB_DIR="${CA_PUB}"

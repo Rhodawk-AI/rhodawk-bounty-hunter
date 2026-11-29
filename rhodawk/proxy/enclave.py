@@ -45,6 +45,13 @@ __all__ = ["EnclaveOrchestrator", "EnclaveSession", "EnclaveError",
 
 MANIFEST_EXIT_CODE = 3          # fail-closed exit for scope authority issues
 
+# Dedicated non-root container UIDs used when the HOST user is root (the
+# typical VPS deployment). Containers never run as root; instead the
+# host-side bind-mount data dirs are chowned to these UIDs. On non-root
+# hosts the invoking uid:gid is used directly (dirs are already user-owned).
+ROOT_HOST_PEP_USER = "10001:10001"
+ROOT_HOST_HUNTER_USER = "10002:10002"
+
 
 class EnclaveError(RuntimeError):
     """Actionable enclave orchestration failure (Docker missing, compose
@@ -204,6 +211,8 @@ class EnclaveSession:
     proxy_port: int
     audit_log_path: Path
     env: dict = field(default_factory=dict)
+    proxy_user: str = ""
+    runner_user: str = ""
 
     def proxy_url(self) -> str:
         return f"http://{self.proxy_ip}:{self.proxy_port}"
@@ -226,7 +235,7 @@ class EnclaveOrchestrator:
         base = self.session_dir(handle)
         for sub, mode in (("ca-priv", 0o700), ("ca-pub", 0o755),
                           ("audit", 0o700), ("runner-home", 0o700),
-                          ("policy-staging", 0o700)):
+                          ("staging", 0o755), ("staging/policy", 0o755)):
             d = base / sub
             d.mkdir(parents=True, exist_ok=True)
             try:
@@ -238,6 +247,129 @@ class EnclaveOrchestrator:
         except OSError:
             pass
         return base
+
+    # ── UID mapping / staging / bind-mount ownership ─────────────────────
+
+    def _uid_spec(self) -> tuple:
+        """(proxy_user, runner_user) as ``uid:gid`` strings, per host user.
+
+        root host (typical VPS)     → fixed dedicated non-root UIDs
+                                      10001:10001 / 10002:10002; the
+                                      host-side bind-mount dirs are chowned
+                                      to match, so containers NEVER run as
+                                      root and never widen host perms.
+        non-root host (Linux/macOS) → the invoking uid:gid: the bind-mount
+                                      dirs are already owned by the
+                                      invoking user, so the containers can
+                                      write them with zero chown/chmod of
+                                      user data (still unprivileged).
+        """
+        uid, gid = os.getuid(), os.getgid()
+        if uid == 0:
+            return ROOT_HOST_PEP_USER, ROOT_HOST_HUNTER_USER
+        return f"{uid}:{gid}", f"{uid}:{gid}"
+
+    def _stage_authority(self, base: Path, manifest: Path,
+                         policy_path=None) -> None:
+        """Copy the verified scope authority (and optional policy overlay)
+        into a world-readable ``staging/`` dir mounted :ro into BOTH
+        containers.
+
+        The user's original ``$RHODAWK_HOME/scope/...`` files are NEVER
+        chmod'ed or chown'ed — the container-readable 0644 copies live only
+        under the session dir. The staged copy is re-verified against its
+        manifest_sha256 (fail-closed if the copy differs in any byte).
+        """
+        staging = base / "staging"
+        staged_manifest = staging / "compiled_scope.json"
+        shutil.copyfile(manifest, staged_manifest)     # content only — no
+        os.chmod(staged_manifest, 0o644)               # inherited 0600 mode
+        _load_manifest_strict(staged_manifest)         # re-verify the copy
+        policy_dir = staging / "policy"
+        policy_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(policy_dir, 0o755)
+        except OSError:
+            pass
+        if policy_path:
+            overlay = load_policy_overlay(policy_path)   # strict
+            overlay_file = policy_dir / "overlay.json"
+            overlay_file.write_text(
+                json.dumps(overlay.to_dict(), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8")
+            os.chmod(overlay_file, 0o644)
+        else:
+            staged = policy_dir / "overlay.json"
+            if staged.exists():
+                staged.unlink()
+
+    def _prepare_ownership(self, base: Path, proxy_user: str,
+                           runner_user: str) -> None:
+        """Align the host-side bind-mount dirs with the container UID so the
+        deliberately non-root containers can actually write them.
+
+        A Docker bind mount enforces the mounted dir's OWN ownership/mode —
+        parent traversal never matters — so each bind-mount source below is
+        aligned per container identity. No chmod 777, no root containers.
+
+        root host      → chown ``ca-priv/``, ``ca-pub/``, ``audit/`` (plus
+                         pre-existing CA material and ``audit_chain.jsonl``)
+                         to the PEP uid:gid, ``runner-home/`` to the runner
+                         uid:gid; tighten private dirs to 0700, keep the
+                         public cert export dir 0755.
+        non-root host  → dirs are already owned by the invoking user (= the
+                         container uid:gid); only guard against stale
+                         root-owned state from a previous sudo run with an
+                         actionable error (never chown/chmod files we do
+                         not own, never widen permissions).
+        """
+        proxy_uid, _, proxy_gid = proxy_user.partition(":")
+        runner_uid, _, runner_gid = runner_user.partition(":")
+
+        def _chown(path: Path, uid: str, gid: str) -> None:
+            try:
+                os.chown(path, int(uid), int(gid))
+            except OSError as exc:
+                raise EnclaveError(
+                    f"cannot chown {path} to {uid}:{gid} ({exc}) — fix the "
+                    "ownership of the enclave session dir or remove it") from exc
+
+        if os.getuid() == 0:
+            for sub, uid, gid, mode in (
+                    ("ca-priv", proxy_uid, proxy_gid, 0o700),
+                    ("ca-pub", proxy_uid, proxy_gid, 0o755),
+                    ("audit", proxy_uid, proxy_gid, 0o700),
+                    ("runner-home", runner_uid, runner_gid, 0o700)):
+                d = base / sub
+                if not d.is_dir():
+                    continue
+                _chown(d, uid, gid)
+                try:
+                    os.chmod(d, mode)
+                except OSError:
+                    pass
+                # Pre-existing children from earlier runs (CA key material,
+                # exported certs, prior audit chain) follow their dir.
+                for child in sorted(d.rglob("*")):
+                    if child.is_dir():
+                        _chown(child, uid, gid)
+                        continue
+                    _chown(child, uid, gid)
+                    if sub != "runner-home":
+                        try:   # private CA/audit material 0600, public 0644
+                            os.chmod(child, 0o644 if sub == "ca-pub"
+                                     else 0o600)
+                        except OSError:
+                            pass
+        else:
+            for sub in ("ca-priv", "audit", "runner-home"):
+                d = base / sub
+                if d.is_dir() and not os.access(d, os.W_OK | os.X_OK):
+                    raise EnclaveError(
+                        f"{d} is not writable by uid {os.getuid()} — it is "
+                        "likely left over from a previous sudo/root run; "
+                        f"run `sudo chown -R {os.getuid()}:{os.getgid()} "
+                        f'"{base}"` (or remove the directory) and retry')
 
     def _write_state(self, base: Path, session: EnclaveSession) -> None:
         state = {
@@ -251,6 +383,8 @@ class EnclaveOrchestrator:
             "proxy_ip": session.proxy_ip,
             "proxy_port": session.proxy_port,
             "audit_log_path": str(session.audit_log_path),
+            "proxy_user": session.proxy_user,
+            "runner_user": session.runner_user,
         }
         state_path = base / "enclave_state.json"
         fd = os.open(str(state_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
@@ -270,15 +404,24 @@ class EnclaveOrchestrator:
 
     def _compose_env(self, session: EnclaveSession) -> dict:
         env = os.environ.copy()
+        fallback_proxy, fallback_runner = self._uid_spec()
         env.update({
             "RHODAWK_ENCLAVE_PROJECT": session.project,
-            "RHODAWK_SCOPE_MANIFEST": str(session.manifest_path),
+            # Container-readable 0644 STAGING copy — the user's original
+            # manifest may be 0600 user-owned and unreadable by the
+            # container UID, so it is never bind-mounted directly.
+            "RHODAWK_SCOPE_MANIFEST": str(
+                session.base_dir / "staging" / "compiled_scope.json"),
             "RHODAWK_PROXY_POLICY_MOUNT": str(
-                session.base_dir / "policy-staging"),
+                session.base_dir / "staging" / "policy"),
             "RHODAWK_PROXY_CA_PRIV_DIR": str(session.base_dir / "ca-priv"),
             "RHODAWK_PROXY_CA_PUB_DIR": str(session.base_dir / "ca-pub"),
             "RHODAWK_PROXY_AUDIT_DIR": str(session.base_dir / "audit"),
             "RHODAWK_RUNNER_DATA_DIR": str(session.base_dir / "runner-home"),
+            # uid:gid the containers run as (see _uid_spec); compose maps
+            # these onto the services' `user:` directives.
+            "RHODAWK_PROXY_USER": session.proxy_user or fallback_proxy,
+            "RHODAWK_RUNNER_USER": session.runner_user or fallback_runner,
             "RHODAWK_PROXY_SUBNET": session.subnet,
             "RHODAWK_PROXY_IP": session.proxy_ip,
             "RHODAWK_PROXY_PORT": str(session.proxy_port),
@@ -302,16 +445,12 @@ class EnclaveOrchestrator:
         _detect_docker()
 
         base = self._prepare_dirs(handle)
-        # Stage the optional policy overlay into the mounted dir.
-        if policy_path:
-            overlay = load_policy_overlay(policy_path)   # strict
-            (base / "policy-staging" / "overlay.json").write_text(
-                json.dumps(overlay.to_dict(), indent=2, sort_keys=True) + "\n",
-                encoding="utf-8")
-        else:
-            staged = base / "policy-staging" / "overlay.json"
-            if staged.exists():
-                staged.unlink()
+        proxy_user, runner_user = self._uid_spec()
+        # Readable 0644 staging copy of the scope authority (+ optional
+        # policy overlay); the user's original manifest is never touched.
+        self._stage_authority(base, manifest, policy_path)
+        # Bind-mount dirs must be writable by the container UID.
+        self._prepare_ownership(base, proxy_user, runner_user)
 
         proxy_port = int(port or os.environ.get("RHODAWK_PROXY_PORT") or 8080)
         session = EnclaveSession(
@@ -326,6 +465,8 @@ class EnclaveOrchestrator:
                      or "172.28.0.2",
             proxy_port=proxy_port,
             audit_log_path=base / "audit" / "audit_chain.jsonl",
+            proxy_user=proxy_user,
+            runner_user=runner_user,
         )
         session.env = self._compose_env(session)
         self._write_state(base, session)
@@ -342,7 +483,8 @@ class EnclaveOrchestrator:
         self._wait_healthy(session, quiet=quiet)
         if not quiet:
             print(f"[+] enclave up: handle={handle} proxy={session.proxy_url()}"
-                  f" audit={session.audit_log_path}")
+                  f" audit={session.audit_log_path}"
+                  f" containers proxy={proxy_user} runner={runner_user}")
         return session
 
     def _wait_healthy(self, session: EnclaveSession, timeout: int = 120,
@@ -385,6 +527,8 @@ class EnclaveOrchestrator:
             subnet=state["subnet"], proxy_ip=state["proxy_ip"],
             proxy_port=int(state["proxy_port"]),
             audit_log_path=Path(state["audit_log_path"]),
+            proxy_user=state.get("proxy_user", ""),
+            runner_user=state.get("runner_user", ""),
         )
         session.env = self._compose_env(session)
         if extra_env:
@@ -468,6 +612,8 @@ class EnclaveOrchestrator:
                 subnet=state["subnet"], proxy_ip=state["proxy_ip"],
                 proxy_port=int(state["proxy_port"]),
                 audit_log_path=Path(state["audit_log_path"]),
+                proxy_user=state.get("proxy_user", ""),
+                runner_user=state.get("runner_user", ""),
             )
             session.env = self._compose_env(session)
             proc = self._compose(session, "down", "--remove-orphans",
