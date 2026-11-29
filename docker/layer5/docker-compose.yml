@@ -8,6 +8,14 @@
 # hardcoded — subnets, IPs, ports, host paths and the manifest all flow in
 # via ${...} interpolation set by rhodawk/proxy/enclave.py.
 #
+# UID mapping (bind-mount writability WITHOUT ever running as root and
+# WITHOUT chmod 777): enclave.py exports
+#   RHODAWK_PROXY_USER  — uid:gid the PEP container runs as
+#                         (root host: fixed 10001:10001 + chown'ed data
+#                          dirs; non-root host: the invoking uid:gid)
+#   RHODAWK_RUNNER_USER — uid:gid the runner container runs as
+#                         (root host: fixed 10002:10002; non-root: uid:gid)
+#
 # Validate: docker compose -f docker/layer5/docker-compose.yml config -q
 name: ${RHODAWK_ENCLAVE_PROJECT:-rhodawk-layer5}
 
@@ -28,8 +36,9 @@ services:
       dockerfile: docker/layer5/Dockerfile.proxy
     image: ${RHODAWK_PROXY_IMAGE:-rhodawk-layer5-scope-proxy:latest}
     container_name: ${RHODAWK_ENCLAVE_PROJECT:-rhodawk-layer5}-scope-proxy
-    user: "${RHODAWK_PEP_UID:-10001}:${RHODAWK_PEP_UID:-10001}"
+    user: "${RHODAWK_PROXY_USER:-10001:10001}"
     environment:
+      HOME: "/tmp"
       RHODAWK_PROXY_PORT: "${RHODAWK_PROXY_PORT:-8080}"
       RHODAWK_PROXY_BIND_HOST: "0.0.0.0"
       RHODAWK_SCOPE_MANIFEST: "/etc/rhodawk/compiled_scope.json"
@@ -74,8 +83,9 @@ services:
       dockerfile: docker/layer5/Dockerfile.runner
     image: ${RHODAWK_RUNNER_IMAGE:-rhodawk-layer5-runner:latest}
     container_name: ${RHODAWK_ENCLAVE_PROJECT:-rhodawk-layer5}-runner
-    user: "${RHODAWK_HUNTER_UID:-10002}:${RHODAWK_HUNTER_UID:-10002}"
+    user: "${RHODAWK_RUNNER_USER:-10002:10002}"
     environment:
+      HOME: "/home/hunter"
       RHODAWK_PROXY_IP: "${RHODAWK_PROXY_IP:-172.28.0.2}"
       RHODAWK_PROXY_PORT: "${RHODAWK_PROXY_PORT:-8080}"
       RHODAWK_PROXY_CA_PUB_DIR: "/etc/rhodawk/ca"

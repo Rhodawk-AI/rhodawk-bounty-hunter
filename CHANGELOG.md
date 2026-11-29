@@ -153,6 +153,46 @@ matching is REUSED from `tools/scope_checker.py` (never duplicated).
   and a static zero-hardcoding scan over `rhodawk/proxy/`,
   `docker/layer5/` and the receipt script.
 
+### Fixed
+
+- **Bind-mount UID / permission failure on live Docker hosts** (PEP
+  exited 1 with `PermissionError` writing `config.yaml`,
+  `mitmproxy-ca.pem` and `command_history` under
+  `/var/lib/rhodawk-proxy/ca/`): the container UID (10001) could not
+  write the host-owned bind-mounted confdir/data dirs — a Docker bind
+  mount enforces the mounted dir's OWN ownership/mode, so the sources
+  must match the container identity. Production-grade fix, no root
+  containers, no `chmod 777`:
+  - `docker/layer5/docker-compose.yml` — `user:` directives are now
+    env-driven per service: `RHODAWK_PROXY_USER` (default
+    `10001:10001`) and `RHODAWK_RUNNER_USER` (default `10002:10002`),
+    plus explicit writable `HOME` (`/tmp` for the PEP, `/home/hunter`
+    for the runner).
+  - `rhodawk/proxy/enclave.py` — `_uid_spec()` + `_prepare_ownership()`:
+    root hosts keep the fixed dedicated non-root UIDs 10001/10002 and
+    chown `ca-priv/` `ca-pub/` `audit/` (+ pre-existing CA material and
+    `audit_chain.jsonl`) to the PEP and `runner-home/` to the runner
+    (private dirs 0700, public export 0755, chain files 0600);
+    non-root hosts run both containers as the invoking `uid:gid` so the
+    already-user-owned bind mounts are writable with zero chown/chmod
+    of user data. Stale root-owned state on a non-root host fails
+    closed with an actionable `sudo chown` remediation.
+  - **Scope-authority staging** — `_stage_authority()` copies the
+    verified `compiled_scope.json` (+ optional policy overlay) to
+    `<session>/staging/` (dir `0755`, files `0644`), mounted `:ro` into
+    BOTH containers; the user's original `$RHODAWK_HOME/scope/...`
+    manifest is never chmod'ed/chown'ed/bind-mounted, and the staged
+    copy is re-verified against `manifest_sha256` (fail-closed).
+  - `docker/layer5/entrypoint-proxy.sh` — `--set command_history=false`
+    (headless PEP has no interactive history) plus a fail-fast
+    confdir-writability probe with an actionable error instead of bare
+    `PermissionError` tracebacks. `RHODAWK_PROXY_CA_DIR` /
+    `confdir` / compose mount path verified consistent
+    (`/var/lib/rhodawk-proxy/ca`).
+  - `scripts/verify_layer5_zero_leakage.sh` — same UID mapping + staged
+    0644 manifest copy for root and non-root receipt runs.
+
+
 ## [2.0.8] — 2026-11-29
 
 Closes the final three live-audit defects (§3.1–§3.3). No fail-closed security

@@ -984,9 +984,122 @@ class TestEnclaveHelpers:
         base = orch._prepare_dirs("acme")
         for sub, mode in (("ca-priv", 0o700), ("ca-pub", 0o755),
                           ("audit", 0o700), ("runner-home", 0o700),
-                          ("policy-staging", 0o700)):
+                          ("staging", 0o755), ("staging/policy", 0o755)):
             assert stat.S_IMODE((base / sub).stat().st_mode) == mode, sub
         assert stat.S_IMODE(base.stat().st_mode) == 0o700
+
+
+class TestEnclaveUidMapping:
+    """Bind-mount writability strategy (root vs non-root host users)."""
+
+    def test_uid_spec_root_uses_fixed_nonroot_ids(self, monkeypatch):
+        from proxy.enclave import EnclaveOrchestrator
+        monkeypatch.setattr(os, "getuid", lambda: 0)
+        monkeypatch.setattr(os, "getgid", lambda: 0)
+        proxy_user, runner_user = EnclaveOrchestrator()._uid_spec()
+        # Containers NEVER run as root, even when the host user is root.
+        assert proxy_user == "10001:10001"
+        assert runner_user == "10002:10002"
+
+    def test_uid_spec_nonroot_uses_invoking_ids(self, monkeypatch):
+        from proxy.enclave import EnclaveOrchestrator
+        monkeypatch.setattr(os, "getuid", lambda: 23456)
+        monkeypatch.setattr(os, "getgid", lambda: 23457)
+        proxy_user, runner_user = EnclaveOrchestrator()._uid_spec()
+        assert proxy_user == "23456:23457"
+        assert runner_user == "23456:23457"
+
+    def test_prepare_ownership_nonroot_stale_root_state_fails_closed(self,
+            tmp_path, monkeypatch):
+        if os.getuid() == 0:
+            pytest.skip("root cannot simulate an unwritable dir")
+        from proxy.enclave import EnclaveOrchestrator
+        orch = EnclaveOrchestrator(home=tmp_path)
+        base = orch._prepare_dirs("acme")
+        (base / "ca-priv").chmod(0o500)   # unreadable/writable stale state
+        try:
+            with pytest.raises(EnclaveError) as exc:
+                orch._prepare_ownership(base, "1:1", "1:1")
+            assert "not writable" in str(exc.value)
+            assert "chown" in str(exc.value)
+        finally:
+            (base / "ca-priv").chmod(0o700)
+
+    def test_prepare_ownership_nonroot_user_owned_dirs_pass(self, tmp_path):
+        if os.getuid() == 0:
+            pytest.skip("non-root scenario")
+        from proxy.enclave import EnclaveOrchestrator
+        orch = EnclaveOrchestrator(home=tmp_path)
+        base = orch._prepare_dirs("acme")
+        # User-owned dirs == container uid:gid: no chown needed, no error.
+        orch._prepare_ownership(base, f"{os.getuid()}:{os.getgid()}",
+                                f"{os.getuid()}:{os.getgid()}")
+
+
+# ── 10b. Scope-authority staging (readable copies, originals untouched) ─────
+
+class TestEnclaveStaging:
+    def test_stage_authority_world_readable_and_hash_verified(self, tmp_path):
+        from proxy.enclave import EnclaveOrchestrator
+        manifest = _write_manifest(tmp_path)
+        orch = EnclaveOrchestrator(home=tmp_path / "home")
+        base = orch._prepare_dirs("acme")
+        manifest.chmod(0o600)   # simulate a private user-owned manifest
+        try:
+            orch._stage_authority(base, manifest, None)
+            staged = base / "staging" / "compiled_scope.json"
+            assert staged.is_file()
+            assert stat.S_IMODE(staged.stat().st_mode) == 0o644
+            # The staged copy re-verifies against manifest_sha256.
+            from contracts.scope import CompiledScopeManifest  # noqa: PLC0415
+            m = CompiledScopeManifest.load(str(staged),
+                                           require_valid_hash=True)
+            assert m.program_handle == "acme"
+            assert (base / "staging" / "policy").is_dir()
+            assert not (base / "staging" / "policy" / "overlay.json").exists()
+            # The ORIGINAL user manifest was never re-chmod'ed by staging.
+            assert stat.S_IMODE(manifest.stat().st_mode) == 0o600
+        finally:
+            manifest.chmod(0o644)
+
+    def test_stage_authority_overlay_file_readable(self, tmp_path):
+        from proxy.enclave import EnclaveOrchestrator
+        from proxy.config import ProxyPolicyOverlay
+        manifest = _write_manifest(tmp_path)
+        overlay_path = tmp_path / "overlay.json"
+        overlay_path.write_text(
+            json.dumps(ProxyPolicyOverlay().to_dict(), indent=2,
+                       sort_keys=True), encoding="utf-8")
+        orch = EnclaveOrchestrator(home=tmp_path / "home")
+        base = orch._prepare_dirs("acme")
+        orch._stage_authority(base, manifest, overlay_path)
+        staged_overlay = base / "staging" / "policy" / "overlay.json"
+        assert staged_overlay.is_file()
+        assert stat.S_IMODE(staged_overlay.stat().st_mode) == 0o644
+
+    def test_compose_env_exports_user_and_staged_paths(self, tmp_path,
+            monkeypatch):
+        from proxy.enclave import EnclaveOrchestrator, EnclaveSession
+        monkeypatch.setattr(os, "getuid", lambda: 0)
+        monkeypatch.setattr(os, "getgid", lambda: 0)
+        orch = EnclaveOrchestrator(home=tmp_path / "home")
+        base = orch._prepare_dirs("acme")
+        session = EnclaveSession(
+            handle="acme", project="rhodawk-layer5-acme",
+            compose_file=tmp_path / "compose.yml", base_dir=base,
+            manifest_path=tmp_path / "compiled_scope.json",
+            subnet="172.28.0.0/16", proxy_ip="172.28.0.2", proxy_port=8080,
+            audit_log_path=base / "audit" / "audit_chain.jsonl",
+            proxy_user="10001:10001", runner_user="10002:10002",
+        )
+        env = orch._compose_env(session)
+        assert env["RHODAWK_PROXY_USER"] == "10001:10001"
+        assert env["RHODAWK_RUNNER_USER"] == "10002:10002"
+        # The STAGED copy is mounted, never the user's original manifest.
+        assert env["RHODAWK_SCOPE_MANIFEST"] == \
+            str(base / "staging" / "compiled_scope.json")
+        assert env["RHODAWK_PROXY_POLICY_MOUNT"] == \
+            str(base / "staging" / "policy")
 
 
 # ── 11. Small unit seams ─────────────────────────────────────────────────────
