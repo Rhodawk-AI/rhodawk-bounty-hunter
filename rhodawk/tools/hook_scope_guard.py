@@ -29,8 +29,15 @@ Behaviour (fail-closed, deterministic -- no judgment calls):
          ``${RHODAWK_HOME:-~/.rhodawk}/recon/<target>/scope/compiled_scope.json``;
       6. otherwise: a ``recon/*/scope/compiled_scope.json`` glob under the
          data home (``$RHODAWK_HOME`` — CWD only when it lives INSIDE the
-         data home) -- allowed only when exactly one manifest exists
-         (ambiguous -> block).
+         data home) plus the ``scope/*_compiled_scope.json`` mirror root
+         (v2.0.8 §3.3 parity with ``scope_checker.resolve_scope_manifest``:
+         a manifest compiled with a custom ``--output`` leaves ONLY the
+         ``$RHODAWK_HOME/scope/<handle>_compiled_scope.json`` mirror, and the
+         hook must allow exactly what ``rhodawk recon`` allows) -- allowed
+         only when exactly one hash-verified manifest covers the target
+         (identical copies deduplicate by ``manifest_sha256`` with the
+         primary ``recon/<handle>/scope`` copy preferred over its mirror;
+         ambiguous -> block; tampered-only -> block).
 
     The resolved file must load through
     ``CompiledScopeManifest.load(..., require_valid_hash=True)`` (SHA-256
@@ -468,8 +475,16 @@ def resolve_manifest(explicit, tool_input, command, env) -> tuple:
         # widens what the hook allows — it only unblocks the exact manifest
         # the operator compiled for this target.
         derived_missing = derived
-    # 6. exactly one manifest under recon/ — anchored to the data home
-    # (B-4); a CWD outside the data home is never trusted as a glob root.
+    # 6. exactly one manifest under recon/ (or the scope/ mirror root) —
+    # anchored to the data home (B-4); a CWD outside the data home is never
+    # trusted as a glob root. v2.0.8 §3.3: the data-home auto-match must
+    # discover BOTH the primary recon/<handle>/scope/compiled_scope.json copy
+    # AND the <data_home>/scope/<handle>_compiled_scope.json mirror — a
+    # manifest compiled with a custom --output leaves ONLY the mirror, and
+    # the hook previously blocked (exit 2) where `rhodawk recon` succeeded.
+    # This is the same discovery set as
+    # scope_checker.resolve_scope_manifest() (d) — the two entrypoints can
+    # no longer disagree.
     base_roots = [_data_home()]
     try:
         cwd = Path.cwd().resolve()
@@ -480,6 +495,9 @@ def resolve_manifest(explicit, tool_input, command, env) -> tuple:
         pass
     seen = set()
     matches = []
+    # Primary recon/<handle>/scope/ copies FIRST, so the manifest_sha256
+    # dedupe below deterministically keeps the canonical artifact over its
+    # mirror (mirrors _prefers_primary in scope_checker.py).
     for root in base_roots:
         try:
             for found in root.glob(f"recon/*/{MANIFEST_REL}"):
@@ -489,15 +507,28 @@ def resolve_manifest(explicit, tool_input, command, env) -> tuple:
                     matches.append(resolved)
         except OSError:
             continue
+    # Mirror copies (scope-compile artifacts / custom --output) live under
+    # the data home ONLY — never under an untrusted CWD (B-4 unchanged).
+    try:
+        for found in _data_home().glob("scope/*_compiled_scope.json"):
+            resolved = found.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                matches.append(resolved)
+    except OSError:
+        pass
     if len(matches) == 1:
         return matches[0], None, "auto-detected single manifest"
     if len(matches) > 1:
-        # v2.0.7: handle→target auto-match — several programs may live under
-        # recon/ at once. When exactly ONE hash-verified manifest actually
-        # covers the requested target, honoring it is unambiguous and
-        # strictly more precise than blocking; identical copies (same
-        # manifest_sha256, e.g. primary + mirror) count once. Any remaining
-        # ambiguity still blocks.
+        # v2.0.7 + v2.0.8 §3.3: handle→target auto-match — several programs
+        # may live under recon/ or the scope/ mirror root at once. When
+        # exactly ONE hash-verified manifest actually covers the requested
+        # target, honoring it is unambiguous and strictly more precise than
+        # blocking; identical copies (same manifest_sha256, e.g. primary +
+        # mirror) count once and resolve to the primary copy. Tampered
+        # candidates are skipped — UNLESS they are the only candidates, in
+        # which case nothing matches and the block below fails closed. Any
+        # remaining ambiguity still blocks.
         if target:
             checker_cls = _load_scope_checker()
             contract = _load_contract()
@@ -525,13 +556,15 @@ def resolve_manifest(explicit, tool_input, command, env) -> tuple:
                     return in_scope[0], None, (
                         f"auto-matched target manifest ({target}, data home)")
         return None, (
-            f"{len(matches)} manifests under recon/*/scope/ -- pass one "
-            "explicitly (--scope-manifest <path>)"), "glob"
+            f"{len(matches)} manifests under recon/*/scope/ or "
+            "scope/*_compiled_scope.json -- pass one explicitly "
+            "(--scope-manifest <path>)"), "glob"
     if derived_missing is not None:
         return None, (
             f"no manifest at the target-derived data home path "
             f"({derived_missing}) and no unique in-scope manifest under "
-            f"recon/*/scope/"), f"target-derived ({target}, data home)"
+            f"recon/*/scope/ or the scope/*_compiled_scope.json mirror "
+            f"root"), f"target-derived ({target}, data home)"
     return None, None, "none"
 
 
