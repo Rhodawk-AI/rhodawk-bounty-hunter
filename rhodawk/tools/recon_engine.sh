@@ -68,6 +68,12 @@ _rtw_engine_usage() {
     echo "                          artifact, SHA-256 verified) as the single scope"
     echo "                          authority; auto-detected at"
     echo "                          \$RECON_DIR/scope/compiled_scope.json when present"
+    echo "  RHODAWK_SCOPE_MANIFEST  env authority honored when --scope-manifest is"
+    echo "                          absent (missing/tampered => fail closed);"
+    echo "                          otherwise the unique compiled manifest covering"
+    echo "                          the target is auto-matched under"
+    echo "                          \${RHODAWK_HOME:-\$HOME/.rhodawk} (works when the"
+    echo "                          manifest is keyed by program handle, not target)"
     echo "  --scope-domain / --scope-exclude are forwarded to the reconFTW"
     echo "  gap-fill adapter (Phases 1.5/5.5). Without any scope source (or"
     echo "  without --no-scope-check) the engine fails closed."
@@ -312,6 +318,11 @@ fi
 SCOPE_MANIFEST=""
 if [ -n "${SCOPE_MANIFEST_ARG:-}" ]; then
     SCOPE_MANIFEST="$SCOPE_MANIFEST_ARG"
+elif [ -n "${RHODAWK_SCOPE_MANIFEST:-}" ]; then
+    # v2.0.7 P0: the env var is an explicit authority when the flag is
+    # absent. A missing/tampered file fails closed at the pre-flight gate
+    # below (an explicit authority NEVER falls back to auto-match).
+    SCOPE_MANIFEST="$RHODAWK_SCOPE_MANIFEST"
 elif [ -f "$RECON_DIR/scope/compiled_scope.json" ]; then
     SCOPE_MANIFEST="$RECON_DIR/scope/compiled_scope.json"
 fi
@@ -421,6 +432,35 @@ _rhodawk_audit_scope_block() {
     printf '{"ts":"%s","url":"https://%s","method":"GET","scope_check":"fail","error":"recon_engine.sh: %s","schema_version":1}\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$TARGET" "$1" >> "$_hm/audit.jsonl" 2>/dev/null || true
 }
+
+# ── v2.0.7 P0: program-handle → target manifest auto-match ───────────────
+# scope-compile keys the manifest by PROGRAM HANDLE
+# (<RHODAWK_HOME>/recon/<handle>/scope/compiled_scope.json) while this engine
+# keys the session dir by TARGET. When neither the flag, the env var nor the
+# session artifact resolves a manifest, ask the SAME Python resolver the CLI
+# uses (scope_checker.py --resolve-manifest) for the unique manifest that
+# covers this target. Exit 0 = resolved (path on stdout); 2 = none (gate
+# falls through to its usual fail-closed logic); 3 = ambiguous or only
+# tampered candidates — fail closed right here with the actionable message.
+if [ -z "$SCOPE_MANIFEST" ] && [ "$TARGET_TYPE" = "domain" ] \
+    && command -v python3 >/dev/null 2>&1; then
+    _resolve_err="$(mktemp "${TMPDIR:-/tmp}/rtw_resolve_err.XXXXXX")"
+    _resolve_out="$(python3 "$BASE_DIR/tools/scope_checker.py" \
+        --resolve-manifest "$TARGET" 2>"$_resolve_err")"
+    _resolve_rc=$?
+    if [ "$_resolve_rc" = "0" ] && [ -n "$_resolve_out" ]; then
+        SCOPE_MANIFEST="$(printf '%s\n' "$_resolve_out" | head -n1)"
+        log_info "Scope manifest auto-resolved for '$TARGET' -> $SCOPE_MANIFEST"
+    elif [ "$_resolve_rc" = "3" ]; then
+        log_err "SCOPE BLOCK: scope manifest auto-match failed closed for '$TARGET' (ambiguous or tampered candidates)"
+        sed 's/^/    /' "$_resolve_err" >&2
+        _rhodawk_audit_scope_block "scope manifest auto-match ambiguous/tampered for '$TARGET' — pass --scope-manifest PATH (fail-closed, 0 packets sent)"
+        rm -f "$_resolve_err"
+        exit 3
+    fi
+    rm -f "$_resolve_err"
+    unset _resolve_err _resolve_out _resolve_rc
+fi
 
 SCOPE_GATE_BLOCK=""
 if [ "$SCOPE_OPT_OUT" = "1" ]; then

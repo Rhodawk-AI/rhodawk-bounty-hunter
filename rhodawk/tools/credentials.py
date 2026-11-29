@@ -217,14 +217,30 @@ EXTRA_LLM_SECRET_VARS = (
     "LITELLM_API_KEY", "NVIDIA_API_KEY",
 )
 
+# Common developer/VCS/cloud/registry credentials that live in the operator
+# shell environment (GITHUB_TOKEN for gh, AWS keys for terraform/awscli,
+# registry publish tokens, ...). None of them is a recon-provider input, so
+# none of them may reach a scanner subprocess (v2.0.7 §7): an exported
+# GITHUB_TOKEN or AWS_SECRET_ACCESS_KEY inside a stubbed subfinder's env is
+# exactly the leak class the vault-strip contract exists to prevent.
+# PDCP_API_KEY / CHAOS_API_KEY (recon allowlist) and the RHODAWK_AUTH_*
+# session wiring are deliberately NOT here — see RECON_PROVIDER_KEYS above.
+EXTRA_DEV_CLOUD_SECRET_VARS = (
+    "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PAT",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "NPM_TOKEN", "PYPI_API_TOKEN", "TWINE_PASSWORD",
+)
+
 
 def secret_env_vars_to_strip() -> tuple:
     """Vault secret vars minus the recon-provider allowlist, plus the
-    H1_TOKEN input alias (user:token) and environment-only LLM keys."""
+    H1_TOKEN input alias (user:token), environment-only LLM keys, and the
+    common developer/VCS/cloud/registry tokens (v2.0.7 §7)."""
     strip = {f["var"] for g in CREDENTIAL_GROUPS for f in g["fields"]
              if f.get("secret")} - set(RECON_PROVIDER_KEYS)
     strip.add("H1_TOKEN")
     strip.update(EXTRA_LLM_SECRET_VARS)
+    strip.update(EXTRA_DEV_CLOUD_SECRET_VARS)
     return tuple(sorted(strip))
 
 

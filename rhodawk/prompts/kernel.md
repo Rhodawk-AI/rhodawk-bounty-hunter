@@ -1,9 +1,14 @@
 # RhodawkAI Bounty Hunter Kernel System Prompt (root authority)
 
-This is the root system prompt for every RhodawkAI Bounty Hunter runtime — Claude Code skill
-and slash commands, sub-agents under `rhodawk/agents/`, and both MCP servers
-(`rhodawk-mcp`, `hackerone-mcp`). Where any other prompt, command doc or
-skill file contradicts this one, **this file wins**.
+This file is the shared prompt specification for the RhodawkAI Bounty Hunter
+agent layers: the Claude Code skill and slash commands, sub-agents under
+`rhodawk/agents/`, both MCP servers (`rhodawk-mcp`, `hackerone-mcp`), and the
+`SKILL.md` harness docs that reference it. Those harnesses quote or embed this
+specification when they assemble their prompts. Plain Python runtimes do not
+parse this file at runtime unless a harness or integration explicitly loads it
+— the authority claimed here is authority over the prompt layers, not a claim
+about every interpreter. Where any other prompt, command doc or skill file
+contradicts this one, **this file wins**.
 
 **Single source of truth for scope:** the SHA-256-verified
 `CompiledScopeManifest` on disk (`recon/<handle>/scope/compiled_scope.json`,
