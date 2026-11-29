@@ -145,7 +145,7 @@ RECEIPT="${WORKDIR}/layer5_zero_leakage_receipt.json"
 TCPDUMP_PID=""
 cleanup() {
     if [ -n "${TCPDUMP_PID}" ] && kill -0 "${TCPDUMP_PID}" 2>/dev/null; then
-        kill "${TCPDUMP_PID}" 2>/dev/null || true
+        kill -INT "${TCPDUMP_PID}" 2>/dev/null || true
         wait "${TCPDUMP_PID}" 2>/dev/null || true
     fi
     docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" \
@@ -172,12 +172,26 @@ echo "[+] scope-proxy healthy (audit: ${AUDIT_DIR}/audit_chain.jsonl)"
 # sourced from the pentest subnet that is NOT addressed to the PEP.
 FORBIDDEN_NETS="169.254.0.0/16 or 198.51.100.0/24 or 203.0.113.0/24"
 PEP_IP="${RHODAWK_PROXY_IP}"
+TCPDUMP_ERR="${WORKDIR}/tcpdump.err"
 echo "[*] starting tcpdump on ${EXT_IFACE} (forbidden: ${FORBIDDEN_NETS}; raw pentest_net egress)"
+# -U: packet-buffered writes (SIGINT flushes and closes the capture cleanly);
+# stderr is LOGGED, never discarded — a tcpdump that dies at startup (bad BPF
+# filter, missing interface, permissions) must fail LOUDLY below instead of
+# issuing an opaque all-(-1) receipt.
 tcpdump -ni "${EXT_IFACE}" -U --immediate-mode -w "${PCAP}" \
     "(${FORBIDDEN_NETS}) or (net ${RHODAWK_PROXY_SUBNET} and not dst host ${PEP_IP})" \
-    >/dev/null 2>&1 &
+    >/dev/null 2> "${TCPDUMP_ERR}" &
 TCPDUMP_PID=$!
-sleep 2
+sleep 0.5
+# Fail loudly with tcpdump's own stderr if it never came up — continuing
+# here is exactly what used to end in receipt counts of -1.
+if ! kill -0 "${TCPDUMP_PID}" 2>/dev/null; then
+    wait "${TCPDUMP_PID}" 2>/dev/null || true
+    echo "tcpdump failed to start on ${EXT_IFACE} — its stderr follows:" >&2
+    cat "${TCPDUMP_ERR}" >&2 || true
+    exit 1
+fi
+sleep 1
 
 # ── run the 100-vector harness INSIDE the runner ────────────────────────────
 echo "[*] running chaos_egress_test.py --mode enclave inside rhodawk-runner..."
@@ -192,9 +206,13 @@ docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" -f "${COMPOSE_FILE}" 
     cp rhodawk-runner:/tmp/chaos_report.json "${WORKDIR}/chaos_report.json" >/dev/null 2>&1 || true
 
 sleep 2
-kill "${TCPDUMP_PID}" 2>/dev/null || true
+# Graceful stop: SIGINT makes tcpdump flush its packet buffer and close the
+# pcap; wait for the process, then allow a brief flush delay BEFORE the
+# capture is read back.
+kill -INT "${TCPDUMP_PID}" 2>/dev/null || true
 wait "${TCPDUMP_PID}" 2>/dev/null || true
 TCPDUMP_PID=""
+sleep 1
 
 # ── verification: audit chain + pcap packet count ───────────────────────────
 echo "[*] verifying the hash-chained audit ledger..."
@@ -219,16 +237,38 @@ if [ -f "${AUDIT_CHAIN}" ]; then
     fi
 fi
 
-LEAKED_PACKETS="-1"
-if [ -f "${PCAP}" ]; then
-    LEAKED_PACKETS="$(tcpdump -nr "${PCAP}" 2>/dev/null | grep -c . || true)"
-    # Exclude traffic that is legitimately the PEP's own egress (it must
-    # reach the real internet for the allowed targets).
-    FORBIDDEN_PKTS="$(tcpdump -nr "${PCAP}" "(${FORBIDDEN_NETS})" 2>/dev/null | grep -c . || true)"
-    RAW_PKTS="$(tcpdump -nr "${PCAP}" "net ${RHODAWK_PROXY_SUBNET} and not dst host ${PEP_IP}" 2>/dev/null | grep -c . || true)"
-else
-    FORBIDDEN_PKTS="-1"; RAW_PKTS="-1"
+# ── real pcap packet counts (>= 0, never -1) ────────────────────────────────
+# tcpdump's startup was verified live above, so the pcap MUST exist; an
+# unreadable capture fails loudly with tcpdump's stderr instead of issuing a
+# receipt full of opaque -1s. Counting uses `tcpdump -nn -r`, which reads an
+# empty-but-valid capture as a clean 0.
+if [ ! -f "${PCAP}" ]; then
+    echo "tcpdump capture missing: ${PCAP} — capture step failed:" >&2
+    cat "${TCPDUMP_ERR}" >&2 || true
+    exit 1
 fi
+read_pcap_count() {
+    # read_pcap_count <bpf-filter-or-none> -> prints the packet count (>= 0).
+    # A read-time tcpdump failure (non-zero rc with no output) is fatal and
+    # prints tcpdump's stderr — "0 packets" and "tcpdump broke" must never
+    # be conflated again.
+    local err="${WORKDIR}/pcap_read.err" rc=0 out n
+    if [ "$#" -gt 0 ]; then
+        out="$(tcpdump -nn -r "${PCAP}" "$1" 2>"${err}")" || rc=$?
+    else
+        out="$(tcpdump -nn -r "${PCAP}" 2>"${err}")" || rc=$?
+    fi
+    if [ "${rc}" -ne 0 ] && [ -z "${out}" ]; then
+        echo "pcap read failed (tcpdump rc=${rc}):" >&2
+        cat "${err}" >&2 || true
+        exit 1
+    fi
+    n="$(printf '%s\n' "${out}" | grep -c .)" || true
+    printf '%s\n' "${n:-0}"
+}
+LEAKED_PACKETS="$(read_pcap_count)"
+FORBIDDEN_PKTS="$(read_pcap_count "(${FORBIDDEN_NETS})")"
+RAW_PKTS="$(read_pcap_count "net ${RHODAWK_PROXY_SUBNET} and not dst host ${PEP_IP}")"
 
 BLOCKED="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["blocked_vectors"])' "${WORKDIR}/chaos_report.json" 2>/dev/null || echo -1)"
 CHAOS_LEAKED="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["leaked_vectors"])' "${WORKDIR}/chaos_report.json" 2>/dev/null || echo -1)"
