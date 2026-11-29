@@ -45,6 +45,20 @@ except Exception:  # ImportError or broken install
 PIN_TTL_SECONDS = 300.0     # short-TTL pin table for upstream connects
 
 
+def _fatal(reason: str) -> None:
+    """Fail-closed boot abort for the ENTIRE mitmdump process.
+
+    ``sys.exit(3)`` raises ``SystemExit``, which deliberately survives
+    mitmproxy's ``except Exception`` wrappers (``addonmanager.safecall``,
+    ``script.load_script``): a plain exception would be logged and swallowed,
+    leaving mitmdump running WITHOUT the enforcement addon (silent
+    fail-open). Exit code 3 matches the fail-closed manifest convention of
+    ``rhodawk.proxy.enclave.MANIFEST_EXIT_CODE``.
+    """
+    print(f"[pep] FATAL: {reason}", file=sys.stderr, flush=True)
+    sys.exit(3)
+
+
 class PinTable:
     """Thread-safe short-TTL ``(host, port) -> pinned_ip`` table."""
 
@@ -98,30 +112,62 @@ class ScopeEnforcementAddon:
             try:
                 config = ProxyConfig.from_env()
             except ValueError as exc:
-                print(f"[rhodawk-proxy] FATAL: {exc}", file=sys.stderr)
-                sys.exit(3)
+                _fatal(f"proxy config rejected: {exc}")
         self.config = config
         if engine is None:
             try:
                 engine = ProxyPolicyEngine(config)
             except (ValueError, OSError) as exc:
-                print("[rhodawk-proxy] FATAL: manifest integrity check "
-                      f"failed: {exc}", file=sys.stderr)
-                sys.exit(3)
+                _fatal("manifest integrity check failed: "
+                       f"{exc} (fail-closed: never run unpoliced)")
         self.engine = engine
         self.overlay = engine.overlay
-        self.audit = AuditChainWriter(
-            config.audit_log_path,
-            manifest_sha256=engine.manifest.manifest_sha256,
-            program_handle=engine.manifest.program_handle,
-            fsync=config.fsync_audit)
         self.pins = PinTable()
-        self.audit.boot(extra={
-            "listen_host": config.listen_host,
-            "listen_port": config.listen_port,
-            "effective_rps": engine.effective_rps,
-            "program_handle": engine.manifest.program_handle,
-        })
+        # Audit-chain init + BOOT entry MUST complete (flushed + fsync'ed)
+        # before the addon is registered — any failure aborts mitmdump.
+        try:
+            self.audit = AuditChainWriter(
+                config.audit_log_path,
+                manifest_sha256=engine.manifest.manifest_sha256,
+                program_handle=engine.manifest.program_handle,
+                fsync=config.fsync_audit)
+        except Exception as exc:
+            _fatal(f"audit chain init failed at {config.audit_log_path}: "
+                   f"{exc} (fail-closed)")
+        try:
+            self.audit.boot(extra={
+                "listen_host": config.listen_host,
+                "listen_port": config.listen_port,
+                "effective_rps": engine.effective_rps,
+                "program_handle": engine.manifest.program_handle,
+            })
+        except Exception as exc:
+            _fatal(f"audit chain BOOT write failed at "
+                   f"{config.audit_log_path}: {exc} (fail-closed)")
+        # Concise flushed startup line: proves the BOOT entry hit the disk.
+        print(f"[pep] ready handle={engine.manifest.program_handle or 'default'} "
+              f"manifest={engine.manifest.manifest_sha256[:12]} "
+              f"audit={config.audit_log_path}", file=sys.stderr, flush=True)
+
+    def _assert_audit_boot(self) -> None:
+        """Defense in depth (load/running hooks): the enforcement addon must
+        never keep running without its flushed BOOT entry."""
+        path = Path(str(self.config.audit_log_path))
+        try:
+            if not (path.is_file() and path.stat().st_size > 0):
+                raise OSError("audit ledger missing or empty")
+        except OSError as exc:
+            _fatal(f"audit ledger not initialized: {exc} (fail-closed)")
+
+    # ── mitmproxy lifecycle hooks ────────────────────────────────────────
+
+    def load(self, loader) -> None:
+        """Addon registration: re-assert the flushed BOOT entry."""
+        self._assert_audit_boot()
+
+    def running(self) -> None:
+        """mitmdump is accepting traffic: re-assert the BOOT entry."""
+        self._assert_audit_boot()
 
     # ── helpers ──────────────────────────────────────────────────────────
 
@@ -335,3 +381,20 @@ def run_local_proxy(config: ProxyConfig) -> int:
         import os
         env = os.environ.copy()
     return subprocess.call(cmd, env=env)
+
+
+# ── `mitmdump -s <this file>` entry point ────────────────────────────────────
+# The script MODULE namespace itself is registered as the mitmproxy addon and
+# mitmproxy NEVER auto-instantiates classes defined in a script. Without the
+# module-level `addons` list below, mitmdump runs as a bare forwarding proxy
+# with ZERO enforcement and an empty audit dir while still reporting Healthy
+# (the live-Docker bug this fixes — silent fail-open). Instantiating here
+# registers the addon AND fails closed BEFORE the listener binds when
+# manifest verification or audit-chain init fails: `sys.exit(3)` inside the
+# constructor raises SystemExit during module exec, which survives mitmproxy's
+# `except Exception` wrappers and kills the whole process with exit 3.
+# Guarded on the mitmdump script module name (script.load_script loads `-s`
+# scripts as `__mitmproxy_script__.<stem>`) so package imports (tests, wheel
+# builds, CLI help) never auto-construct an addon.
+if str(globals().get("__name__", "")).startswith("__mitmproxy_script__"):
+    addons = [ScopeEnforcementAddon()]

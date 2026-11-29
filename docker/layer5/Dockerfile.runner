@@ -38,4 +38,8 @@ RUN chmod 0755 /usr/local/bin/entrypoint-runner.sh
 # exported as $RHODAWK_SCOPE_MANIFEST by docker-compose.
 USER hunter
 ENTRYPOINT ["/usr/local/bin/entrypoint-runner.sh"]
-CMD ["bash"]
+# Idle keep-alive: the runner must stay Up so `docker compose exec` (and the
+# 100-vector enclave harness) can enter it at any time; `init: true` in
+# docker-compose.yml makes `rhodawk proxy down` stop it in <1s via the
+# tini-style init reaper instead of waiting 10s for SIGKILL.
+CMD ["sleep", "infinity"]

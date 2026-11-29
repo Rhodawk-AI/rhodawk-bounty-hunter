@@ -9,7 +9,7 @@
 # the compose topology already isolates the runner.
 #
 # All parameters are flags or env vars — nothing is hardcoded:
-#   ./host_iptables_guard.sh apply  --subnet 172.28.0.0/16 --proxy-ip 172.28.0.2 --proxy-port 8080
+#   ./host_iptables_guard.sh apply  --subnet 10.208.0.0/24 --proxy-ip 10.208.0.2 --proxy-port 8080
 #   ./host_iptables_guard.sh status
 #   ./host_iptables_guard.sh remove
 #

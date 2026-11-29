@@ -21,6 +21,7 @@ defaults. Zero hardcoded brands/domains.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import shutil
@@ -41,7 +42,8 @@ except ImportError:  # flat layout (pythonpath=rhodawk)
     from audit import verify_audit_chain
 
 __all__ = ["EnclaveOrchestrator", "EnclaveSession", "EnclaveError",
-           "resolve_manifest_arg", "MANIFEST_EXIT_CODE"]
+           "resolve_manifest_arg", "MANIFEST_EXIT_CODE",
+           "derive_proxy_ip", "DEFAULT_PENTEST_SUBNET", "DEFAULT_PROXY_IP"]
 
 MANIFEST_EXIT_CODE = 3          # fail-closed exit for scope authority issues
 
@@ -51,6 +53,39 @@ MANIFEST_EXIT_CODE = 3          # fail-closed exit for scope authority issues
 # hosts the invoking uid:gid is used directly (dirs are already user-owned).
 ROOT_HOST_PEP_USER = "10001:10001"
 ROOT_HOST_HUNTER_USER = "10002:10002"
+
+# Default pentest_net subnet: 10.208.0.0/24 sits OUTSIDE Docker's default
+# auto-IPAM address pool (172.17.0.0/16 .. 172.31.0.0/16), so the enclave
+# network can never collide with pre-existing Docker networks on busy hosts
+# ("invalid pool request: Pool overlaps with other one on this address
+# space" — the live-Docker Fix 3 default). Still 100% configurable via
+# RHODAWK_PROXY_SUBNET / RHODAWK_PROXY_IP / --subnet.
+DEFAULT_PENTEST_SUBNET = "10.208.0.0/24"
+DEFAULT_PROXY_IP = "10.208.0.2"
+
+
+def derive_proxy_ip(subnet: str) -> str:
+    """Derive the PEP's static IP from ``subnet``: the 2nd usable host
+    address (``str(ipaddress.ip_network(subnet, strict=False)[2])``).
+
+    Docker reserves the 1st usable address (.1) for the network gateway
+    bridge, so the PEP takes the next one — passing ``--subnet 10.209.0.0/24``
+    without ``$RHODAWK_PROXY_IP`` yields 10.209.0.2 automatically, and a
+    custom subnet can never mismatch the proxy IP. Raises EnclaveError on a
+    malformed subnet or one too small to host a gateway + the PEP
+    (fail-closed, before Docker is ever invoked).
+    """
+    try:
+        hosts = list(ipaddress.ip_network(str(subnet), strict=False))
+    except ValueError as exc:
+        raise EnclaveError(
+            f"invalid pentest_net subnet {subnet!r}: {exc}") from None
+    if len(hosts) < 3:
+        raise EnclaveError(
+            f"pentest_net subnet {subnet!r} is too small to host a gateway "
+            "and the PEP — use a subnet with at least 3 usable addresses "
+            "(e.g. a /24)")
+    return str(hosts[2])
 
 
 class EnclaveError(RuntimeError):
@@ -494,16 +529,23 @@ class EnclaveOrchestrator:
         self._prepare_ownership(base, proxy_user, runner_user)
 
         proxy_port = int(port or os.environ.get("RHODAWK_PROXY_PORT") or 8080)
+        # Subnet: --subnet > $RHODAWK_PROXY_SUBNET > 10.208.0.0/24 default
+        # (outside Docker's auto-IPAM pool — Fix 3). Proxy IP: an explicit
+        # --proxy-ip / $RHODAWK_PROXY_IP always wins; otherwise it is DERIVED
+        # from the effective subnet (2nd usable host address), so a custom
+        # --subnet can never mismatch the PEP's static IP.
+        subnet = (subnet or os.environ.get("RHODAWK_PROXY_SUBNET")
+                  or DEFAULT_PENTEST_SUBNET)
+        proxy_ip = (proxy_ip or os.environ.get("RHODAWK_PROXY_IP")
+                    or derive_proxy_ip(subnet))
         session = EnclaveSession(
             handle=handle,
             project=project or f"rhodawk-layer5-{handle}",
             compose_file=compose_file,
             base_dir=base,
             manifest_path=manifest,
-            subnet=subnet or os.environ.get("RHODAWK_PROXY_SUBNET")
-                    or "172.28.0.0/16",
-            proxy_ip=proxy_ip or os.environ.get("RHODAWK_PROXY_IP")
-                     or "172.28.0.2",
+            subnet=subnet,
+            proxy_ip=proxy_ip,
             proxy_port=proxy_port,
             audit_log_path=base / "audit" / "audit_chain.jsonl",
             proxy_user=proxy_user,
