@@ -229,7 +229,23 @@ uninstall_opencode() {
     fi
     remove_tree_items "$SCRIPT_DIR/skills/*" "$root/skills" "OpenCode skill"
     remove_files "$SCRIPT_DIR/commands/*.md" "$root/commands" "OpenCode command"
-    remove_files "$SCRIPT_DIR/agents/*.md" "$root/agents" "OpenCode agent"
+    # B-1: agents live in rhodawk/agents/ (the repo layout is mixed —
+    # install.sh resolves this via resolve_src). The old root-level
+    # agents/*.md glob matched nothing, so every installed OpenCode agent
+    # file was orphaned on uninstall. Resolve exactly like uninstall_claude();
+    # remove_files only ever deletes names that exist in the SOURCE dir, so
+    # unrelated user agents are preserved.
+    local agents_src
+    if [ -d "$SCRIPT_DIR/rhodawk/agents" ]; then
+        agents_src="$SCRIPT_DIR/rhodawk/agents"
+    elif [ -d "$SCRIPT_DIR/agents" ]; then
+        agents_src="$SCRIPT_DIR/agents"
+    else
+        agents_src=""
+    fi
+    if [ -n "$agents_src" ]; then
+        remove_files "$agents_src/*.md" "$root/agents" "OpenCode agent"
+    fi
 }
 
 uninstall_pi() {

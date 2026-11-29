@@ -618,6 +618,17 @@ def main(argv=None) -> int:
         stdin_data = "" if sys.stdin.isatty() else (sys.stdin.read() or "")
     except Exception:  # noqa: BLE001
         stdin_data = ""
+    # B-10 / LOCKED CONTRACT — empty stdin is an intentional Claude Code
+    # no-op, NOT a fail-closed case: hooks may legitimately be invoked with
+    # stdin closed (registration probes / `--tool` CLI override runs), and an
+    # empty payload carries nothing to classify, so it is allowed (exit 0)
+    # exactly like a read-only call. This allow contract is mandated by the
+    # existing regression test
+    # tests/test_prompts_and_hooks.py::TestHookScopeGuard::
+    # test_unparseable_stdin_treated_as_non_target (empty stdin + no CLI
+    # override -> exit 0) and locked again in
+    # tests/test_v206_blind_audit_fixes.py. Only a NON-empty payload we
+    # cannot parse fails closed below (R-11).
     if stdin_data.strip():
         # FAIL CLOSED (R-11): a hook payload we cannot parse is NOT treated as
         # a harmless read-only call — the only safe assumption is that it may
