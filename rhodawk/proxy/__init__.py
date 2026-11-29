@@ -47,9 +47,9 @@ def __getattr__(name: str):  # PEP 562 lazy attribute exports
     # `rhodawk.proxy.ProxyConfig` still resolves for package-style callers.
     if name in ("DEFAULT_THIRD_PARTY_CNAME_DENYLIST", "ProxyConfig",
                 "ProxyPolicyOverlay", "load_policy_overlay"):
-        from proxy.config import (DEFAULT_THIRD_PARTY_CNAME_DENYLIST,
-                                  ProxyConfig, ProxyPolicyOverlay,
-                                  load_policy_overlay)
+        from rhodawk.proxy.config import (
+            DEFAULT_THIRD_PARTY_CNAME_DENYLIST, ProxyConfig,
+            ProxyPolicyOverlay, load_policy_overlay)
         return {"DEFAULT_THIRD_PARTY_CNAME_DENYLIST":
                 DEFAULT_THIRD_PARTY_CNAME_DENYLIST,
                 "ProxyConfig": ProxyConfig,
@@ -57,22 +57,26 @@ def __getattr__(name: str):  # PEP 562 lazy attribute exports
                 "load_policy_overlay": load_policy_overlay}[name]
     if name in ("PolicyDecision", "ProxyRequestContext", "ProxyPolicyEngine",
                 "TokenBucket", "normalize_request_path"):
-        from proxy.policy import (PolicyDecision, ProxyRequestContext,
-                                  ProxyPolicyEngine, TokenBucket,
-                                  normalize_request_path)
+        from rhodawk.proxy.policy import (PolicyDecision,
+                                          ProxyRequestContext,
+                                          ProxyPolicyEngine, TokenBucket,
+                                          normalize_request_path)
         return {"PolicyDecision": PolicyDecision,
                 "ProxyRequestContext": ProxyRequestContext,
                 "ProxyPolicyEngine": ProxyPolicyEngine,
                 "TokenBucket": TokenBucket,
                 "normalize_request_path": normalize_request_path}[name]
     if name in ("DnsGuard", "DnsGuardResult", "classify_ip_safety"):
-        from proxy.dns_guard import DnsGuard, DnsGuardResult, classify_ip_safety
+        from rhodawk.proxy.dns_guard import (DnsGuard, DnsGuardResult,
+                                             classify_ip_safety)
         return {"DnsGuard": DnsGuard, "DnsGuardResult": DnsGuardResult,
                 "classify_ip_safety": classify_ip_safety}[name]
     if name in ("AuditChainWriter", "AuditChainTamperedError",
                 "verify_audit_chain", "AuditVerificationResult"):
-        from proxy.audit import (AuditChainWriter, AuditChainTamperedError,
-                                 AuditVerificationResult, verify_audit_chain)
+        from rhodawk.proxy.audit import (AuditChainWriter,
+                                         AuditChainTamperedError,
+                                         AuditVerificationResult,
+                                         verify_audit_chain)
         return {"AuditChainWriter": AuditChainWriter,
                 "AuditChainTamperedError": AuditChainTamperedError,
                 "verify_audit_chain": verify_audit_chain,
