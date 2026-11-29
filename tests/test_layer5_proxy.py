@@ -27,6 +27,7 @@ import concurrent.futures
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -2200,7 +2201,15 @@ class TestReceiptTcpdumpRobustness:
     """Fix 2 — the receipt's pcap counts came back as opaque -1 because
     tcpdump's stderr was discarded, startup was never liveness-checked,
     the stop was a bare TERM without a flush wait, and a missing pcap fell
-    back to the -1 sentinel. The script must fail loudly instead."""
+    back to the -1 sentinel. The script must fail loudly instead.
+
+    Follow-up live failure (bare-CIDR BPF): FORBIDDEN_NETS carried bare
+    CIDRs (`169.254.0.0/16 or ...`); libpcap's grammar only accepts a /mask
+    after the `net` keyword, so tcpdump died at startup with
+    "can't parse filter expression: syntax error" before a single vector
+    ran. The BPF tests below pin every filter string the script builds
+    (startup capture + forbidden-destination read + raw-egress read).
+    """
 
     TEXT = RECEIPT_SCRIPT.read_text(encoding="utf-8")
 
@@ -2246,3 +2255,138 @@ class TestReceiptTcpdumpRobustness:
             in self.TEXT
         assert '["leaked_vectors"]' in self.TEXT
         assert "rhodawk --no-banner proxy verify-audit" in self.TEXT
+
+    # ── BPF filter syntax regression (the bare-CIDR live failure) ────────
+
+    _IPV4 = r"\d{1,3}(?:\.\d{1,3}){3}"
+    _CIDR = _IPV4 + r"/\d{1,2}"
+    _CIDR_RE = re.compile(r"(?<![\w.])(" + _CIDR + r")(?![\w.])")
+    _VAR_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+    _VAR_ASSIGN = re.compile(
+        r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)='
+        r'"((?:[^"\\]|\\.)*)"\s*$')
+    _QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
+    _READ_ARG = re.compile(r'read_pcap_count\s+"((?:[^"\\]|\\.)*)"')
+
+    @classmethod
+    def _bpf_candidates(cls):
+        """Every BPF filter string the script can hand to libpcap: quoted
+        arguments on tcpdump / read_pcap_count invocation lines, with shell
+        variables expanded from the script's own assignments and `:-`
+        defaults (line continuations joined, comment lines dropped)."""
+        joined = cls.TEXT.replace("\\\n", " ")
+        lines = [ln for ln in joined.split("\n")
+                 if ln.strip() and not ln.strip().startswith("#")]
+        defs = {}
+        for ln in lines:
+            m = cls._VAR_ASSIGN.match(ln)
+            if m:
+                defs[m.group(1)] = m.group(2)
+
+        def expand(s, seen=()):
+            def repl(m):
+                name, dflt = m.group(1), m.group(2)
+                if name in seen:  # self-referential default VAR="${VAR:-d}"
+                    return expand(dflt, seen) if dflt is not None \
+                        else m.group(0)
+                nxt = seen + (name,)
+                if name in defs:
+                    return expand(defs[name], nxt)
+                if dflt is not None:
+                    return expand(dflt, nxt)
+                return m.group(0)  # runtime-only var (e.g. $EXT_IFACE)
+            return cls._VAR_REF.sub(repl, s)
+
+        out = []
+
+        def add(raw):
+            cand = expand(raw).strip()
+            if cand and cls._CIDR_RE.search(cand) and cand not in out:
+                out.append(cand)
+
+        for ln in lines:
+            # Tier 1: every flat quoted span on the tcpdump launch line.
+            if ln.lstrip().startswith("tcpdump "):
+                for m in cls._QUOTED.finditer(ln):
+                    add(m.group(1))
+            # Tier 2: the filter argument of every read_pcap_count "..."
+            # call site (nested inside VAR="$(read_pcap_count "...")" the
+            # naive quote pairing above would mis-pair, so match the arg
+            # directly after the call keyword).
+            for m in cls._READ_ARG.finditer(ln):
+                add(m.group(1))
+        return out
+
+    def test_bpf_cidrs_always_qualified_with_net_keyword(self):
+        """libpcap accepts a CIDR ONLY after the `net` keyword (`dst net`,
+        `src net`, `net`): a bare `169.254.0.0/16` — or `dst <cidr>` / 
+        `src <cidr>` — is a hard parse error at tcpdump startup (the exact
+        live failure on 7e9af9c)."""
+        bad = []
+        for filt in self._bpf_candidates():
+            for m in self._CIDR_RE.finditer(filt):
+                before = filt[:m.start()].rstrip().split()
+                qualifier = (before[-1].lstrip("(") if before
+                             else "<start-of-filter>")
+                if qualifier != "net":
+                    bad.append(f"{m.group(1)} preceded by {qualifier!r} "
+                               f"in {filt!r}")
+        assert bad == [], (
+            "every CIDR in a BPF filter must follow the `net` keyword: "
+            + "; ".join(bad))
+
+    def test_bpf_filters_balanced_parens_no_dangling_operators(self):
+        candidates = self._bpf_candidates()
+        assert candidates, "no BPF filters found in the receipt script"
+        for filt in candidates:
+            assert filt.count("(") == filt.count(")"), \
+                f"unbalanced parentheses in BPF filter: {filt!r}"
+            assert not re.search(r"\(\s*\)", filt), \
+                f"empty parentheses in BPF filter: {filt!r}"
+            assert not re.search(
+                r"(?:^|\(\s*|\b(?:or|and)\s+)\s*(?:or|and)\b",
+                filt, re.I), \
+                f"dangling or/and in BPF filter: {filt!r}"
+            assert not re.search(r"\b(?:or|and)\s*(?:\)|$)", filt, re.I), \
+                f"dangling or/and in BPF filter: {filt!r}"
+
+    def test_bpf_filters_compile_with_real_libpcap(self):
+        """If tcpdump is installed, compile the EXACT extracted filter
+        strings with libpcap's own parser (`tcpdump -y EN10MB -d` needs no
+        root and no interface — it is the same parser that failed live)."""
+        tcpdump = shutil.which("tcpdump")
+        if not tcpdump:
+            pytest.skip("tcpdump not installed on this machine")
+        for filt in self._bpf_candidates():
+            proc = subprocess.run(
+                [tcpdump, "-y", "EN10MB", "-d", filt],
+                capture_output=True, text=True, timeout=60)
+            assert proc.returncode == 0, (
+                f"libpcap rejected BPF filter {filt!r}: "
+                f"{(proc.stderr or proc.stdout).strip()}")
+
+    def test_capture_filter_covers_forbidden_destinations_and_raw_egress(self):
+        """No capture weakening: every forbidden test destination must stay
+        covered via `dst net`, raw pentest_net egress via
+        `src net <subnet> and not dst host <pep_ip>`, and the startup
+        capture filter must combine both clauses with `or`."""
+        candidates = self._bpf_candidates()
+        forbidden = {"169.254.0.0/16", "198.51.100.0/24", "203.0.113.0/24"}
+        covered = {n for c in candidates for n in forbidden
+                   if f"dst net {n}" in c}
+        assert covered == forbidden, (
+            "capture filters must cover every forbidden destination with "
+            f"`dst net`; missing: {sorted(forbidden - covered)}")
+        assert any(re.search(r"^src net " + self._CIDR
+                             + r" and not dst host " + self._IPV4 + r"$", c)
+                   for c in candidates), (
+            "raw pentest_net egress filter must remain: "
+            "`src net <subnet> and not dst host <pep_ip>`")
+        combined = [c for c in candidates
+                    if c.startswith("(") and "dst net 169.254.0.0/16" in c
+                    and "src net " in c]
+        assert combined, (
+            "the startup capture filter must combine the "
+            "forbidden-destination clause and the raw-egress clause")
+        assert any(" or (" in c for c in combined), \
+            f"capture filter clauses must be joined with `or`: {combined!r}"
