@@ -8,7 +8,7 @@ set -eu
 
 CA_PUB_DIR="${RHODAWK_PROXY_CA_PUB_DIR:-/etc/rhodawk/ca}"
 CA_CERT="${CA_PUB_DIR}/mitmproxy-ca-cert.pem"
-PROXY_IP="${RHODAWK_PROXY_IP:-172.28.0.2}"
+PROXY_IP="${RHODAWK_PROXY_IP:-10.208.0.2}"
 PROXY_PORT="${RHODAWK_PROXY_PORT:-8080}"
 PROXY_URL="http://${PROXY_IP}:${PROXY_PORT}"
 
@@ -39,6 +39,10 @@ export RHODAWK_SCOPE_MANIFEST="${RHODAWK_SCOPE_MANIFEST:-/etc/rhodawk/compiled_s
 
 echo "[rhodawk-runner] egress locked to PEP ${PROXY_URL} (air-gapped pentest_net)" >&2
 if [ "$#" -eq 0 ]; then
-    exec bash
+    # Idle keep-alive (live-Docker Fix 1): compose starts the runner with
+    # `sleep infinity`, and `docker compose exec` sessions must find it Up.
+    # An interactive `exec bash` would exit 0 immediately without a TTY,
+    # killing the container right after its banner (the reported bug).
+    exec sleep infinity
 fi
 exec "$@"

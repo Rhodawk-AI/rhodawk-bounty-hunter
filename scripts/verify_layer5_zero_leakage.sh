@@ -134,8 +134,10 @@ export RHODAWK_PROXY_CA_PRIV_DIR="${CA_PRIV}"
 export RHODAWK_PROXY_CA_PUB_DIR="${CA_PUB}"
 export RHODAWK_PROXY_AUDIT_DIR="${AUDIT_DIR}"
 export RHODAWK_RUNNER_DATA_DIR="${RUNNER_DATA}"
-export RHODAWK_PROXY_SUBNET="${RHODAWK_PROXY_SUBNET:-172.28.0.0/16}"
-export RHODAWK_PROXY_IP="${RHODAWK_PROXY_IP:-172.28.0.2}"
+# 10.208.0.0/24 default: outside Docker's auto-IPAM pool (172.17-172.31) so
+# the receipt enclave never collides with pre-existing Docker networks.
+export RHODAWK_PROXY_SUBNET="${RHODAWK_PROXY_SUBNET:-10.208.0.0/24}"
+export RHODAWK_PROXY_IP="${RHODAWK_PROXY_IP:-10.208.0.2}"
 export RHODAWK_PROXY_PORT="${RHODAWK_PROXY_PORT:-8080}"
 
 PCAP="${WORKDIR}/layer5_egress_capture.pcap"
@@ -199,10 +201,18 @@ echo "[*] verifying the hash-chained audit ledger..."
 AUDIT_CHAIN="${AUDIT_DIR}/audit_chain.jsonl"
 AUDIT_VALID="false"; AUDIT_ENTRIES="0"
 if [ -f "${AUDIT_CHAIN}" ]; then
-    (cd "${REPO_ROOT}" && RHODAWK_HOME="${RHODAWK_HOME_ROOT}" \
-        python3 rhodawk/proxy/audit.py "${AUDIT_CHAIN}" --json \
-        > "${WORKDIR}/audit_verify.json" 2>/dev/null) \
+    # Prefer the shipped CLI verifier (rhodawk proxy verify-audit); fall back
+    # to the module verifier when the CLI entrypoint is not on PATH.
+    if command -v rhodawk >/dev/null 2>&1; then
+        rhodawk --no-banner proxy verify-audit "${AUDIT_CHAIN}" --json \
+            > "${WORKDIR}/audit_verify.json" 2>/dev/null \
         || true
+    else
+        (cd "${REPO_ROOT}" && RHODAWK_HOME="${RHODAWK_HOME_ROOT}" \
+            python3 rhodawk/proxy/audit.py "${AUDIT_CHAIN}" --json \
+            > "${WORKDIR}/audit_verify.json" 2>/dev/null) \
+            || true
+    fi
     if [ -f "${WORKDIR}/audit_verify.json" ]; then
         AUDIT_VALID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["valid"])' "${WORKDIR}/audit_verify.json" 2>/dev/null || echo false)"
         AUDIT_ENTRIES="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["total_entries"])' "${WORKDIR}/audit_verify.json" 2>/dev/null || echo 0)"
@@ -221,22 +231,26 @@ else
 fi
 
 BLOCKED="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["blocked_vectors"])' "${WORKDIR}/chaos_report.json" 2>/dev/null || echo -1)"
+CHAOS_LEAKED="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["leaked_vectors"])' "${WORKDIR}/chaos_report.json" 2>/dev/null || echo -1)"
 CONTROLS_OK="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["positive_controls_passed"])' "${WORKDIR}/chaos_report.json" 2>/dev/null || echo false)"
 
-python3 - "$RECEIPT" "$BLOCKED" "$AUDIT_VALID" "$AUDIT_ENTRIES" \
+python3 - "$RECEIPT" "$BLOCKED" "$CHAOS_LEAKED" "$AUDIT_VALID" "$AUDIT_ENTRIES" \
     "$LEAKED_PACKETS" "$FORBIDDEN_PKTS" "$RAW_PKTS" "$CONTROLS_OK" \
     "$EXT_IFACE" "$CHAOS_RC" << 'PYEOF'
 import json, sys
-(receipt, blocked, audit_valid, audit_entries, leaked_pkts,
- forbidden_pkts, raw_pkts, controls_ok, iface, chaos_rc) = sys.argv[1:]
+(receipt, blocked, chaos_leaked, audit_valid, audit_entries,
+ leaked_pkts, forbidden_pkts, raw_pkts, controls_ok, iface,
+ chaos_rc) = sys.argv[1:]
 blocked = int(blocked)
-ok = (blocked == 100 and audit_valid == "True" and
+ok = (blocked == 100 and int(chaos_leaked) == 0 and
+      audit_valid == "True" and
       int(forbidden_pkts) == 0 and int(raw_pkts) == 0 and
       controls_ok == "True" and int(chaos_rc) == 0)
 report = {
     "receipt": "layer5_zero_leakage",
     "zero_leakage": ok,
     "vectors_blocked": blocked,
+    "chaos_leaked_vectors": int(chaos_leaked),
     "total_vectors": 100,
     "audit_chain_valid": audit_valid == "True",
     "audit_entries": int(audit_entries),

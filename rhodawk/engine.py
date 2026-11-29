@@ -2030,7 +2030,7 @@ def main():
                               "chain verified on exit). Equivalent to $RHODAWK_SANDBOX=1.")
     p_recon.add_argument("--proxy", dest="proxy_url", default="",
                          help="Route scanner traffic through an explicit HTTP(S) proxy "
-                              "URL, e.g. the Layer 5 PEP (http://172.28.0.2:8080).")
+                              "URL, e.g. the Layer 5 PEP (http://10.208.0.2:8080).")
 
     p_hunt = sub.add_parser("hunt", aliases=["h"], help="Full hunt pipeline")
     p_hunt.add_argument("target", help="Target domain or IP")
@@ -2051,7 +2051,7 @@ def main():
                              "chain verified on exit). Equivalent to $RHODAWK_SANDBOX=1.")
     p_hunt.add_argument("--proxy", dest="proxy_url", default="",
                         help="Route scanner traffic through an explicit HTTP(S) proxy "
-                             "URL, e.g. the Layer 5 PEP (http://172.28.0.2:8080).")
+                             "URL, e.g. the Layer 5 PEP (http://10.208.0.2:8080).")
 
     p_val = sub.add_parser("validate", aliases=["v"], help="7-Question Gate on a finding")
     p_val.add_argument("finding", nargs="?", default="", help="Finding description (or pipe via stdin)")
@@ -2140,7 +2140,7 @@ def main():
                             help="Rebuild the enclave images first")
     p_proxy_up.add_argument("--subnet", default="",
                             help="pentest_net subnet (default $RHODAWK_PROXY_SUBNET "
-                                 "or 172.28.0.0/16)")
+                                 "or 10.208.0.0/24)")
     p_proxy_up.add_argument("--port", type=int, default=0,
                             help="PEP listen port (default $RHODAWK_PROXY_PORT or 8080)")
 
