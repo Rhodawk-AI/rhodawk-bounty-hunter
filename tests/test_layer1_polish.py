@@ -26,6 +26,7 @@ live sandbox audit of Layer 1A/1B (report: layer1ab_audit_report.md).
 """
 import argparse
 import importlib
+import importlib.util
 import json
 import os
 import shutil
@@ -535,6 +536,12 @@ def _make_venv_with_repo(home: Path) -> tuple[Path, Path]:
     """A managed venv that can import rhodawk/contracts/tools from the repo
     (editable-install-equivalent via a .pth file — offline, deterministic),
     plus the uninstall marker install.sh would leave behind."""
+    # B-14: minimal hosts without python3-venv (ensurepip missing) cannot
+    # create a real `python -m venv` — skip cleanly instead of dying with
+    # CalledProcessError. Hosts WITH ensurepip (CI, dev boxes) always run
+    # the real venv path; this never skips there.
+    if importlib.util.find_spec("ensurepip") is None:
+        pytest.skip("ensurepip/python3-venv not installed on host")
     venv_dir = home / ".rhodawk" / "venv"
     subprocess.run([sys.executable, "-m", "venv", "--system-site-packages",
                     str(venv_dir)], check=True, capture_output=True, timeout=120)

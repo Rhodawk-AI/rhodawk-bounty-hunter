@@ -10,6 +10,9 @@ NONINTERACTIVE=0
 # Layer 1 polish (audit item 6): optional MCP client config merge, off by
 # default — ./install.sh --agent mcp --client claude opts in.
 CLIENT_MERGE="none"
+# B-3: --no-rtw / RHODAWK_SKIP_RTW=1 lets offline / air-gapped installs skip
+# the external reconFTW fetch entirely (gap-fill stays disabled — never fatal).
+SKIP_RTW="no"
 # The standalone path prints its final Done! banner at the very END of the
 # script — after the reconFTW setup and the capability-registry rebuild — so
 # "Done!" is never followed by more install output (v2.0.5 UX fix).
@@ -116,6 +119,11 @@ Options:
                                   ~/.claude/settings.json (atomic write,
                                   .bak backup, idempotent). Default: none
                                   (manual merge instructions only).
+  --no-rtw                        Skip the reconFTW pinned fetch entirely
+                                  (offline / air-gapped installs). Also
+                                  honored via RHODAWK_SKIP_RTW=1. Gap-fill
+                                  stays disabled (the fork runs exactly as
+                                  upstream without it).
 EOF
 }
 
@@ -149,6 +157,9 @@ while [ "$#" -gt 0 ]; do
             ;;
         --yes-burp)
             SETUP_BURP="yes"
+            ;;
+        --no-rtw)
+            SKIP_RTW="yes"
             ;;
         --non-interactive)
             NONINTERACTIVE=1
@@ -949,9 +960,39 @@ esac
 # product, config format, or secrets source is wired in. Set RTW_HOME to
 # override the default location. A missing clone is NOT an error: the fork
 # runs exactly as upstream without it (gap-fill silently skipped).
+
+# B-3: fast shallow fetch of the exact pinned reconFTW commit. The old
+# full-history `git clone` dragged the entire reconFTW history over the wire
+# on every fresh install. GitHub serves arbitrary reachable SHAs
+# (uploadpack.allowAnySHA1InWant), so `git fetch --depth 1 origin <pin>` +
+# `checkout FETCH_HEAD` gets the verified snapshot in one round trip; the
+# plain fetch below is the clean fallback for remotes that reject direct-SHA
+# fetches (older git servers / proxies).
+_rtw_shallow_fetch() {
+    local dest="$1" pin="$2"
+    git init -q "$dest" || return 1
+    git -C "$dest" remote add origin https://github.com/six2dez/reconftw 2>/dev/null \
+        || git -C "$dest" remote set-url origin https://github.com/six2dez/reconftw
+    if git -C "$dest" fetch -q --depth 1 origin "$pin" 2>/dev/null \
+        && git -C "$dest" checkout -q FETCH_HEAD 2>/dev/null; then
+        return 0
+    fi
+    # Fallback: remote rejected the SHA fetch — pull the default refspec and
+    # check the pin out of the fetched objects (same end state as a clone).
+    git -C "$dest" fetch -q origin || return 1
+    git -C "$dest" checkout -q "$pin"
+}
+
 install_rtw_capability_delegation() {
     local rtw_home="${RTW_HOME:-$HOME/Tools/reconftw}"
     local rtw_pin="39252113a854bdac0b785f144b9fae1fa8ca35fc"
+    # B-3: air-gapped / offline opt-out — --no-rtw or RHODAWK_SKIP_RTW=1 skips
+    # the external reconFTW fetch entirely. A missing clone is NOT an error:
+    # the fork runs exactly as upstream (gap-fill silently skipped).
+    if [ "$SKIP_RTW" = "yes" ] || [ "${RHODAWK_SKIP_RTW:-0}" = "1" ]; then
+        echo "[i] --no-rtw / RHODAWK_SKIP_RTW=1 — skipping reconFTW setup (gap-fill stays disabled)"
+        return 0
+    fi
     if [ -x "$rtw_home/reconftw.sh" ]; then
         echo "[+] reconFTW already present at $rtw_home"
         if [ -d "$rtw_home/.git" ]; then
@@ -964,12 +1005,20 @@ install_rtw_capability_delegation() {
             fi
         fi
     elif command -v git >/dev/null 2>&1; then
-        echo "[*] Cloning reconFTW (pinned $rtw_pin) to $rtw_home ..."
-        if git clone https://github.com/six2dez/reconftw "$rtw_home" \
-            && git -C "$rtw_home" checkout -q "$rtw_pin"; then
-            echo "[+] reconFTW pinned at $rtw_pin"
+        echo "[*] Fetching reconFTW (pinned $rtw_pin) to $rtw_home ..."
+        if _rtw_shallow_fetch "$rtw_home" "$rtw_pin"; then
+            # Verify the pin immediately after checkout — a mismatched HEAD
+            # must never be persisted as the verified snapshot.
+            local actual_head
+            actual_head="$(git -C "$rtw_home" rev-parse HEAD 2>/dev/null || echo '?')"
+            if [ "$actual_head" = "$rtw_pin" ]; then
+                echo "[+] reconFTW pinned at $rtw_pin"
+            else
+                echo "[!] reconFTW HEAD $actual_head != pinned $rtw_pin — gap-fill stays disabled (upstream behavior)"
+                return 0
+            fi
         else
-            echo "[!] reconFTW clone failed — gap-fill stays disabled (upstream behavior)"
+            echo "[!] reconFTW fetch failed — gap-fill stays disabled (upstream behavior)"
             return 0
         fi
     else

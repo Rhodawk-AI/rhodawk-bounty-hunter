@@ -20,6 +20,7 @@ Covers the six observed defects, each with the live symptom that motivated it:
 6. install_tools.sh ignored --help and immediately started a root Linuxbrew
    download on Ubuntu 24.04; unknown flags were silently ignored.
 """
+import importlib.util
 import json
 import os
 import pty
@@ -122,6 +123,11 @@ def test_claude_install_tty_eof_does_not_abort(tmp_path):
 # ── Issue #4: --agent mcp uses the managed venv, never bare system pip ──────
 
 def test_mcp_agent_reuses_managed_venv_no_bare_pip(tmp_path):
+    # B-14: creating a real `python -m venv` needs ensurepip (python3-venv);
+    # minimal hosts without it skip cleanly instead of CalledProcessError.
+    # Hosts WITH ensurepip (CI, dev boxes) always run the real path.
+    if importlib.util.find_spec("ensurepip") is None:
+        pytest.skip("ensurepip/python3-venv not installed on host")
     env = _base_env(tmp_path)
     venv_dir = tmp_path / "home" / ".rhodawk" / "venv"
     venv_dir.parent.mkdir(parents=True, exist_ok=True)
