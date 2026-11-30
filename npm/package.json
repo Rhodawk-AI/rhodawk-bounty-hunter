@@ -1,6 +1,6 @@
 {
   "name": "@rhodawkai/bounty-hunter",
-  "version": "2.1.2",
+  "version": "2.1.3",
   "description": "RhodawkAI Bounty Hunter CLI wrapper — fail-closed, CDN-aware autonomous bug bounty reconnaissance & attack-surface prioritization.",
   "license": "MIT",
   "author": "RhodawkAI <no-reply@rhodawkai.com> (https://rhodawkai.com)",
