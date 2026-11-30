@@ -162,6 +162,21 @@ COMMAND_ALIASES = {
 }
 
 
+# ── Provider registry (v2.1.2 — single source of truth for `setup`) ───────────
+# Canonical ids + accepted aliases, shared by the `setup --provider` argparse
+# choices and the non-interactive validation. `nim` / `nvidia-nim` normalize
+# to `nvidia`; the Gemini family falls back to `antigravity` when no
+# GEMINI_API_KEY is set (the same rule the interactive wizard applies).
+PROVIDER_CHOICES = (
+    "ollama", "groq", "deepseek", "claude", "openai", "grok",
+    "openrouter", "orcarouter", "litellm", "requesty",
+    "nvidia", "nim", "nvidia-nim",
+    "gemini", "gemini-oauth", "google-oauth", "antigravity", "agy",
+)
+_NIM_PROVIDER_ALIASES = {"nim", "nvidia-nim", "nvidia_nim"}
+_GEMINI_PROVIDER_FAMILY = {"gemini", "gemini-oauth", "google-oauth", "agy"}
+
+
 def _print_quick_help():
     print(textwrap.dedent("""
     RhodawkAI Bounty Hunter — fast commands
@@ -298,8 +313,87 @@ def _run_shell(cmd: list[str], cwd: str | None = None, timeout: int = 3600,
 
 # ── Commands ───────────────────────────────────────────────────────────────────
 
+def _provider_default_model(provider: str) -> str | None:
+    """The provider's default model (brain.LLMClient.DEFAULT_MODELS) used by
+    non-interactive `setup --provider <p>` when --model is omitted. Ollama
+    resolves dynamically at runtime; its static fallback matches brain.py's."""
+    try:
+        sys.path.insert(0, str(HERE))
+        from brain import LLMClient  # noqa: PLC0415
+        default = LLMClient.DEFAULT_MODELS.get(provider)
+    except Exception:
+        default = None
+    return default or ("qwen2.5:14b" if provider == "ollama" else None)
+
+
+def _cmd_setup_noninteractive(requested_provider, requested_model) -> None:
+    """v2.1.2 parity path: persist provider/model with ZERO prompts, safe
+    under `< /dev/null`.
+
+    Validation happens BEFORE the config file is touched: an unknown
+    provider prints a concise one-line error listing the valid choices and
+    exits 2. (Argparse already enforces this for `setup --provider <p>` via
+    the subparser choices; the global-flag form
+    `rhodawk --provider <p> setup` bypasses the subparser, so it is
+    re-validated here.) NVIDIA NIM aliases normalize to `nvidia`, an omitted
+    --model falls back to the provider's default, and the load→mutate→save
+    cycle preserves every other saved config field (rtw_home,
+    chromium_path, API keys, ...).
+    """
+    provider = (requested_provider or "").strip().lower()
+    if provider and provider not in PROVIDER_CHOICES:
+        err(f"unknown provider '{provider}' — valid providers: "
+            + ", ".join(PROVIDER_CHOICES))
+        sys.exit(2)
+
+    cfg = load_config()
+    if not provider:
+        # `setup --model <m>` alone: ride on the saved provider, if any.
+        provider = str(cfg.get("provider") or "").lower()
+        if not provider:
+            err("setup --model requires --provider (none saved) — valid "
+                "providers: " + ", ".join(PROVIDER_CHOICES))
+            sys.exit(2)
+    if provider in _NIM_PROVIDER_ALIASES:
+        provider = "nvidia"
+    if provider in _GEMINI_PROVIDER_FAMILY and not os.environ.get("GEMINI_API_KEY"):
+        provider = "antigravity"
+    if not requested_model:
+        requested_model = _provider_default_model(provider)
+
+    cfg["provider"] = provider
+    if requested_model:
+        if not isinstance(cfg.get("models"), dict):
+            cfg["models"] = {}
+        cfg.setdefault("models", {})[provider] = requested_model
+    save_config(cfg)
+    ok("Setup complete: provider=" + provider
+       + (f" model={requested_model}" if requested_model else "")
+       + f" config={CONFIG}")
+
+
 def cmd_setup(args):
-    """Interactive setup wizard."""
+    """Interactive setup wizard (or non-interactive with explicit flags).
+
+    v2.1.2: `rhodawk setup --provider <p> [--model <m>]` — and the
+    global-flag form `rhodawk --provider <p> --model <m> setup` — run
+    completely non-interactively (zero input() prompts, safe under
+    `< /dev/null`): the provider is validated against PROVIDER_CHOICES,
+    aliases normalize, the choice persists to config.json with every other
+    saved field preserved, a single confirmation line is printed and the
+    process exits 0. Without explicit flags the interactive wizard below
+    runs exactly as before."""
+    if (getattr(args, "setup_provider", None)
+            or getattr(args, "setup_model", None)
+            or getattr(args, "provider", None)
+            or getattr(args, "model", None)):
+        _cmd_setup_noninteractive(
+            getattr(args, "setup_provider", None)
+            or getattr(args, "provider", None),
+            getattr(args, "setup_model", None)
+            or getattr(args, "model", None))
+        return
+
     header("RhodawkAI Bounty Hunter Setup")
 
     # ── Multi-platform credential bootstrap (Commit 1) ─────────────────────
@@ -1707,6 +1801,15 @@ def _proxy_manifest_or_exit(scope_value: str):
         sys.exit(3)
 
 
+def _fail_enclave(exc: Exception) -> None:
+    """v2.1.2 CLI UX: print an enclave orchestration failure as ONE
+    actionable line on STDERR and never a raw traceback. When the Docker
+    enclave files are absent (PyPI wheel installs), the message is the
+    canonical hint from enclave.ENCLAVE_FILES_MISSING_HINT (clone URL +
+    'rhodawk proxy start' local-PEP fallback)."""
+    print(f"{RED}{BOLD}[-]{NC} ENCLAVE ERROR: {exc}", file=sys.stderr)
+
+
 def _parse_listen_spec(spec: str) -> "tuple[str, int]":
     spec = (spec or "").strip()
     if not spec:
@@ -1741,15 +1844,18 @@ def _proxy_start(args):
 def _proxy_up(args):
     enclave_mod = _import_proxy_module("enclave")
     orch = enclave_mod.EnclaveOrchestrator()
+    # v2.1.2: resolve the scope authority FIRST (exit 3 on a missing/
+    # tampered manifest) — strictly before any Docker/compose interaction.
+    manifest = _proxy_manifest_or_exit(args.scope)
     try:
-        session = orch.up(args.scope, policy_path=args.policy or None,
+        session = orch.up(str(manifest), policy_path=args.policy or None,
                           build=bool(args.build), subnet=args.subnet or None,
                           port=args.port or None)
         info(f"exec into the sandbox: rhodawk proxy exec --scope "
              f"{session.handle} -- <command>")
         info(f"tear down:            rhodawk proxy down --scope {session.handle}")
     except enclave_mod.EnclaveError as exc:
-        err(f"ENCLAVE ERROR: {exc}")
+        _fail_enclave(exc)
         sys.exit(1)
 
 
@@ -1779,7 +1885,7 @@ def _proxy_exec(args):
     try:
         rc = orch.exec_in_runner(args.scope, cmd)
     except enclave_mod.EnclaveError as exc:
-        err(f"ENCLAVE ERROR: {exc}")
+        _fail_enclave(exc)
         sys.exit(1)
     sys.exit(rc)
 
@@ -1887,7 +1993,7 @@ def _run_pipeline_in_sandbox(args, target: str, phase: str) -> None:
     try:
         rc = orch.run_sandboxed(manifest_path or target, command)
     except enclave_mod.EnclaveError as exc:
-        err(f"SANDBOX ERROR: {exc}")
+        _fail_enclave(exc)
         sys.exit(1)
     sys.exit(rc)
 
@@ -1932,6 +2038,22 @@ def _print_banner():
 
 # ── CLI entry point ────────────────────────────────────────────────────────────
 
+def _version_string(prog: str) -> str:
+    """`<prog> <__version__>` — always sourced live from rhodawk.__version__
+    (never hardcoded), with an importlib.metadata fallback for exotic launch
+    modes (python rhodawk/engine.py from a bare checkout) where the package
+    itself is not importable."""
+    try:
+        from rhodawk import __version__  # noqa: PLC0415
+    except Exception:
+        try:
+            from importlib.metadata import version as _dist_version  # noqa: PLC0415
+            __version__ = _dist_version("rhodawk-bounty-hunter")
+        except Exception:
+            __version__ = "unknown"
+    return f"{prog} {__version__}"
+
+
 def main():
     ensure_home_migrated()
     argv = _normalize_cli_argv(sys.argv[1:])
@@ -1958,17 +2080,21 @@ def main():
                         help="Force provider: ollama / gemini-oauth / antigravity / gemini / groq / deepseek / claude / openai / grok / openrouter / orcarouter / litellm / requesty / nvidia (NIM, aliases: nim, nvidia-nim)")
     parser.add_argument("--model", "-m", help="Force model for this invocation (for example qwen3:14b)")
     parser.add_argument("--no-banner", action="store_true", help="Suppress banner")
+    # v2.1.2 CLI polish: `rhodawk --version` / `-V` prints `rhodawk <version>`
+    # and exits 0 BEFORE the banner (action="version" raises SystemExit
+    # during parse_args, so no banner code ever runs).
+    parser.add_argument("-V", "--version", action="version",
+                        version=_version_string("rhodawk"),
+                        help="Print the rhodawk version and exit")
 
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
     p_setup = sub.add_parser("setup", aliases=["init"], help="Configure and persist provider/model")
     p_setup.add_argument(
         "--provider", dest="setup_provider",
-        choices=["ollama", "groq", "deepseek", "claude", "openai", "grok",
-                 "openrouter", "orcarouter", "litellm", "requesty",
-                 "nvidia", "nim", "nvidia-nim",
-                 "gemini", "gemini-oauth", "google-oauth", "antigravity", "agy"],
-        help="Provider to persist (skips the provider prompt)",
+        choices=PROVIDER_CHOICES,
+        help="Provider to persist (skips the provider prompt; "
+             "nim/nvidia-nim alias to nvidia)",
     )
     p_setup.add_argument(
         "--model", dest="setup_model",
@@ -2232,6 +2358,15 @@ def main():
 
     quiet_cmds = {"status", "providers", "models", "mcp", "login", "auth",
                   "doctor", "scope-compile", "sc", "proxy", None}
+    # v2.1.2: flag-driven non-interactive setup prints a single clean
+    # confirmation line — no banner. Interactive `rhodawk setup` (no flags)
+    # keeps the banner, exactly as before.
+    if (args.command in {"setup", "init"}
+            and (getattr(args, "setup_provider", None)
+                 or getattr(args, "setup_model", None)
+                 or getattr(args, "provider", None)
+                 or getattr(args, "model", None))):
+        quiet_cmds = quiet_cmds | {args.command}
     if not getattr(args, "no_banner", False) and args.command not in quiet_cmds:
         _print_banner()
 
