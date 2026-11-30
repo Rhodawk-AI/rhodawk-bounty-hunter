@@ -376,25 +376,27 @@ def cmd_setup(args):
     """Interactive setup wizard (or non-interactive with explicit flags).
 
     v2.1.2: `rhodawk setup --provider <p> [--model <m>]` — and the
-    global-flag form `rhodawk --provider <p> --model <m> setup` — run
-    completely non-interactively (zero input() prompts, safe under
-    `< /dev/null`): the provider is validated against PROVIDER_CHOICES,
-    aliases normalize, the choice persists to config.json with every other
-    saved field preserved, a single confirmation line is printed and the
-    process exits 0. Without explicit flags the interactive wizard below
-    runs exactly as before."""
-    if (getattr(args, "setup_provider", None)
-            or getattr(args, "setup_model", None)
-            or getattr(args, "provider", None)
-            or getattr(args, "model", None)):
-        _cmd_setup_noninteractive(
-            getattr(args, "setup_provider", None)
-            or getattr(args, "provider", None),
-            getattr(args, "setup_model", None)
-            or getattr(args, "model", None))
-        return
+    global-flag form `rhodawk --provider <p> --model <m> setup` — persist
+    provider/model with ZERO wizard prompts (safe under `< /dev/null`): the
+    provider is validated against PROVIDER_CHOICES, aliases normalize, the
+    choice lands in config.json with every other saved field preserved, a
+    single confirmation line is printed and the process exits 0. The
+    TTY-gated credential bootstrap below runs in BOTH modes (it is skipped
+    automatically on non-TTY stdin, so `< /dev/null` stays prompt-free);
+    without explicit flags the interactive wizard proceeds exactly as
+    before."""
+    requested_provider = (
+        getattr(args, "setup_provider", None)
+        or getattr(args, "provider", None)
+    )
+    requested_model = (
+        getattr(args, "setup_model", None)
+        or getattr(args, "model", None)
+    )
+    flag_driven = bool(requested_provider or requested_model)
 
-    header("RhodawkAI Bounty Hunter Setup")
+    if not flag_driven:
+        header("RhodawkAI Bounty Hunter Setup")
 
     # ── Multi-platform credential bootstrap (Commit 1) ─────────────────────
     # Configure every supported platform/tool credential (HackerOne,
@@ -421,6 +423,12 @@ def cmd_setup(args):
         else:
             info("Skipping interactive credential bootstrap (no TTY) — run later:")
             info("  rhodawk setup")
+
+    if flag_driven:
+        # v2.1.2 parity path: explicit --provider/--model flags persist
+        # with zero wizard prompts and exit 0 (see _cmd_setup_noninteractive).
+        _cmd_setup_noninteractive(requested_provider, requested_model)
+        return
 
     providers = {
         "1":  ("ollama",     "Ollama     (local, FREE)       — needs ollama running locally"),
