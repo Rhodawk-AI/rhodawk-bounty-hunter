@@ -254,7 +254,7 @@ SECRET_LIKE_SUFFIXES = (
 _SECRET_PATTERN_ALLOWLIST_EXACT = tuple(RECON_PROVIDER_KEYS)
 _SECRET_PATTERN_ALLOWLIST_PREFIXES = ("RHODAWK_AUTH_", "BBHUNT_AUTH_")
 
-# v2.1.0 Layer 5 (Sprint 1): proxy/CA transport wiring the runner images and
+# v2.1.0: proxy/CA transport wiring the runner images and
 # --proxy runs depend on. None of these names carries a secret-like suffix
 # (so redact_env_for_scanners() already passes them through); they are pinned
 # here as an explicit exact-name allowlist so a FUTURE suffix (e.g. _PROXY)

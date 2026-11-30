@@ -1,4 +1,4 @@
-# Dockerfile.proxy — Layer 5 air-gapped Policy Enforcement Point (PEP).
+# Dockerfile.proxy — air-gapped Policy Enforcement Point (PEP).
 #
 # Runs mitmdump as non-root `pep`, with the scope-enforcement addon as the
 # ONLY egress decision-maker. Every knob is environment-driven (zero
@@ -8,7 +8,7 @@
 #   RHODAWK_PROXY_CA_PUB_DIR    (default /var/lib/rhodawk-proxy/ca-pub)
 #
 # Build context MUST be the repository root:
-#   docker build -f docker/layer5/Dockerfile.proxy .
+#   docker build -f docker/enclave/Dockerfile.proxy .
 FROM python:3.12-slim
 
 ARG PEP_UID=10001
@@ -31,7 +31,7 @@ COPY rhodawk /app/build-src/rhodawk
 RUN python -m pip install --no-cache-dir '/app/build-src[proxy]' && \
     rm -rf /app/build-src
 
-COPY docker/layer5/entrypoint-proxy.sh /usr/local/bin/entrypoint-proxy.sh
+COPY docker/enclave/entrypoint-proxy.sh /usr/local/bin/entrypoint-proxy.sh
 RUN chmod 0755 /usr/local/bin/entrypoint-proxy.sh && \
     chmod 0750 /var/lib/rhodawk-proxy/ca && \
     chmod 0755 /var/lib/rhodawk-proxy/ca-pub
@@ -40,6 +40,12 @@ RUN chmod 0755 /usr/local/bin/entrypoint-proxy.sh && \
 # (private key 0600, owned by pep). entrypoint-proxy.sh exports ONLY the
 # public cert (0644) into $RHODAWK_PROXY_CA_PUB_DIR — the runner mounts
 # ca-pub read-only and NEVER sees the private key.
+# OCI image metadata (standardized vendor/author labels).
+LABEL org.opencontainers.image.vendor="RhodawkAI" \
+      org.opencontainers.image.authors="RhodawkAI <no-reply@rhodawkai.com>" \
+      org.opencontainers.image.url="https://rhodawkai.com" \
+      org.opencontainers.image.source="https://github.com/Rhodawk-AI/rhodawk-bounty-hunter"
+
 USER pep
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/entrypoint-proxy.sh"]

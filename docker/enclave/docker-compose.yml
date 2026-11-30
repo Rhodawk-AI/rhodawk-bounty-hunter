@@ -1,4 +1,4 @@
-# docker-compose.yml — Layer 5 air-gapped enclave topology.
+# docker-compose.yml — air-gapped enclave topology.
 #
 #   pentest_net (internal: true)  ← rhodawk-runner ONLY (no egress route)
 #                                 ← scope-proxy (dual-homed, static IP)
@@ -16,8 +16,8 @@
 #   RHODAWK_RUNNER_USER — uid:gid the runner container runs as
 #                         (root host: fixed 10002:10002; non-root: uid:gid)
 #
-# Validate: docker compose -f docker/layer5/docker-compose.yml config -q
-name: ${RHODAWK_ENCLAVE_PROJECT:-rhodawk-layer5}
+# Validate: docker compose -f docker/enclave/docker-compose.yml config -q
+name: ${RHODAWK_ENCLAVE_PROJECT:-rhodawk-enclave}
 
 networks:
   pentest_net:
@@ -39,9 +39,9 @@ services:
   scope-proxy:
     build:
       context: ${RHODAWK_BUILD_CONTEXT:-../..}
-      dockerfile: docker/layer5/Dockerfile.proxy
-    image: ${RHODAWK_PROXY_IMAGE:-rhodawk-layer5-scope-proxy:latest}
-    container_name: ${RHODAWK_ENCLAVE_PROJECT:-rhodawk-layer5}-scope-proxy
+      dockerfile: docker/enclave/Dockerfile.proxy
+    image: ${RHODAWK_PROXY_IMAGE:-rhodawk-scope-proxy:latest}
+    container_name: ${RHODAWK_ENCLAVE_PROJECT:-rhodawk-enclave}-scope-proxy
     user: "${RHODAWK_PROXY_USER:-10001:10001}"
     environment:
       HOME: "/tmp"
@@ -92,9 +92,9 @@ services:
   rhodawk-runner:
     build:
       context: ${RHODAWK_BUILD_CONTEXT:-../..}
-      dockerfile: docker/layer5/Dockerfile.runner
-    image: ${RHODAWK_RUNNER_IMAGE:-rhodawk-layer5-runner:latest}
-    container_name: ${RHODAWK_ENCLAVE_PROJECT:-rhodawk-layer5}-runner
+      dockerfile: docker/enclave/Dockerfile.runner
+    image: ${RHODAWK_RUNNER_IMAGE:-rhodawk-enclave-runner:latest}
+    container_name: ${RHODAWK_ENCLAVE_PROJECT:-rhodawk-enclave}-runner
     user: "${RHODAWK_RUNNER_USER:-10002:10002}"
     # `docker compose exec` does NOT run ENTRYPOINT, so every proxy/CA env
     # var is set HERE (live-Docker Fix 1): every `rhodawk proxy exec -- <cmd>`

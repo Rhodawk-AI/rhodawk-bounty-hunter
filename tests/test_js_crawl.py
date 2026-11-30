@@ -302,7 +302,7 @@ def test_engine_flag_reaches_recon_and_hunt():
     """engine.py forwards --js-crawl for both recon and hunt subcommands."""
     engine = (REPO / "rhodawk" / "engine.py").read_text(encoding="utf-8")
     # 2 parser flags + the literal inside _js_crawl_args() + the v2.1.0
-    # Layer 5 sandboxed forward in _run_pipeline_in_sandbox (the enclave
+    # sandboxed forward in _run_pipeline_in_sandbox (the enclave
     # runner receives the same opt-in flag verbatim)
     assert engine.count('"--js-crawl"') == 4
     assert engine.count('add_argument("--js-crawl"') == 2  # recon + hunt parsers

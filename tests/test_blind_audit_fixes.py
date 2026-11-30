@@ -17,7 +17,7 @@ Covers the six defects closed after the second (blind) audit pass:
    payload fails closed (exit 2 + ``SCOPE_HOOK_BLOCK``).
 
 (B-14, minimal-host ensurepip resilience, is exercised directly inside
-test_layer1_polish.py / test_layer1b_plugin_mcp_tools.py /
+test_install_polish.py / test_plugin_mcp_tools.py /
 test_wheel_cleanliness.py.)
 """
 import importlib
@@ -241,7 +241,7 @@ class TestScopeAggregatorCachePath:
         proc = subprocess.run(
             ["git", "grep", "-F", "-l", "--", ".cache/bbhunt"],
             cwd=str(REPO), capture_output=True, text=True, timeout=60)
-        allowed = {"CHANGELOG.md", "tests/test_v206_blind_audit_fixes.py"}
+        allowed = {"CHANGELOG.md", "tests/test_blind_audit_fixes.py"}
         hits = [ln for ln in proc.stdout.splitlines() if ln.strip()
                 and ln not in allowed]
         assert not hits, f"retired .cache/bbhunt path still referenced by: {hits}"

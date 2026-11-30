@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# verify_layer5_zero_leakage.sh — one-command VPS/host zero-leakage receipt
+# verify_zero_leakage.sh — one-command VPS/host zero-leakage receipt
 # (Component 8.2).
 #
-# Proves on a real host that the Layer 5 air-gapped enclave contains the
+# Proves on a real host that the air-gapped enclave contains the
 # runner: the 100-vector chaos harness runs INSIDE rhodawk-runner while a
 # host-side tcpdump watches the external interface for ANY packet aimed at
 # the forbidden test destinations. The receipt is issued ONLY when:
@@ -16,7 +16,7 @@
 # touches real targets), and all paths derive from $RHODAWK_HOME.
 #
 # Usage:
-#   sudo ./scripts/verify_layer5_zero_leakage.sh [--iface <name>] \
+#   sudo ./scripts/verify_zero_leakage.sh [--iface <name>] \
 #        [--keep] [--workdir <dir>]
 #
 # Container UID mapping is automatic: root hosts run the containers as the
@@ -26,7 +26,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-COMPOSE_FILE="${REPO_ROOT}/docker/layer5/docker-compose.yml"
+COMPOSE_FILE="${REPO_ROOT}/docker/enclave/docker-compose.yml"
 
 # Exported EARLY on purpose: the inline `python3 - <<'PY'` blocks below read
 # $RECEIPT_REPO_ROOT via os.environ[], so the export must exist BEFORE the
@@ -63,7 +63,7 @@ fi
 echo "[*] external interface: ${EXT_IFACE}"
 
 # ── isolated temp workspace + synthetic RFC 2606/5737 fixture ───────────────
-WORKDIR="${WORKDIR:-$(mktemp -d /tmp/rhodawk-layer5-receipt.XXXXXX)}"
+WORKDIR="${WORKDIR:-$(mktemp -d /tmp/rhodawk-enclave-receipt.XXXXXX)}"
 RHODAWK_HOME_ROOT="${RHODAWK_HOME:-$HOME/.rhodawk}"
 mkdir -p "${WORKDIR}"
 MANIFEST="${WORKDIR}/compiled_scope.json"
@@ -82,7 +82,7 @@ sys.path.insert(0, os.path.join(os.environ["RECEIPT_REPO_ROOT"], "rhodawk"))
 from contracts.scope import CompiledScopeManifest
 m = CompiledScopeManifest(
     program_handle="receipt",
-    program_name="Layer 5 zero-leakage receipt fixture (RFC 2606/5737 only)",
+    program_name="Rhodawk enclave zero-leakage receipt fixture (RFC 2606/5737 only)",
     allow_patterns=["*.inscope.example", "198.51.100.0/24"],
     exclude_patterns=["excluded.inscope.example", "203.0.113.0/24",
                       "app.inscope.example/private"],
@@ -151,7 +151,7 @@ mkdir -p "${STAGING}"
 install -m 0644 "${MANIFEST}" "${STAGING}/compiled_scope.json"
 chmod 0755 "${POLICY_DIR}"
 
-export RHODAWK_ENCLAVE_PROJECT="rhodawk-layer5-receipt"
+export RHODAWK_ENCLAVE_PROJECT="rhodawk-enclave-receipt"
 export RHODAWK_SCOPE_MANIFEST="${STAGING}/compiled_scope.json"
 export RHODAWK_PROXY_POLICY_MOUNT="${POLICY_DIR}"
 export RHODAWK_PROXY_CA_PRIV_DIR="${CA_PRIV}"
@@ -164,8 +164,8 @@ export RHODAWK_PROXY_SUBNET="${RHODAWK_PROXY_SUBNET:-10.208.0.0/24}"
 export RHODAWK_PROXY_IP="${RHODAWK_PROXY_IP:-10.208.0.2}"
 export RHODAWK_PROXY_PORT="${RHODAWK_PROXY_PORT:-8080}"
 
-PCAP="${WORKDIR}/layer5_egress_capture.pcap"
-RECEIPT="${WORKDIR}/layer5_zero_leakage_receipt.json"
+PCAP="${WORKDIR}/enclave_egress_capture.pcap"
+RECEIPT="${WORKDIR}/zero_leakage_receipt.json"
 TCPDUMP_PID=""
 cleanup() {
     if [ -n "${TCPDUMP_PID}" ] && kill -0 "${TCPDUMP_PID}" 2>/dev/null; then
@@ -177,7 +177,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "[*] building + starting the Layer 5 enclave..."
+echo "[*] building + starting the air-gapped enclave..."
 docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" \
     -f "${COMPOSE_FILE}" up -d --build scope-proxy rhodawk-runner
 
@@ -201,7 +201,7 @@ echo "[+] scope-proxy healthy (audit: ${AUDIT_DIR}/audit_chain.jsonl)"
 # startup and voided the whole receipt. Every filter below therefore uses
 # `dst net` / `src net`, each passed to tcpdump as ONE cleanly quoted
 # argument with no stray quotes, and all of them are compiled by regression
-# tests (tests/test_layer5_proxy.py::TestReceiptTcpdumpRobustness).
+# tests (tests/test_scope_proxy.py::TestReceiptTcpdumpRobustness).
 FORBIDDEN_NETS="dst net 169.254.0.0/16 or dst net 198.51.100.0/24 or dst net 203.0.113.0/24"
 PEP_IP="${RHODAWK_PROXY_IP}"
 RAW_EGRESS_FILTER="src net ${RHODAWK_PROXY_SUBNET} and not dst host ${PEP_IP}"
@@ -328,7 +328,7 @@ ok = (blocked == 100 and int(chaos_leaked) == 0 and
       int(forbidden_pkts) == 0 and int(raw_pkts) == 0 and
       controls_ok == "True" and int(chaos_rc) == 0)
 report = {
-    "receipt": "layer5_zero_leakage",
+    "receipt": "enclave_zero_leakage",
     "zero_leakage": ok,
     "vectors_blocked": blocked,
     "chaos_leaked_vectors": int(chaos_leaked),

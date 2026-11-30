@@ -1,5 +1,5 @@
-"""Layer 1 polish regression tests — the 8 items closed after the independent
-live sandbox audit of Layer 1A/1B (report: layer1ab_audit_report.md).
+"""Install polish regression tests — the 8 items closed after the independent
+live sandbox audit (report: layer1ab_audit_report.md).
 
 1. Stale "Claude Bug Bounty" branding: the two MCP client READMEs (audit §4)
    plus a repo-wide static gate (LICENSE/NOTICE/license attribution and the

@@ -1,4 +1,4 @@
-"""enclave.py — end-user Layer 5 enclave orchestrator (Component 6.2).
+"""enclave.py — end-user air-gapped enclave orchestrator (Component 6.2).
 
 A clean Python controller so users NEVER hand-run ``docker compose``:
 
@@ -198,7 +198,7 @@ def resolve_manifest_arg(value: str, home: Path | None = None) -> Path:
 
 
 def _default_compose_file() -> Path:
-    """Locate docker/layer5/docker-compose.yml: $RHODAWK_COMPOSE_FILE, the
+    """Locate docker/enclave/docker-compose.yml: $RHODAWK_COMPOSE_FILE, the
     source checkout next to the package, or the installed-package layout
     (docker/ is deliberately NOT shipped in the wheel — a source checkout
     or explicit $RHODAWK_COMPOSE_FILE is required for enclave mode)."""
@@ -210,11 +210,11 @@ def _default_compose_file() -> Path:
         return p
     here = Path(__file__).resolve()
     for base in (*here.parents[:4],):
-        candidate = base / "docker" / "layer5" / "docker-compose.yml"
+        candidate = base / "docker" / "enclave" / "docker-compose.yml"
         if candidate.is_file():
             return candidate
     raise EnclaveError(
-        "docker/layer5/docker-compose.yml not found — run from a rhodawk "
+        "docker/enclave/docker-compose.yml not found — run from a rhodawk "
         "source checkout or set $RHODAWK_COMPOSE_FILE (the Docker enclave "
         "tooling is not shipped inside the wheel)")
 
@@ -223,7 +223,7 @@ def _detect_docker() -> None:
     if shutil.which("docker") is None:
         raise EnclaveError(
             "Docker is not installed — install Docker (docker.com/get-started) "
-            "to use the Layer 5 sandbox, or run without --sandbox")
+            "to use the air-gapped sandbox, or run without --sandbox")
     proc = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"],
                           capture_output=True, text=True, timeout=30)
     if proc.returncode != 0:
@@ -540,7 +540,7 @@ class EnclaveOrchestrator:
                     or derive_proxy_ip(subnet))
         session = EnclaveSession(
             handle=handle,
-            project=project or f"rhodawk-layer5-{handle}",
+            project=project or f"rhodawk-enclave-{handle}",
             compose_file=compose_file,
             base_dir=base,
             manifest_path=manifest,
