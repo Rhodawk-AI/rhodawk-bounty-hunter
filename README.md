@@ -19,9 +19,41 @@ Fail-closed, CDN-aware, deterministic. Zero closed-model lock-in.
   <a href="./LICENSE">MIT License</a>
 </p>
 
-**[Demo](#-live-demo) · [Security Architecture](#-security-architecture) · [Install](#-install) · [Quick Start](#-quick-start-5-commands) · [What Changed from Upstream](#-what-changed-from-upstream-agentic-bug-hunter) · [CLI & MCP](#-cli-reference) · [AI Providers](#-open-weight--multi-provider-ai) · [reconFTW Delegation](#-deterministic-reconftw-delegation) · [Honest Limitations](#-honest-limitations--responsible-use) · [Credits](#️-credits--attribution)**
+**[Get Started](#-get-started-30-seconds) · [Demo](#-live-demo) · [Safe First Run](#-safe-first-run-60-seconds-offline) · [Install](#-install) · [AI Providers](#-ai-providers--setup-recipes) · [Workflows](#-end-to-end-hunting-workflows) · [CLI & Commands](#-complete-cli-reference-slash-commands--agents) · [Security Architecture](#-security-architecture) · [MCP](#-mcp-server--deterministic-reconftw-delegation) · [What Changed from Upstream](#-what-changed-from-upstream-agentic-bug-hunter) · [Honest Limitations](#️-honest-limitations--responsible-use) · [Credits](#️-credits--attribution)**
 
 </div>
+
+---
+
+## 🚀 Get Started (30 Seconds)
+
+```bash
+# 1. Install the CLI (pick one)
+pipx install rhodawk-bounty-hunter
+#   uv tool install rhodawk-bounty-hunter
+#   pip install rhodawk-bounty-hunter
+
+# 2. Configure an AI provider (Ollama = free & fully offline)
+rhodawk setup
+
+# 3. Compile scope, then hunt
+rhodawk scope-compile <program-handle>
+rhodawk recon target.com
+```
+
+…or drive it from inside Claude Code / OpenCode:
+
+```text
+/recon target.com
+/hunt target.com
+```
+
+External scanners (`subfinder` · `httpx` · `nuclei` · `katana` · `ffuf` · `nmap` · …)
+are installed separately from a `git clone` checkout via `./install_tools.sh` —
+see [Install](#-install). All runtime data (recon, findings, reports, config,
+vault) lives under `~/.rhodawk` (override the recon/findings/reports/proxy
+tree with `$RHODAWK_HOME`; see [Honest Limitations](#️-honest-limitations--responsible-use)
+for the one path that doesn't follow it).
 
 ---
 
@@ -32,31 +64,497 @@ Fail-closed, CDN-aware, deterministic. Zero closed-model lock-in.
 </p>
 
 <p align="center">
-  <em>Recorded live on an 8-vCPU Ubuntu VPS: <code>rhodawk doctor</code> (<code>0 FAIL</code>, <code>&lt;5s</code>) → fail-closed OOS scope block (<code>0</code> packets) → live CDN-aware recon on <code>rhodawkai.com</code> → canonical <code>recon_truth.json</code> + AI <code>recon_brief.md</code>.</em>
+  <em>Recorded live on an 8-vCPU Ubuntu VPS: <code>rhodawk doctor</code> (<code>0 FAIL</code>, <code>&lt;5s</code>) → fail-closed out-of-scope block (<code>0</code> packets) → live CDN-aware recon on <code>rhodawkai.com</code> → canonical <code>recon_truth.json</code> + AI <code>recon_brief.md</code>.</em>
 </p>
 
 ## 🛡️ What Is This?
 
-`rhodawk` is a terminal-first bug bounty agent for bug-bounty programs. It is
-an **authorized-testing workflow engine**: it fuses a deterministic recon
-pipeline (subdomain enumeration, live-host probing, URL collection, port and
-parameter discovery) with an LLM brain that runs fully local (Ollama) or
-against any OpenAI-compatible provider. Every stage is gated:
+`rhodawk` is a terminal-first bug bounty agent for authorized bug-bounty
+programs. It is an **authorized-testing workflow engine**: it fuses a
+deterministic recon pipeline (subdomain enumeration, live-host probing, URL
+collection, port and parameter discovery) with an LLM brain that runs fully
+local (Ollama) or against any OpenAI-compatible provider. Every stage is
+gated:
 
-- **Scope first, always.** Active stages refuse to start without a hash-verified
-  scope manifest; out-of-scope targets abort with **zero packets sent to them**.
-- **Deterministic delegation.** Capability gaps are filled by reconFTW through a
-  fixed, code-level routing table — never an LLM judgment call.
-- **Clean-room verification.** Findings are promoted only through a 7-question
-  validation gate with provenance-tracked evidence.
+- **Scope first, always.** Active stages refuse to start without a
+  hash-verified scope manifest; out-of-scope targets abort with **zero
+  packets sent to them**.
+- **Deterministic delegation.** Capability gaps are filled by reconFTW
+  through a fixed, code-level routing table — never an LLM judgment call.
+- **A 7-question LLM validation gate, backed by deterministic gates.**
+  Findings are promoted only after a 7-question validation pass whose
+  verdict is parsed and persisted in code, backstopped by the deterministic
+  evidence/scope/SSRF gates in `validate_core.py` — see
+  [Security Architecture](#-security-architecture) for exactly which parts
+  are code-enforced and which are model-judged.
 
 **Platform coverage (honest):** scope compilation is **HackerOne-only today**
 (paginated REST + keyless GraphQL fallback). Bugcrowd / Intigriti / YesWeHack
 credentials can be stored in the vault for manual sessions — no scope compiler
 or API integration exists for them yet. Any program's scope can be pinned
-without a platform using `--scope-domain '*.target.com'` patterns.
+without a platform using `--scope-domain '*.target.com'` patterns on
+`rhodawk recon` / `rhodawk hunt`.
 
-## 🔐 Security Architecture — code-enforced vs. LLM-assisted
+---
+
+## ✅ Safe First Run (60 Seconds, Offline)
+
+Every new install should pass this before touching a live target. It sends
+**zero packets**:
+
+```bash
+rhodawk --version && rhodawk-agent --version
+rhodawk doctor                              # PASS/WARN/FAIL, <5s
+rhodawk proxy chaos-test --mode hermetic    # 100 hostile egress vectors, offline, <1s
+```
+
+Optional local practice lab (requires a `git clone` checkout — it is not
+shipped in the PyPI/npm package):
+
+```bash
+python3 demo/app.py        # intentionally-vulnerable lab on http://127.0.0.1:8080
+```
+
+---
+
+## 📦 Install
+
+### Prerequisites
+
+```bash
+# macOS
+brew install go python3 jq
+
+# Linux (Ubuntu / Debian)
+sudo apt install golang python3 jq
+```
+
+### Option A — Global CLI (PyPI / npm, no git clone needed)
+
+```bash
+pipx install rhodawk-bounty-hunter                    # recommended
+uv tool install rhodawk-bounty-hunter                 # or
+pip install rhodawk-bounty-hunter                     # or
+
+# Local scope-enforcement PEP support (mitmproxy + dnspython):
+pipx install 'rhodawk-bounty-hunter[proxy]'
+
+# npm — a thin wrapper that chains to the pipx/pip-installed `rhodawk`
+# binary (or falls back to `pipx run`); it does NOT bundle the tool itself.
+pipx install rhodawk-bounty-hunter      # install the real package first
+npm install -g @rhodawkai/bounty-hunter
+npx @rhodawkai/bounty-hunter doctor
+```
+
+### Option B — Full Source Install (external binaries, Docker enclave, scripts)
+
+Scripts like `install_tools.sh` and `scripts/verify_zero_leakage.sh` only
+exist in a `git clone` checkout — they are not part of the PyPI/npm package
+and a global-CLI install has no access to them.
+
+```bash
+git clone https://github.com/Rhodawk-AI/rhodawk-bounty-hunter.git
+cd rhodawk-bounty-hunter
+
+./install.sh --agent standalone        # 'rhodawk' + 'rhodawk-agent' on PATH
+                                        # (PEP 668-safe venv at ~/.rhodawk/venv)
+
+./install_tools.sh                     # subfinder · httpx · nuclei · katana · ffuf · nmap · …
+./install_tools.sh --rtw-deps          # reconFTW gap-fill backing binaries (7 delegated capabilities)
+./install_tools.sh --browser           # managed headless Chromium for --js-crawl (SPA crawling)
+```
+
+### Option C — Coding-Agent Plugins & MCP
+
+```bash
+./install.sh --agent claude            # skills, commands, agents + the
+                                        # hash-verified PreToolUse scope hook
+./install.sh --agent claude --project  # same, installed repo-local instead of globally
+
+./install.sh --agent mcp               # MCP client config + 'mcp' SDK install hint
+./install.sh --agent mcp --client claude   # also safely merges rhodawk into
+                                            # ~/.claude/settings.json (atomic, .bak backup)
+
+./install.sh --agent antigravity       # Google Antigravity / Gemini (~/.gemini/config)
+                                        # aliases: gemini, agy
+./install.sh --agent opencode          # OpenCode
+./install.sh --agent pi                # Pi Agent
+./install.sh --agent codex             # Codex
+./install.sh --agent agents            # shared Agent Skills -> ~/.agents/skills (alias: generic)
+./install.sh --agent all               # every supported target
+
+# Manual / non-venv MCP setup:
+pip install 'mcp>=2.2.0'
+rhodawk mcp doctor
+rhodawk mcp serve
+claude mcp add rhodawk -- rhodawk mcp serve
+```
+
+### Uninstall
+
+```bash
+./uninstall.sh --agent standalone              # removes rhodawk + rhodawk-agent
+                                                # + the managed venv (~/.rhodawk/venv)
+./uninstall.sh --agent standalone --purge-config   # also deletes ~/.rhodawk/config.json
+./uninstall.sh --agent all --yes               # every target, no confirmation prompt
+
+# Supported --agent values: claude · opencode · pi · codex · agents · standalone · all
+# (uninstall.sh does not have --agent antigravity or --agent mcp targets)
+
+./uninstall_tools.sh       # removes the external scanning binaries (git-clone checkout only)
+```
+
+`~/.rhodawk/.env`, `config.json`, and all recon/findings/report data are
+preserved unless `--purge-config` is passed (which still only removes
+`config.json`).
+
+### Install Matrix
+
+| Path | Command | What you get |
+|---|---|---|
+| PyPI CLI (recommended) | `pipx install rhodawk-bounty-hunter` | `rhodawk` + `rhodawk-agent` on PATH |
+| npm thin wrapper | `npm install -g @rhodawkai/bounty-hunter` | wrapper chaining to the PyPI package |
+| Repo standalone install | `./install.sh --agent standalone` | PEP 668-safe venv + PATH symlinks |
+| Claude Code plugin + hook | `./install.sh --agent claude` (`--project` for repo-local) | skills, commands, agents + `PreToolUse` scope-guard hook |
+| MCP client setup | `./install.sh --agent mcp` (`--client claude` to auto-merge) | MCP client config + SDK install hint |
+| Antigravity / Gemini | `./install.sh --agent antigravity` | skills, rules & agents in `~/.gemini/config` |
+| Every supported target | `./install.sh --agent all` | all plugin targets + MCP |
+| External binary arsenal | `./install_tools.sh` | subfinder, httpx, nuclei, katana, ffuf, nmap, … |
+| reconFTW gap-fill binaries | `./install_tools.sh --rtw-deps` | the 7 delegated reconFTW capabilities |
+| Managed headless browser | `./install_tools.sh --browser` | managed Chromium for SPA crawling |
+
+**There is no official prebuilt Docker image on a public registry.** Rhodawk
+builds its own local enclave images (`rhodawk-scope-proxy`,
+`rhodawk-enclave-runner`) on demand from `docker/enclave/` the first time you
+run `rhodawk proxy up --build` or `rhodawk recon|hunt --sandbox` — see
+[Air-Gapped Scope Enforcement Proxy](#air-gapped-scope-enforcement-proxy).
+
+---
+
+## 🧠 AI Providers & Setup Recipes
+
+| Provider | Cost | Notes |
+|:---|:---|:---|
+| **Ollama** | 100% free, fully offline | `ollama pull qwen2.5:14b`, then `rhodawk setup` |
+| **NVIDIA NIM** | Open weights, hosted | `NVIDIA_API_KEY` |
+| **Groq** | Free tier | `GROQ_API_KEY` — fastest cloud option |
+| **DeepSeek** | Very cheap | `DEEPSEEK_API_KEY` |
+| **Cerebras** | Hosted | `CEREBRAS_API_KEY` |
+| **Mistral** | Hosted | `MISTRAL_API_KEY` |
+| **Google Gemini / Antigravity** | Included with Gemini AI Pro | `rhodawk login` (Google OAuth, no API key) or `GEMINI_API_KEY` |
+| **Claude** | Paid | `ANTHROPIC_API_KEY` |
+| **OpenAI** | Paid | standard OpenAI key |
+| **Grok (xAI)** | Paid | xAI console key |
+| **OpenRouter** | Pay-as-you-go | 100+ models |
+| **OrcaRouter** | Pay-as-you-go | `ORCAROUTER_API_KEY` |
+| **LiteLLM** | Uses your existing provider keys | opt-in via `LITELLM_API_KEY` |
+| **Requesty** | Pay-as-you-go | `REQUESTY_API_KEY`, optional `REQUESTY_BASE_URL` for EU routing |
+
+`rhodawk setup` persists the chosen provider and model in
+`~/.rhodawk/config.json`. API keys persist in the credential vault
+`~/.rhodawk/.env` (`chmod 600`, directory `chmod 700`). A key typed at the
+`rhodawk setup` prompt is currently saved in `config.json` (also `chmod 600`).
+
+**Interactive setup:**
+```bash
+rhodawk setup
+```
+
+**Non-interactive setup:**
+```bash
+rhodawk setup --provider ollama --model qwen2.5:14b
+```
+
+**Zero-cost, fully offline:**
+```bash
+curl -fsSL https://ollama.ai/install.sh | sh
+ollama pull qwen2.5:14b
+rhodawk setup --provider ollama --model qwen2.5:14b
+```
+
+**Free cloud (Groq):**
+```bash
+export GROQ_API_KEY="gsk_..."
+rhodawk setup --provider groq
+```
+
+**Hosted open-weight (NVIDIA NIM):**
+```bash
+export NVIDIA_API_KEY="nvapi-..."
+rhodawk setup --provider nvidia
+```
+
+**Google OAuth (Antigravity / Gemini AI Pro — no API key):**
+```bash
+rhodawk login
+```
+
+**One-off override** (put the global flag *before* the subcommand):
+```bash
+rhodawk --provider ollama --model qwen3:14b recon target.com
+rhodawk --provider nvidia --model "nvidia/nemotron-3-ultra-550b-a55b" hunt target.com
+```
+
+**Optional recon & intel API keys** (not an LLM provider — just better recon coverage):
+```bash
+export CHAOS_API_KEY="..."   # ProjectDiscovery Chaos subdomain dataset
+export PDCP_API_KEY="..."    # ProjectDiscovery Cloud (subfinder/httpx sources)
+```
+
+---
+
+## ⚡ End-to-End Hunting Workflows
+
+**Workflow 1 — Standard Scoped Hunt (process-level guardrails):**
+```bash
+rhodawk scope-compile <program-handle>
+rhodawk recon target.com --js-crawl     # --js-crawl is optional (SPA crawling)
+rhodawk hunt target.com
+rhodawk validate "<finding description>"
+rhodawk chain
+rhodawk report
+```
+
+**Workflow 2 — Air-Gapped Enclave Hunt (network-level containment, requires a repo checkout + Docker):**
+```bash
+rhodawk scope-compile <program-handle>
+rhodawk recon target.com --sandbox --js-crawl
+rhodawk hunt target.com --sandbox          # or: export RHODAWK_SANDBOX=1
+rhodawk proxy verify-audit ~/.rhodawk/proxy/<program-handle>/audit/audit_chain.jsonl
+```
+The enclave is **network-level containment** — even `curl --noproxy '*'` or
+`node -e "fetch(...)"` inside the enclave cannot leave it. This is different
+from the local PEP below, which only governs traffic that voluntarily uses it.
+
+**Workflow 3 — Persistent Enclave, Local Loopback PEP & Live Proof:**
+```bash
+# Persistent enclave
+rhodawk scope-compile <program-handle>
+rhodawk proxy up --scope <program-handle> --build
+rhodawk proxy exec --scope <program-handle> -- curl -s https://target.com/
+rhodawk proxy status
+rhodawk proxy verify-audit ~/.rhodawk/proxy/<program-handle>/audit/audit_chain.jsonl
+rhodawk proxy down --scope <program-handle>
+
+# Local loopback PEP (no Docker, requires the [proxy] extra)
+rhodawk scope-compile <program-handle>
+rhodawk proxy start --scope <program-handle> --listen 127.0.0.1:8080
+rhodawk recon target.com --proxy http://127.0.0.1:8080
+
+# Full VPS wire-level receipt (tcpdump + enclave + audit chain; git-clone checkout only)
+sudo bash scripts/verify_zero_leakage.sh
+```
+
+**Workflow 4 — Autonomous ReAct Agent (`rhodawk-agent`):**
+```bash
+rhodawk-agent --target target.com -d target.com --time 2 --max-steps 20
+rhodawk-agent --target target.com -d target.com -x staging.target.com --langgraph
+rhodawk-agent --resume <session-id>
+rhodawk-agent --list-models
+rhodawk-agent --bump <session-dir> "focus on the OAuth flow"   # inject guidance mid-run
+```
+`-d/--domain` is **required** for any tool that sends traffic: without it the
+agent starts but blocks every such tool (fail-closed). `rhodawk-agent`
+currently uses **Ollama tool calling** (`--model` overrides the Ollama model;
+`--langgraph` selects the LangGraph backend, also Ollama-based) — it does not
+use the cloud provider chosen with `rhodawk setup`.
+
+---
+
+## 💻 Complete CLI Reference, Slash Commands & Agents
+
+### `rhodawk` Master CLI
+
+| Command | Alias | What it does |
+|---|---|---|
+| `rhodawk --help` / `rhodawk help` | | Full help |
+| `rhodawk --version` / `-V` | | Print version and exit |
+| `rhodawk setup [--provider P] [--model M]` | `init` | Configure and persist provider/model |
+| `rhodawk login [--no-browser\|--status\|--logout]` | `auth` | Google OAuth login (Gemini AI Pro) |
+| `rhodawk providers` | `p` | Show all providers + API key status |
+| `rhodawk models` | `m` | List models for the active provider |
+| `rhodawk status` | `s` | Show hunt pipeline status |
+| `rhodawk doctor [--strict] [-q/--quiet]` | | PASS/WARN/FAIL environment diagnostic |
+| `rhodawk chat` | `ask` | Interactive AI shell |
+| `rhodawk scope-compile <handle> [--output] [--h1scope-csv] [--huntdeck-db] [--bbscope-cache]` | `sc` | Compile a SHA-256 scope manifest (HackerOne REST/GraphQL today; Bugcrowd/Intigriti/YesWeHack URLs auto-detected for handle parsing) |
+| `rhodawk recon <target> [--quick] [--js-crawl] [--sandbox] [--proxy URL] [--scope-domain PAT] [--scope-exclude PAT] [--scope-manifest PATH] [--no-scope-check]` | `r` | Scoped recon + AI surface analysis |
+| `rhodawk hunt <target> [--quick] [--js-crawl] [--sandbox] [--proxy URL] [--scope-domain PAT] [--scope-exclude PAT] [--scope-manifest PATH] [--no-scope-check]` | `h` | Full hunt pipeline (recon → hypothesis → verify) |
+| `rhodawk validate ["<finding>"]` | `v` | 7-Question Gate on a finding |
+| `rhodawk triage ["<finding>"]` | `t` | Fast triage (alias behavior of validate) |
+| `rhodawk report [--findings-dir DIR]` | `rep` | Write a submission-ready report |
+| `rhodawk chain [--findings-dir DIR] ["<finding>"]` | `c` | Build an A→B→C exploit chain |
+| `rhodawk mcp [serve\|doctor\|tools]` | | MCP server / doctor / tool catalog (default: `serve`) |
+| `rhodawk proxy start\|up\|down\|status\|exec\|verify-audit\|chaos-test` | | Scope-enforcement proxy & enclave control (see [Workflow 2/3](#-end-to-end-hunting-workflows)) |
+
+`--scope-domain` / `--scope-exclude` are repeatable (or comma-separated) and are
+the explicit scope authority when no compiled manifest exists; `--no-scope-check`
+is for local demo testing only.
+
+Global flags (before the subcommand): `-p/--provider`, `-m/--model`,
+`--no-banner`.
+
+### `rhodawk-agent` (autonomous ReAct agent)
+
+| Flag | Meaning |
+|---|---|
+| `--version` / `-V` | Print version and exit |
+| `--target` | Domain to hunt |
+| `-d/--domain` (repeatable) | In-scope domain(s) |
+| `-x/--exclude-domain` (repeatable) | Explicitly excluded domain(s) |
+| `--time` | Time budget in hours (default 2) |
+| `--max-steps` | Max ReAct iterations (default 20) |
+| `--cookie` | Session cookie for POST discovery |
+| `--scope-lock` | Stick to the exact target only |
+| `--max-urls` | Max URLs in recon (default 100) |
+| `--model` | Ollama model override |
+| `--langgraph` | Use the real LangGraph backend |
+| `--resume` | Resume a session by ID |
+| `--list-models` | List available Ollama models |
+| `--bump SESSION_DIR MESSAGE` | Inject operator guidance mid-run |
+
+### Slash Commands (Claude Code / OpenCode — 42 shipped)
+
+**Core Workflow**
+
+| Command | What it does |
+|:---|:---|
+| `/recon target.com` | Full scoped recon pipeline + AI surface analysis |
+| `/hunt target.com` | Active vulnerability hunt (auto-runs recon first if missing) |
+| `/validate` | 7-Question Gate + 4-gate checklist on a finding |
+| `/triage` | Faster go/no-go 7-Question Gate pass |
+| `/chain` | Build an exploit chain from an existing bug |
+| `/report` | Write a submission-ready H1/Bugcrowd/Intigriti/Immunefi report |
+| `/verify` | Report gate — independently re-derives a finding from its PoC bundle |
+| `/autopilot target.com [--paranoid\|--normal\|--yolo]` | Full autonomous loop with configurable checkpoints |
+
+<details>
+<summary><b>Recon, Enumeration & Scope</b></summary>
+
+| Command | What it does |
+|:---|:---|
+| `/scope <asset>` | Checks if an asset is in scope before you test it |
+| `/scope-aggregate <program-handle>` | Compiles every in-scope asset into a verified manifest |
+| `/surface target.com` | Ranked attack surface from recon + hunt memory |
+| `/cloud-recon --keyword <name> \| --cf-bypass <domain>` | Public S3/Azure/GCP buckets + CloudFlare-bypass origin IPs |
+| `/param-discover <url>` | Hidden HTTP parameters via Arjun/x8 |
+| `/secrets-hunt --filesystem\|--git\|--js-bundle\|--github-org` | Leaked credentials in source, git history, JS bundles, or a GitHub org |
+| `/takeover <subdomains-file>` | Subdomain takeover candidates |
+| `/scan-cves <host> [--year]` | Focused nuclei CVE sweep |
+| `/bypass-403 <url>` | 403/401 bypass technique matrix |
+| `/portscan <host>` | Open ports + non-HTTP services (SSH, DBs, Redis, Docker API, RDP) |
+| `/screenshot -l urls.txt` | Visual triage gallery for live hosts |
+| `/pickup target.com` | Resume a previous hunt, untested endpoints first |
+| `/intel target.com` | CVEs + disclosed reports relevant to a target |
+| `/osint-employees <target.com> [--with-linkedin]` | Employee names/email patterns for spray prep |
+| `/wordlist-gen <target>` | Company-specific password wordlist |
+
+</details>
+
+<details>
+<summary><b>Scanners (Web + LLM)</b></summary>
+
+| Command | What it does |
+|:---|:---|
+| `/cors <url>` | CORS misconfiguration (origin reflection, null-origin, credentialed) |
+| `/crlf <url>` | CRLF / response-splitting + host-header injection |
+| `/nosqli --login <url>` | NoSQL injection (operator bypass, `$where` timing) |
+| `/jwt-scan <token>` | Offline JWT toolkit — alg:none, RS256→HS256, secret crack |
+| `/oob --payloads <oob-domain>` | Out-of-band listener for blind SSRF/XXE/SQLi/RCE/Log4Shell |
+| `/sast <path>` | Semgrep security rulesets over fetched JS/source |
+| `/domxss "<url>"` | Confirms DOM XSS in a real headless browser |
+| `/llm-redteam --url <endpoint>` | Prompt-injection / jailbreak / exfil corpus runner |
+| `/llm-app-audit <agent-url-or-product>` | Black-box audit of a deployed AI agent |
+| `/oracle train\|rank\|score\|eval` | Self-learning lead prioritizer trained on hunt memory |
+
+</details>
+
+<details>
+<summary><b>Smart Contract (Web3)</b></summary>
+
+| Command | What it does |
+|:---|:---|
+| `/web3-audit <contract.sol>` | 10-class smart contract audit + Foundry PoC template |
+| `/token-scan <contract>` | Rug-pull scanner (mint authority, LP lock, honeypot, bonding curve) |
+
+</details>
+
+<details>
+<summary><b>Session, Credential & Utility</b></summary>
+
+| Command | What it does |
+|:---|:---|
+| `/dashboard [--port 8777]` | Local Hunt Dashboard — leads, surface, findings, reports, screenshots |
+| `/poc capture <url>` | Reproducible PoC evidence (curl, HAR, screenshot, redacted by default) |
+| `/breach-check <wordlist>` | HIBP k-anonymity breach-count enrichment for a password wordlist |
+| `/spray <url> --mode <mode>` | Password spray with hard guards (fails closed without scope) |
+| `/arsenal [tool]` | Lists installed external tools or prints an install hint |
+| `/remember` | Logs the current finding/signal to hunt memory |
+| `/memory-gc` | Inspects or rotates hunt-memory JSONL files |
+
+</details>
+
+### Specialist AI Agents (9 shipped)
+
+| Agent | Role |
+|:---|:---|
+| `recon-agent` | Subdomain enumeration + live host discovery under a verified scope manifest |
+| `recon-ranker` | Ranks attack surface by IDOR likelihood, API surface, past-success tech-stack match |
+| `validator` | Runs the 7-Question Gate + 4-gate checklist; kills weak/theoretical findings |
+| `report-writer` | Impact-first H1/Bugcrowd/Intigriti/Immunefi reports, no "could potentially" language |
+| `chain-builder` | Finds B/C findings to chain with an existing bug for higher severity |
+| `autopilot` | Full autonomous hunt loop with configurable checkpoints |
+| `web3-auditor` | Smart contract audit across 10 bug classes, ordered by real-world frequency |
+| `token-auditor` | Meme-coin/token rug-pull and security audit (EVM + Solana) |
+| `credential-hunter` | Chains wordlist-gen → osint-employees → breach-check, then hard-stops before spray |
+
+### Vulnerability Coverage
+
+<details>
+<summary><b>26 Web2 Vulnerability Classes</b></summary>
+
+IDOR/BOLA · Auth Bypass · XSS (stored/reflected/DOM) · SSRF · Business Logic ·
+Race Conditions · SQL Injection · OAuth/OIDC · File Upload→RCE · GraphQL Auth
+Bypass · LLM/Prompt Injection · API Misconfiguration (mass assignment, JWT,
+CORS) · Account Takeover · SSTI · Subdomain Takeover · Cloud/Infra Exposure ·
+HTTP Request Smuggling · Cache Poisoning · MFA/2FA Bypass · SAML/SSO Attack ·
+Error Disclosure/Debug Endpoints · CSS Injection · LFI→RCE · Insecure
+Deserialization · Dependency Confusion/Supply Chain · Padding Oracle/Crypto
+Misuse.
+
+</details>
+
+<details>
+<summary><b>10 Web3 / Smart Contract Bug Classes</b></summary>
+
+Accounting Desync · Access Control · Incomplete Code Path · Off-By-One ·
+Oracle Manipulation · ERC4626 Share Inflation · Reentrancy · Flash Loan Attack
+· Signature Replay · Proxy/Upgrade.
+
+</details>
+
+### Core Hunting Rules
+
+| # | Rule |
+|:-:|:---|
+| 1 | Read full scope first — only test what the program authorizes |
+| 2 | Real bugs only — "can an attacker do this right now?" If no, stop |
+| 3 | Kill weak findings early — a 30-second check saves hours of wasted reporting |
+| 4 | Never go out of scope — one wrong request can get you banned |
+| 5 | 5-minute rule — no progress after 5 minutes on a lead? Move on |
+| 6 | Validate before report — `/validate` before writing 30 minutes of report |
+| 7 | Impact first — test the worst-consequence bugs first |
+
+### Contributing
+
+```bash
+git checkout -b feature/your-contribution
+git commit -m "feat: short description"
+git push origin feature/your-contribution
+```
+
+---
+
+## 🔐 Security Architecture
 
 Not every boundary below is enforced the same way. Read the split before your
 first hunt.
@@ -71,14 +569,15 @@ first hunt.
 | **Post-enumeration filter** | Discovered hosts/URLs are re-checked before probing; out-of-scope entries quarantined to `scope/dropped_oos.txt`; checker crash aborts the run |
 | **Per-scanner gate** | `_scope_gate.sh` sourced by 10 scanners (vuln, secrets, 403, params, CVE, OSINT, takeover, cloud, GraphQL, wordlists) |
 | **Tool-call hooks** | Deterministic `PreToolUse` scope guard (`SCOPE_HOOK_BLOCK`) wired through `hooks/hooks.json` — unparseable input or missing/tampered manifest blocks |
+| **Spray hard-stop** | `_spray_oauth.py` / `_spray_http_form.py` fail closed (`exit 3`, 0 requests sent) without a compiled scope manifest, unless `RHODAWK_SPRAY_UNSAFE=1` is explicitly set |
 | **SSRF / hop-0** | `initial_host_blocked` gates verifier fetches, PoC capture and the fuzzer before any socket or browser launch (metadata/private/loopback always blocked) |
 | **CDN quarantine** | Pre-probe dnsx 3rd-party SaaS CNAME quarantine drops `*.zendesk.com`-style edge hosts before any packet leaves |
 | **Air-gapped egress PEP** | `rhodawk.proxy` 9-gate policy engine: every outbound request/CONNECT/redirect authorized against the SHA-256-verified manifest + `ProxyPolicyOverlay`; DNS-rebinding-resistant CNAME/IP gate with IP pinning; hash-chained audit ledger; 100-vector zero-leakage harness (`rhodawk proxy chaos-test`) |
-| **Credential vault** | `chmod 600 ~/.rhodawk/.env` (directory `0700`), atomic writes, one-time migration from the pre-2.0 data home |
+| **Credential vault** | `chmod 600 ~/.rhodawk/.env` (directory `0700`), atomic writes |
 | **Report gate** | Report-ready requires verifier-confirmed status **and** linked evidence **and** enforced scope |
-| **Data home** | All runtime artifacts live under `$RHODAWK_HOME` (default `~/.rhodawk`) — never the package install tree |
+| **Data home** | Recon, findings, reports, proxy audit logs and the vault live under `$RHODAWK_HOME` (default `~/.rhodawk`), never the package install tree — except `config.json`, which currently always resolves to `~/.rhodawk/config.json` (or `$RHODAWK_CONFIG_FILE` if set) regardless of `$RHODAWK_HOME` |
 
-**LLM-assisted (prompt-level — NOT hard boundaries):**
+**Model-assisted (prompt-level — NOT hard boundaries):**
 
 | Layer | Reality |
 |---|---|
@@ -89,11 +588,11 @@ first hunt.
 
 ![Architecture](assets/architecture.png)
 
-## 🧱 Air-Gapped Scope Enforcement Proxy (v2.1.0)
+### Air-Gapped Scope Enforcement Proxy
 
-Layers 1–4 are **process guardrails** on your machine: they gate what the
-tooling *tries to do*, but a misbehaving subprocess with raw sockets can
-still touch the network directly. **The enclave is different: it is a network
+Process-level guardrails (the table above) gate what the tooling *tries to
+do* on your machine, but a misbehaving subprocess with raw sockets can still
+touch the network directly. **The enclave is different: it is a network
 containment boundary.** `rhodawk recon|hunt --sandbox` runs the whole
 pipeline inside a Docker enclave whose `rhodawk-runner` container has **zero
 direct internet** (`pentest_net` is `internal: true`); every byte of egress
@@ -105,37 +604,12 @@ and destructive-verb firewalls, per-host token-bucket rate limiting,
 mandatory-header stamping, and a tamper-evident hash-chained audit ledger
 (`rhodawk proxy verify-audit` proves no entry was edited after the fact).
 
-Be honest with yourself about the two containment tiers: **the enclave
-is network containment** — even `curl --noproxy '*'` or
-`node -e "fetch(...)"` cannot leave the sandbox; **the local PEP
-(`rhodawk proxy start`) is a policy check on traffic that voluntarily
-crosses it** — a hostile process that bypasses the proxy env vars is not
-contained by it. For untrusted prompt-injection conditions, use
-`--sandbox`.
-
-```bash
-pipx install 'rhodawk-bounty-hunter[proxy]'   # mitmproxy + dnspython (PEP only)
-
-# One-shot sandboxed hunt (up -> run -> audit-verify -> down):
-rhodawk recon target.com --sandbox
-rhodawk hunt target.com --sandbox            # or export RHODAWK_SANDBOX=1
-
-# Or drive the enclave manually (no docker compose plumbing):
-rhodawk proxy up   --scope acme --build      # scope = handle or manifest path
-rhodawk proxy exec --scope acme -- curl -s https://in-scope-host/
-rhodawk proxy status; rhodawk proxy down --scope acme
-
-# Local-only PEP (no Docker) — points tools at http://127.0.0.1:8080:
-rhodawk proxy start --scope acme --listen 127.0.0.1:8080
-rhodawk recon target.com --proxy http://127.0.0.1:8080
-
-# Prove containment:
-rhodawk proxy chaos-test --mode hermetic     # 100 hostile vectors, offline, <1s
-rhodawk proxy verify-audit ~/.rhodawk/proxy/acme/audit/audit_chain.jsonl
-
-# Full VPS receipt (tcpdump + enclave + audit chain):
-sudo ./scripts/verify_zero_leakage.sh
-```
+Be honest with yourself about the two containment tiers: **the enclave is
+network containment** — even `curl --noproxy '*'` or `node -e
+"fetch(...)"` cannot leave the sandbox; **the local PEP (`rhodawk proxy
+start`) is a policy check on traffic that voluntarily crosses it** — a
+hostile process that bypasses the proxy env vars is not contained by it. For
+untrusted prompt-injection conditions, use `--sandbox`.
 
 Everything is parameterized (`$RHODAWK_PROXY_SUBNET`, `$RHODAWK_PROXY_IP`,
 `$RHODAWK_PROXY_PORT`, `$RHODAWK_PROXY_POLICY_FILE`, …) — no hardcoded
@@ -143,250 +617,163 @@ targets, subnets or paths; fixtures use RFC 2606/5737 documentation names
 only. See `docker/enclave/.env.example` and
 `rhodawk/proxy/chaos_egress_test.py --help`.
 
-## 🚀 Install
+---
 
-**PyPI (recommended):**
+## 🤝 MCP Server & Deterministic reconFTW Delegation
 
-```bash
-pipx install rhodawk-bounty-hunter
-# or
-uv tool install rhodawk-bounty-hunter
-```
-
-**npm (thin CLI wrapper around the PyPI package — it does NOT bundle the
-tool):** the wrapper chains to a pipx/pip-installed `rhodawk` binary (or falls
-back to `pipx run`); if the PyPI package is absent it prints an install hint.
-
-```bash
-pipx install rhodawk-bounty-hunter     # install the actual package first
-npm install -g @rhodawkai/bounty-hunter
-npx @rhodawkai/bounty-hunter doctor
-```
-
-**From source:**
-
-```bash
-git clone https://github.com/Rhodawk-AI/rhodawk-bounty-hunter.git
-cd rhodawk-bounty-hunter
-./install.sh --agent standalone
-```
-
-**Complete install matrix — every supported path:**
-
-| Install path | Command | What you get |
-| --- | --- | --- |
-| PyPI CLI (recommended) | `pipx install rhodawk-bounty-hunter` or `uv tool install rhodawk-bounty-hunter` | `rhodawk` + `rhodawk-agent` on PATH |
-| npm thin wrapper | `npm install -g @rhodawkai/bounty-hunter` | wrapper chaining to the PyPI package |
-| Repo standalone install | `./install.sh --agent standalone` | PEP 668-safe venv at `~/.rhodawk/venv` (editable install) + `rhodawk` / `rhodawk-agent` symlinks in `/usr/local/bin` (or `~/.local/bin`) |
-| Claude Code / coding-agent plugin + PreToolUse hook | `./install.sh --agent claude` (`--project` for repo-local) | skills, commands, agents + the hash-verified scope-guard hook in `settings.json` |
-| MCP client setup | `./install.sh --agent mcp` | MCP client config for Claude Code / OpenCode + `mcp` SDK install hint |
-| Every supported target | `./install.sh --agent all` | all of the plugin targets + MCP |
-| External binary arsenal | `./install_tools.sh` | subfinder, httpx, nuclei, katana, ffuf, nmap, … |
-| reconFTW gap-fill backing binaries | `./install_tools.sh --rtw-deps` | the 7 delegated reconFTW capabilities (ASN enum, …) |
-| Managed headless browser | `./install_tools.sh --browser` | managed Chromium for SPA crawling |
-
-**External security binaries are installed separately** via `./install_tools.sh`
-(subfinder, httpx, nuclei, katana, ffuf, nmap, …), with optional flags
-`--rtw-deps` (reconFTW gap-fill backing binaries) and `--browser` (managed
-Chromium) — the Python package alone
-only runs the gated pipeline shells that call them. **There is no official
-Docker image yet**: for isolation, bring your own container/VM and mount a
-volume at `RHODAWK_HOME` — everything the tool writes (recon, findings,
-reports, hunt-memory, vault, capabilities) lives under that one directory.
-
-## ⚡ Quick Start (5 Commands)
-
-```bash
-# 0. Configure an LLM brain first — hunt/validate/report need a provider
-#    (Ollama = free & local, or any hosted key via `rhodawk setup`)
-rhodawk setup
-
-# 1. Install the external arsenal + the managed Chromium (katana SPA crawling)
-./install_tools.sh
-
-# 2. Verify everything in <5 seconds (exit 1 on any FAIL)
-rhodawk doctor
-
-# 3. Compile the authoritative scope manifest for a program
-#    (or pin scope manually: rhodawk recon <target> --scope-domain '*.target.com')
-rhodawk scope-compile <program-handle>
-
-# 4. Run live, CDN-aware recon (fail-closed: out-of-scope target => exit 3, 0 packets)
-rhodawk recon <target>
-
-# 5. Hunt, validate, report (validate is interactive; report requires validation.json)
-rhodawk hunt <target> && rhodawk validate && rhodawk report
-```
-
-## 💻 CLI Reference
-
-| Command | What it does |
-|---|---|
-| `rhodawk setup` | Persist provider/model to `~/.rhodawk/config.json` |
-| `rhodawk doctor` | Fast environment diagnostic — PASS/WARN/FAIL + 1-line fixes |
-| `rhodawk scope-compile <handle>` | Compile the authoritative SHA-256 scope manifest |
-| `rhodawk recon <target>` | Scoped recon + AI surface analysis |
-| `rhodawk hunt <target>` | Full hunt pipeline (recon → hypothesis → clean-room verify) |
-| `rhodawk validate` | 7-Question Gate on a finding |
-| `rhodawk triage` | Fast triage (alias of validate) |
-| `rhodawk report` | Write a submission-ready bug report |
-| `rhodawk mcp` | MCP server / doctor / tool catalog |
-| `rhodawk providers` · `models` · `status` · `chat` | Provider and session tooling |
-
-**Agent slash commands** (Claude Code / OpenCode — 43 shipped; the core six):
-`/scope` · `/scope-aggregate` · `/recon` · `/hunt` · `/validate` · `/report`
-
-## 🤝 MCP — Drive RhodawkAI from Any Agent
-
-The bundled `rhodawk-mcp` server exposes the whole engine as typed MCP tools
-(`rhodawk_recon`, `rhodawk_hunt`, `rhodawk_compile_scope`, `rhodawk_validate`,
-…) with per-tool security metadata, approval levels, and server-side policy
-inputs. Every active tool requires a scope source and `approve=true`; read-only
-tools never touch the target. Wire it in one line:
+The bundled `rhodawk-mcp` server exposes the engine as ~24 typed MCP tools
+— including `rhodawk_research`, `rhodawk_recon`, `rhodawk_hunt`,
+`rhodawk_compile_scope`, `rhodawk_scope_check`, `rhodawk_validate`,
+`rhodawk_generate_report`, and read-only tools like `rhodawk_attack_surface`
+and `rhodawk_list_findings` — with per-tool security metadata, approval
+levels, and server-side policy inputs. Active tools require a scope source
+and `approve=true`; read-only tools never touch the target.
 
 ```bash
 claude mcp add rhodawk -- rhodawk mcp serve
+rhodawk mcp doctor
 ```
 
-## 🧠 Open-Weight & Multi-Provider AI
+**The MCP server accepts caller-supplied scope with approval.** A caller can
+declare its own `scope_domains` instead of compiling a verified manifest; the
+declaration is audited (`caller-supplied-scope`) but is not independently
+checked against a program's actual policy — prefer `rhodawk_compile_scope` /
+`rhodawk scope-compile` plus a verified manifest whenever the program is on a
+supported platform.
 
-- **Ollama** — 100% free, fully offline
-- **NVIDIA NIM** — open weights, hosted
-- **Groq · DeepSeek · Cerebras · Mistral · Gemini · Claude · OpenAI · Grok · OpenRouter · OrcaRouter · LiteLLM · Requesty** — auto-detected, free-first
+**Deterministic reconFTW delegation:** wherever the native pipeline hits a
+capability gap, a typed registry (`rhodawk/tools/capability_registry.py`)
+routes the work to reconFTW through a fixed flow: typed capability ID →
+native-parity guard → 7-day-TTL dedup → availability check → fail-closed
+scope gate → single-function reconFTW call in an isolated workdir. The 7
+verified capabilities: ASN/CIDR enumeration, DNS permutation, CDN/origin
+isolation, JS source-map secrets, virtual-host discovery, TLS IP pivots, and
+favicon fingerprinting. **Vulnerability scanning is never delegated** — the
+verifier spine stays local.
 
-```bash
-rhodawk setup        # pick a provider, paste a key, choose a model
-```
-
-## 🔧 Deterministic reconFTW Delegation
-
-Wherever the native pipeline hits a capability gap, a typed registry
-(`rhodawk/tools/capability_registry.py`) routes the work to reconFTW through a
-fixed six-step flow: typed capability ID → native-parity guard → 7-day-TTL dedup
-→ availability check → fail-closed scope gate → single-function reconFTW call in
-an isolated workdir. The 7 verified gap map covers ASN/CIDR enumeration, DNS
-permutation, CDN/origin isolation, JS source-map secrets, virtual-host
-discovery, TLS IP pivots, and favicon fingerprinting. Vulnerability scanning is
-never delegated — the verifier spine stays local.
+---
 
 ## 🔍 What Changed from Upstream `Agentic-Bug-Hunter`
 
 RhodawkAI Bounty Hunter is a standalone edition of the MIT-licensed
-[Agentic-Bug-Hunter](https://github.com/awarexone/Agentic-Bug-Hunter) framework
-(upstream commit `82f4512`). Attribution is preserved in [NOTICE](NOTICE). The
-412 shared files split into 199 byte-identical and 213 modified; the verified
-headline deltas:
+[Agentic-Bug-Hunter](https://github.com/awarexone/Agentic-Bug-Hunter)
+framework. Attribution is preserved in [NOTICE](NOTICE). Verified headline
+deltas:
 
 | Area | Upstream | RhodawkAI Edition |
 |---|---|---|
-| **Scope intake** | `scope_aggregator.sh` — substring handle matching, `*.` wildcards stripped, first-50 truncation | `rhodawk scope-compile`: paginated H1 REST (no 50-item cap), exact-handle match, SHA-256-sealed `CompiledScopeManifest`; tamper ⇒ hard block |
-| **Scope enforcement** | Engine CLI ran recon bare; only httpx redirect-following disabled in shell | Fail-closed pre-flight gate (`exit 3`, 0 packets), post-enumeration quarantine filter, `_scope_gate.sh` in 10 scanners, `PreToolUse` hook (`SCOPE_HOOK_BLOCK`) |
-| **MCP scope authority** | Caller could self-authorize (`scope_domains or [target]`) silently | Caller-supplied `scope_domains` are audited (`caller-supplied-scope`) and active modes additionally require `approve=true`; a verified manifest stays the preferred authority — this is a policy guardrail, not a hard boundary (see Honest Limitations) |
-| **SSRF / hop-0** | Only redirect hops checked; verifier `fetch()` and PoC `capture()` could hit metadata/private hosts; fuzzer ungated | One canonical hop-0 gate before any socket/browser launch in verifiers, PoC bundler and fuzzer; scope mandatory, fail-closed |
-| **TLS** | `CERT_NONE` fallback in `_spray_http_form.py` | Always `ssl.create_default_context()` |
-| **Secrets** | H1 tokens passed as CLI argv; no managed vault | `~/.rhodawk/.env` vault (0600/0700, atomic writes); tokens via env / mktemp header files, never argv |
-| **Subprocess** | Two `shell=True` scan invocations; bare `kill()` on timeout | argv lists only (except hardcoded version probes); whole process-group SIGKILL with reaping wait |
-| **Validation** | Evidence optional (`or not session_dir` hole) | Evidence **mandatory**; report-ready additionally requires `scope_enforced` |
-| **Recon output** | Flat `.txt` files, install-tree/CWD rooted | Canonical `recon_truth.json` + run-over-run `delta.json`; artifacts always under `$RHODAWK_HOME` |
+| **Scope intake** | Substring handle matching, wildcards stripped, truncated results | `rhodawk scope-compile`: paginated HackerOne REST (no cap), exact-handle match, SHA-256-sealed `CompiledScopeManifest`; tamper ⇒ hard block |
+| **Scope enforcement** | Recon ran with minimal guardrails | Fail-closed pre-flight gate (`exit 3`, 0 packets), post-enumeration quarantine filter, `_scope_gate.sh` in 10 scanners, `PreToolUse` hook (`SCOPE_HOOK_BLOCK`) |
+| **MCP scope authority** | Caller could self-authorize silently | Caller-supplied `scope_domains` are audited and active modes additionally require `approve=true`; a verified manifest stays the preferred authority — a policy guardrail, not a hard boundary (see [Honest Limitations](#️-honest-limitations--responsible-use)) |
+| **SSRF / hop-0** | Partial coverage | One canonical hop-0 gate before any socket/browser launch in verifiers, PoC bundler and fuzzer; scope mandatory, fail-closed |
+| **TLS** | Fallback insecure context in one spray path | Always `ssl.create_default_context()` |
+| **Secrets** | Tokens passed on the CLI; no managed vault | `~/.rhodawk/.env` vault (`0600`/`0700`, atomic writes); tokens via env/temp header files, never argv |
+| **Validation** | Evidence optional | Evidence **mandatory**; report-ready additionally requires `scope_enforced` |
+| **Recon output** | Flat text files | Canonical `recon_truth.json` + run-over-run `delta.json`, always under `$RHODAWK_HOME` |
 | **Capability gaps** | — | Deterministic reconFTW delegation: 7 typed capability IDs, pinned checkout, 7-day dedup, fail-closed scope pre/post call |
-| **LLM providers** | fluxion + 14 providers, env-only | fluxion removed; **NVIDIA NIM added**; provider/keys persist in `config.json` |
-| **Removed** | — | `netflix-privacy-analysis/` doc project, 8 `docs/phase*.md`, sponsor assets |
+| **Air-gapped proxy / enclave** | — | 9-gate scope-enforcement PEP + Docker enclave, 100-vector zero-leakage harness |
+| **LLM providers** | Fewer providers, env-only | Expanded provider set (Ollama, NVIDIA NIM, Groq, DeepSeek, Cerebras, Mistral, Gemini/Antigravity OAuth, Claude, OpenAI, Grok, OpenRouter, OrcaRouter, LiteLLM, Requesty); provider/keys persist in `config.json`/`.env` |
 
-## 📊 Benchmarks
+See [BENCHMARKS.md](BENCHMARKS.md) and [CHANGELOG.md](CHANGELOG.md) for
+versioned numbers and reproducible methodology — this table stays evergreen
+on purpose and doesn't pin specific commits or file counts.
 
-Timed, per-domain, honestly annotated — RhodawkAI Bounty Hunter vs the upstream
-baseline vs standalone reconFTW: see [BENCHMARKS.md](BENCHMARKS.md) and
-[.github/benchmarks.md](.github/benchmarks.md).
+---
 
 ## 📁 Project Structure
 
 ```
-rhodawk/            the Python package (engine, brain, MCP, tools, prompts)
-commands/           43 agent slash commands
-skills/             25 methodology + toolkit skills
-hooks/hooks.json    PreToolUse deterministic scope hooks
-demo/               local vulnerable demo lab (demo-lab.rhodawkai.test)
-docs/               deep-dive documentation
-site/               project landing page
+rhodawk/                the Python package
+├── engine.py           standalone CLI ('rhodawk' entry point)
+├── agent.py            LangGraph-style ReAct hunting agent ('rhodawk-agent')
+├── brain.py            multi-provider LLM layer
+├── agents/             9 specialist agent prompts (recon-agent, validator, …)
+├── proxy/              air-gapped scope-enforcement PEP (config, dns_guard, addon, chaos test)
+├── mcp/                rhodawk-mcp server + Burp/Caido/HackerOne MCP clients
+├── prompts/            kernel.md and other agent system prompts
+├── tools/              ~35 Python/shell scanner + pipeline modules
+└── wordlists/          curated wordlists
+
+commands/               42 agent slash commands (/recon /hunt /validate /report …)
+skills/                 25 methodology + toolkit skills
+hooks/hooks.json        PreToolUse deterministic scope hook
+docker/enclave/         Dockerfiles + compose for the local enclave (proxy + runner)
+scripts/                verify_zero_leakage.sh, full_hunt.sh, dork_runner.py
+demo/                   intentionally-vulnerable local practice lab (demo/app.py)
+tests/                  pytest regression suite
+docs/                   deep-dive documentation
+web3/                   smart contract audit guide
+site/                   project landing page
 ```
+
+---
 
 ## ⚠️ Honest Limitations & Responsible Use
 
-Read this before your first hunt — several boundaries are prompt-level, and a
-few caveats are structural.
+Read this before your first hunt — several boundaries are prompt-level, and
+a few caveats are structural.
 
 **Limitations:**
 
-- **Authorized targets only.** The scope gate is fail-closed: a manifest-less
-  `_scope_gate.sh` run blocks with `exit 3` before any probe (unless
-  `RHODAWK_SCOPE_UNSAFE=1` is set explicitly for authorized local testing), and
-  non-loopback `curl`/`wget` without a resolvable manifest are blocked by the
-  `PreToolUse` hook unless `RHODAWK_HOOK_ALLOW_UNSCOPED_FETCH=1`. IP/CIDR
-  targets self-scope. **You are the authorization layer of last resort.**
+- **Authorized targets only.** The scope gate is fail-closed: a
+  manifest-less run blocks with `exit 3` before any probe (unless
+  `RHODAWK_SCOPE_UNSAFE=1` is set explicitly for authorized local testing),
+  and non-loopback `curl`/`wget` without a resolvable manifest are blocked
+  by the `PreToolUse` hook unless `RHODAWK_HOOK_ALLOW_UNSCOPED_FETCH=1`.
+  IP/CIDR targets self-scope. **You are the authorization layer of last
+  resort.**
 - **Scope manifests are tamper-evident, not signed.** The SHA-256 detects
   modification, not authorship: whoever can write `compiled_scope.json` (a
-  0700/0600 home) can authorize that scope. Protect your `RHODAWK_HOME`.
+  `0700`/`0600` home) can authorize that scope. Protect your
+  `$RHODAWK_HOME`.
+- **`config.json` does not follow `$RHODAWK_HOME`.** Recon, findings,
+  reports, the proxy audit tree and the credential vault all live under
+  `$RHODAWK_HOME` — but `config.json` currently always resolves to
+  `~/.rhodawk/config.json`, overridable only via `$RHODAWK_CONFIG_FILE`, not
+  `$RHODAWK_HOME`. If you isolate environments by `$RHODAWK_HOME`, your
+  provider/model selection is still shared unless you also set
+  `$RHODAWK_CONFIG_FILE`.
 - **The `PreToolUse` hook is a command-level guardrail, not a network
-  security boundary.** It fails closed on out-of-scope/unscoped `curl`/`wget`
-  targets and direct scanner invocations, and blocks active recon/hunt tools
-  without a verified manifest — but it classifies command text; it does not
-  inspect packets or constrain the processes it fails to classify. Concretely,
-  these shapes are KNOWN to slip past classification today: a scheme-less
-  `curl example.com` (no URL scheme to match), `node -e 'fetch(...)'`, a
-  Python script written to disk and then executed (two individually benign
-  commands), a `curl` whose URL is assembled from shell variables
-  (`U=https://example.com; curl "$U"`), and the running agent setting its own
-  `RHODAWK_SCOPE_UNSAFE=1` or `RHODAWK_HOOK_ALLOW_UNSCOPED_FETCH=1` in a
-  command's environment. Treat the hook as an audit trail with teeth for the
-  common accidental cases, not as a sandbox.
-- **The MCP server accepts caller-supplied scope with approval.**
-  `rhodawk_research(scope_domains=[...], approve=true)` lets the MCP client
-  declare its own scope instead of compiling a verified manifest; the
-  declaration is audited to `hunt-memory/audit.jsonl` (`caller-supplied-scope`),
-  but it is not independently checked against a program's actual policy.
-  Prefer `rhodawk_compile_scope` + a verified manifest whenever the program
-  is on a supported platform.
-- **HTTP guard caveats (both editions):** no scheme allowlist (`file://`), no
-  port allowlist, and a DNS-rebinding TOCTOU window in the shared HTTP guard;
-  the fuzzer's target check is pre-flight, not a connection pin.
-- **Operator-supplied spray targets are ungated:** `_spray_oauth.py` /
-  `_spray_http_form.py` send to whatever URL you pass — point them only at
-  programs whose policy explicitly allows credential-spray testing.
+  security boundary.** It classifies command text; it does not inspect
+  packets or constrain processes it fails to classify. Treat it as an audit
+  trail with teeth for common accidental cases, not as a sandbox.
+- **The MCP server accepts caller-supplied scope with approval** — see
+  [MCP Server](#-mcp-server--deterministic-reconftw-delegation). Prefer a
+  verified manifest whenever the program is on a supported platform.
+- **Operator-supplied spray targets fail closed by default.**
+  `_spray_oauth.py` / `_spray_http_form.py` send 0 requests without a
+  compiled scope manifest unless `RHODAWK_SPRAY_UNSAFE=1` is explicitly set
+  — point them only at programs whose policy allows credential-spray
+  testing.
 - **7-Question Gate verdicts are model-judged** (SUBMIT/CHAIN/DROP); the
-  deterministic kill/chain/identity/evidence gates in `validate_core.py` are
-  the backstop. Never submit without reading the evidence yourself.
-- **Secret stripping is allowlist-shaped, not absolute.** The main scanner
-  spawns (`rhodawk recon` / `rhodawk hunt` children) run through
-  `safe_scanner_env()`, which strips both the named vault, LLM, VCS and cloud
-  token sets (GitHub/AWS/npm/PyPI credentials included) AND any unlisted
-  secret-suffixed variable name (`*_API_KEY`, `*_TOKEN`, `*_SECRET`,
-  `*_PASSWORD`, ..., case-insensitive); the recon-provider keys
-  (`PDCP_API_KEY`, `CHAOS_API_KEY`) and the `RHODAWK_AUTH_*` session wiring
-  stay intact. The exploit-exec path runs with a stricter env allowlist.
-  Tools you launch yourself outside those entrypoints still see your full
-  interactive environment.
+  deterministic evidence/scope/SSRF gates in `validate_core.py` are the
+  backstop. Never submit without reading the evidence yourself.
 - **Platform coverage:** scope compilation is HackerOne-only today;
-  Bugcrowd/Intigriti/YesWeHack are vault-only. No official Docker image.
-- **Benchmarks are environment-specific** (5 authorized vulnweb/scanme domains,
-  one VPS) — treat [BENCHMARKS.md](BENCHMARKS.md) as reproducible methodology,
-  not a guarantee.
+  Bugcrowd/Intigriti/YesWeHack are vault-only. There is no official
+  prebuilt Docker image on a public registry — the enclave images are
+  built locally on demand from `docker/enclave/`.
+- **Benchmarks are environment-specific.** Treat [BENCHMARKS.md](BENCHMARKS.md)
+  as reproducible methodology, not a guarantee.
 
 **Responsible use:**
 
-1. Hunt **only** programs whose policy authorizes you — `scope-compile` exists
-   so you never have to trust a pasted target list.
+1. Hunt **only** programs whose policy authorizes you — `scope-compile`
+   exists so you never have to trust a pasted target list.
 2. Respect `max_rps` and `mandatory_headers` from the program policy — the
    manifest enforces them as pipeline defaults.
 3. Validate before reporting: a finding without linked evidence is never
    report-ready; use `rhodawk validate` and attach the PoC bundle.
-4. Keep upstream attribution ([NOTICE](NOTICE)) intact — this edition is built
-   on an MIT-licensed framework.
+4. Keep upstream attribution ([NOTICE](NOTICE)) intact — this edition is
+   built on an MIT-licensed framework.
+
+---
 
 ## ❤️ Credits & Attribution
 
-RhodawkAI Bounty Hunter is a standalone edition built on an MIT-licensed
-upstream framework. Upstream attribution is preserved in [NOTICE](NOTICE) —
-please keep it intact in redistributions.
+RhodawkAI Bounty Hunter is a standalone edition built on the MIT-licensed
+[Agentic-Bug-Hunter](https://github.com/awarexone/Agentic-Bug-Hunter)
+framework. Upstream attribution is preserved in [NOTICE](NOTICE) — please
+keep it intact in redistributions.
 
 ## License
 

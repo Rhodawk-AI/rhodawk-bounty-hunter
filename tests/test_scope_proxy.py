@@ -994,6 +994,86 @@ class TestEnclaveHelpers:
         assert stat.S_IMODE(base.stat().st_mode) == 0o700
 
 
+# ── 10c. scope-compile primary+mirror dedup (v2.1.2) ─────────────────────────
+
+class TestScopeMirrorDedup:
+    """`rhodawk scope-compile <handle>` writes BOTH the primary
+    ``recon/<handle>/scope/compiled_scope.json`` and the mirror
+    ``scope/<handle>_compiled_scope.json`` with an identical
+    manifest_sha256. Resolving the handle must treat that pair as ONE
+    authority — dedupe to the primary path — while staying fail-closed
+    (EnclaveError == CLI exit 3) on candidates whose sealed hashes differ
+    or on any tampered/corrupt copy."""
+
+    def _install_pair(self, home: Path, handle: str = "acme") -> Path:
+        """Write a valid manifest to the primary recon location and copy it
+        byte-for-byte to the scope/ mirror. Returns the primary path."""
+        from contracts.scope import CompiledScopeManifest  # noqa: PLC0415
+        manifest = CompiledScopeManifest(
+            program_handle=handle,
+            allow_patterns=[IN_SCOPE_WILD],
+            exclude_patterns=[],
+            mandatory_headers={"X-Bug-Bounty": handle},
+            max_rps=5.0,
+        )
+        primary_dir = home / "recon" / handle / "scope"
+        primary_dir.mkdir(parents=True, exist_ok=True)
+        primary = manifest.save(primary_dir / "compiled_scope.json")
+        mirror_dir = home / "scope"
+        mirror_dir.mkdir(parents=True, exist_ok=True)
+        (mirror_dir / f"{handle}_compiled_scope.json").write_text(
+            primary.read_text(encoding="utf-8"), encoding="utf-8")
+        return primary
+
+    def test_identical_mirror_resolves_to_primary(self, tmp_path):
+        """scope-compile's primary+mirror pair (same manifest_sha256) is ONE
+        authority: the handle resolves deterministically to the primary
+        recon/<handle>/scope/compiled_scope.json instead of erroring with
+        '2 manifests share program handle'."""
+        home = tmp_path / "home"
+        primary = self._install_pair(home)
+        resolved = resolve_manifest_arg("acme", home=home)
+        assert resolved == primary
+        assert resolved.parent == home / "recon" / "acme" / "scope"
+
+    def test_diverging_hashes_fail_closed(self, tmp_path):
+        """Two VALID candidates for one handle whose sealed hashes differ are
+        a real ambiguity — still fail closed (exit 3)."""
+        from contracts.scope import CompiledScopeManifest  # noqa: PLC0415
+        home = tmp_path / "home"
+        self._install_pair(home)
+        divergent = CompiledScopeManifest(
+            program_handle="acme",
+            allow_patterns=["*.DIFFERENT.example"],
+            exclude_patterns=[],
+            mandatory_headers={"X-Bug-Bounty": "acme"},
+            max_rps=5.0,
+        )
+        (home / "scope" / "acme_compiled_scope.json").write_text(
+            divergent.save(tmp_path / "divergent.json").read_text(
+                encoding="utf-8"), encoding="utf-8")
+        with pytest.raises(EnclaveError) as excinfo:
+            resolve_manifest_arg("acme", home=home)
+        assert "share program handle" in str(excinfo.value)
+
+    def test_tampered_mirror_fails_closed_despite_intact_primary(
+            self, tmp_path):
+        """A 1-byte-tampered mirror fails closed even though the primary is
+        intact — a diverged sealed authority is a tamper signal, never a
+        silent skip (exit 3)."""
+        home = tmp_path / "home"
+        self._install_pair(home)
+        mirror = home / "scope" / "acme_compiled_scope.json"
+        raw = json.loads(mirror.read_text(encoding="utf-8"))
+        raw["max_rps"] = 1.0                      # breaks the sealed hash
+        mirror.write_text(json.dumps(raw, indent=2, sort_keys=True),
+                          encoding="utf-8")
+        with pytest.raises(EnclaveError) as excinfo:
+            resolve_manifest_arg("acme", home=home)
+        assert "SHA-256 integrity" in str(excinfo.value)
+        assert str(mirror) in str(excinfo.value)
+
+
 class TestEnclaveUidMapping:
     """Bind-mount writability strategy (root vs non-root host users)."""
 

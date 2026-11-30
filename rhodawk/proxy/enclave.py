@@ -128,6 +128,19 @@ def _load_manifest_strict(path: Path):
         raise EnclaveError(f"scope manifest unreadable: {path} ({exc})") from None
 
 
+def _prefers_primary_manifest(a: Path, b: Path) -> bool:
+    """True when ``a`` is the primary ``recon/<handle>/scope/...`` copy and
+    ``b`` is not (the mirror under ``<home>/scope/*_compiled_scope.json``
+    loses); shallower path wins the tiebreak. Mirrors
+    ``tools.scope_checker._prefers_primary`` so both resolvers return the
+    same canonical artifact for the same layout."""
+    a_primary = "recon" in a.parts and a.name == "compiled_scope.json"
+    b_primary = "recon" in b.parts and b.name == "compiled_scope.json"
+    if a_primary != b_primary:
+        return a_primary
+    return len(a.parts) <= len(b.parts)
+
+
 def resolve_manifest_arg(value: str, home: Path | None = None) -> Path:
     """Resolve ``--scope <handle_or_manifest>`` to a verified manifest path.
 
@@ -135,8 +148,11 @@ def resolve_manifest_arg(value: str, home: Path | None = None) -> Path:
       1. an existing file path (verified immediately — fail closed);
       2. a program-handle match across
          ``<home>/recon/*/scope/compiled_scope.json`` and
-         ``<home>/scope/*_compiled_scope.json`` (unique match required;
-         ambiguity or tampered-only candidates raise EnclaveError);
+         ``<home>/scope/*_compiled_scope.json``. Every candidate is
+         hash-verified (``require_valid_hash=True``); the scope-compile
+         primary+mirror pair (identical ``manifest_sha256``) dedupes to the
+         primary copy, while tampered/corrupt candidates or valid copies
+         that disagree on the sealed hash raise EnclaveError;
       3. anything else (a bare target domain) — delegated to the shared
          ``tools.scope_checker.resolve_scope_manifest`` auto-matcher.
 
@@ -154,8 +170,16 @@ def resolve_manifest_arg(value: str, home: Path | None = None) -> Path:
 
     # Program-handle match over the data home (mirrors the resolver's
     # fail-closed dedup: hash-dedup, primary copy preferred, ambiguity error).
+    # v2.1.2: `rhodawk scope-compile <handle>` writes BOTH the primary
+    # recon/<handle>/scope/compiled_scope.json AND the mirror
+    # scope/<handle>_compiled_scope.json with an identical manifest_sha256 —
+    # that pair is ONE authority, not an ambiguity. Every candidate is still
+    # hash-verified (require_valid_hash=True): a tampered/corrupt copy fails
+    # closed even when its twin is intact, valid copies that disagree on the
+    # sealed hash stay an ambiguity error, and agreeing copies dedupe down
+    # to the canonical primary path.
     seen: set = set()
-    found: list = []
+    matches: list = []           # (path, manifest) — hash-verified only
     tampered: list = []
     for pattern in ("recon/*/scope/compiled_scope.json",
                     "scope/*_compiled_scope.json"):
@@ -171,20 +195,33 @@ def resolve_manifest_arg(value: str, home: Path | None = None) -> Path:
                     tampered.append(key)
                     continue
                 if m.program_handle == value.lower():
-                    found.append(p)
+                    matches.append((p, m))
         except OSError:
             continue
-    if len(found) == 1:
-        return found[0]
-    if len(found) > 1:
-        raise EnclaveError(
-            f"{len(found)} manifests share program handle {value!r}: "
-            + ", ".join(str(p) for p in found)
-            + " — pass the exact manifest path to disambiguate (fail-closed)")
     if tampered:
+        # Fail closed BEFORE any dedupe: a sealed scope authority whose
+        # copy diverged is a tamper signal — never a silent skip.
         raise EnclaveError(
             "candidate scope manifest(s) failed SHA-256 integrity "
             "validation: " + ", ".join(sorted(tampered)))
+    if len(matches) == 1:
+        return matches[0][0]
+    if len(matches) > 1:
+        # Deduplicate by manifest_sha256; the primary recon/<handle>/scope
+        # copy wins over its mirror so the returned path is the canonical
+        # artifact (same contract as the target-based auto-matcher).
+        by_hash: dict = {}
+        for cand, m in matches:
+            h = m.manifest_sha256
+            keep = by_hash.get(h)
+            if keep is None or _prefers_primary_manifest(cand, keep):
+                by_hash[h] = cand
+        if len(by_hash) == 1:
+            return next(iter(by_hash.values()))
+        raise EnclaveError(
+            f"{len(by_hash)} manifests share program handle {value!r}: "
+            + ", ".join(str(p) for p in sorted(by_hash.values(), key=str))
+            + " — pass the exact manifest path to disambiguate (fail-closed)")
 
     # Fall back to the shared target-based auto-matcher (also fail-closed).
     try:  # package-qualified first (installed wheel exposes only rhodawk.*)
