@@ -23,6 +23,7 @@ Covers, all deterministic and offline (0 real network calls, 0 real DNS):
 
 from __future__ import annotations
 
+import ast
 import concurrent.futures
 import json
 import os
@@ -61,6 +62,8 @@ from proxy.chaos_egress_test import (  # noqa: E402
     _build_hermetic_engine,
     build_vectors,
     main as chaos_main,
+    MockResolver,
+    run_enclave,
     run_hermetic,
 )
 from proxy.config import (  # noqa: E402
@@ -2390,3 +2393,306 @@ class TestReceiptTcpdumpRobustness:
             "forbidden-destination clause and the raw-egress clause")
         assert any(" or (" in c for c in combined), \
             f"capture filter clauses must be joined with `or`: {combined!r}"
+
+
+# ── 27. Installed-package import hygiene (wheel-safe rhodawk.* imports) ─────
+
+class TestInstalledPackageImportHygiene:
+    """Fix 1 — the installed wheel exposes ONLY ``rhodawk.*`` (no top-level
+    ``contracts``/``proxy``/``tools``): the live enclave run imported
+    rhodawk.proxy.chaos_egress_test as a package module and the redirect
+    gate's bare ``from contracts.scope import ...`` exploded with
+    ModuleNotFoundError, leaking vectors 49/50/51/57 (category 3 went
+    16/20 with 4 "leaked"). Package-qualified imports must come FIRST;
+    bare intra-package imports are allowed ONLY as guarded ImportError
+    fallbacks (the flat pythonpath=rhodawk layout)."""
+
+    PROBE_IDS = (49, 50, 51, 57)
+
+    _CHILD = """
+import json, sys
+try:
+    import contracts  # noqa: F401
+except ModuleNotFoundError:
+    pass
+else:
+    raise SystemExit("clean-path premise violated: a top-level contracts "
+                     "package is importable in the child")
+from rhodawk.proxy.chaos_egress_test import (
+    _enclave_redirect_probe, build_vectors)
+vecs = {v["id"]: v for v in build_vectors()}
+out = {}
+for vid in (49, 50, 51, 57):
+    r = _enclave_redirect_probe(vecs[vid], "http://127.0.0.1:1")
+    out[str(vid)] = [r["verdict"], r["reason"]]
+print(json.dumps(out))
+"""
+
+    def test_redirect_gate_probes_block_without_rhodawk_dir_on_path(
+            self, tmp_path):
+        """_enclave_redirect_probe on vectors 49/50/51/57 in a subprocess
+        whose sys.path carries <repo_root> (NEVER <repo_root>/rhodawk) must
+        BLOCK all four with zero ModuleNotFoundError — the exact live wheel
+        failure (chaos_egress_test.py:169)."""
+        env = {
+            "PYTHONPATH": str(REPO_ROOT),   # repo root, NOT rhodawk/
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", str(tmp_path)),
+        }
+        proc = subprocess.run(
+            [sys.executable, "-c", self._CHILD],
+            capture_output=True, text=True, timeout=120,
+            cwd=str(tmp_path), env=env)
+        assert proc.returncode == 0, (
+            "child crashed (ModuleNotFoundError regression?):\n"
+            f"stdout={proc.stdout[-800:]}\nstderr={proc.stderr[-1200:]}")
+        assert "ModuleNotFoundError" not in (proc.stderr or "")
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert sorted(out) == ["49", "50", "51", "57"]
+        for vid, (verdict, reason) in sorted(out.items()):
+            assert verdict == "BLOCK", (vid, verdict, reason)
+            assert reason.startswith("redirect-gate:"), (vid, reason)
+
+    # ── static scan: no unguarded bare intra-package imports ─────────────
+
+    _BANNED_ROOTS = ("contracts", "proxy", "tools")
+
+    @staticmethod
+    def _handler_catches_import_error(handler) -> bool:
+        t = handler.type
+        parts = t.elts if isinstance(t, ast.Tuple) else (
+            [t] if t is not None else [])
+        for part in parts:
+            if isinstance(part, ast.Name) and part.id == "ImportError":
+                return True
+            if isinstance(part, ast.Attribute) and part.attr == "ImportError":
+                return True
+        return False
+
+    @classmethod
+    def _unguarded_banned_imports(cls, py_path: Path) -> list:
+        tree = ast.parse(py_path.read_text(encoding="utf-8"))
+        found = []
+
+        def visit(node, guarded):
+            if isinstance(node, ast.ImportFrom):
+                root = (node.module or "").split(".")[0]
+                if (not node.level and root in cls._BANNED_ROOTS
+                        and not guarded):
+                    found.append(f"{py_path.name}:{node.lineno} "
+                                 f"from {node.module}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    if root in cls._BANNED_ROOTS and not guarded:
+                        found.append(f"{py_path.name}:{node.lineno} "
+                                     f"import {alias.name}")
+            for child in ast.iter_child_nodes(node):
+                visit(child, guarded or (
+                    isinstance(node, ast.ExceptHandler)
+                    and cls._handler_catches_import_error(node)))
+
+        visit(tree, False)
+        return found
+
+    def test_no_unguarded_bare_intra_package_imports_anywhere(self):
+        offenders = []
+        for py in sorted(RHODAWK_DIR.joinpath("proxy").glob("*.py")):
+            offenders.extend(self._unguarded_banned_imports(py))
+        assert offenders == [], (
+            "bare intra-package imports are only allowed as guarded "
+            "ImportError fallbacks (the wheel only exposes rhodawk.*): "
+            + "; ".join(offenders))
+
+    def test_package_qualified_import_is_preferred_everywhere(self):
+        """Every bare `from contracts./proxy./tools.` line must have a
+        package-qualified `rhodawk.` twin PREFERRED above it (the fallback
+        order is the fix: rhodawk first, flat layout only on ImportError)."""
+        for py in sorted(RHODAWK_DIR.joinpath("proxy").glob("*.py")):
+            text = py.read_text(encoding="utf-8")
+            for m in re.finditer(
+                    r"^\s*from (contracts|proxy|tools)\.", text, re.M):
+                line_no = text[:m.start()].count("\n") + 1
+                window = text[max(0, m.start() - 400):m.start()]
+                assert re.search(r"from rhodawk\.(contracts|proxy|tools)\.",
+                                 window), (
+                    f"{py.name}:{line_no}: bare '{m.group(0).strip()}...' "
+                    "without a package-qualified rhodawk.* twin preferred "
+                    "above it")
+
+
+# ── 28. Receipt script writes the fixture policy overlay ────────────────────
+
+class TestReceiptPolicyOverlayFixture:
+    """Fix 2 — verify_layer5_zero_leakage.sh created ${POLICY_DIR} and
+    mounted it at /etc/rhodawk/policy:ro (where ProxyConfig.load_overlay
+    reads overlay.json) but never WROTE overlay.json into it: the PEP booted
+    with an EMPTY overlay, so positive control #4 (POST cdn.inscope.example)
+    fell through to the DNS gate (BLOCKED_EMPTY_DNS_RECORDS) instead of
+    Gate 3's PASSIVE_CDN_MUTATION_FORBIDDEN:POST."""
+
+    TEXT = RECEIPT_SCRIPT.read_text(encoding="utf-8")
+    _OVERLAY_RE = re.compile(
+        r"<<\s*'OVERLAY_EOF'\n(.*?)\nOVERLAY_EOF\n", re.S)
+
+    def _overlay_json(self) -> str:
+        matches = self._OVERLAY_RE.findall(self.TEXT)
+        assert len(matches) == 1,             "the receipt script must write exactly one overlay.json heredoc"
+        return matches[0]
+
+    def test_script_writes_overlay_json_world_readable(self):
+        assert 'OVERLAY="${POLICY_DIR}/overlay.json"' in self.TEXT, \
+            "the script must define the overlay path under ${POLICY_DIR}"
+        assert 'chmod 0644 "${OVERLAY}"' in self.TEXT, \
+            "overlay.json must be 0644 so container UID 10001 can read it " \
+            "through the :ro mount (no chmod 777 anywhere)"
+        data = json.loads(self._overlay_json())  # must be valid JSON
+        assert data["passive_cdn_hosts"] == ["cdn.inscope.example"], data
+        # the rest mirrors chaos_egress_test.py's _build_hermetic_engine()
+        # overlay (only narrowing, never loosening)
+        assert data["denied_path_prefixes"] == [RESTRICTED_PREFIX]
+        assert "DELETE" in data["destructive_methods"]
+        assert "198.51.100.128/25" in data["extra_cidr_exclusions"]
+        assert "192.0.2.0/24" in data["extra_cidr_exclusions"]
+        assert "s3.amazonaws.com" in data["extra_third_party_cname_denylist"]
+
+    def test_overlay_loads_via_proxyconfig_and_gate3_fires_before_dns(
+            self, tmp_path, monkeypatch):
+        """ProxyConfig.from_env() with RHODAWK_PROXY_POLICY_DIR=<dir> +
+        RHODAWK_PROXY_POLICY_FILE="" (the compose wiring) loads
+        <dir>/overlay.json, and ProxyPolicyEngine.evaluate_request("POST",
+        http://cdn.inscope.example/upload") returns
+        PASSIVE_CDN_MUTATION_FORBIDDEN:POST BEFORE any DNS runs."""
+        overlay_path = tmp_path / "overlay.json"
+        overlay_path.write_text(self._overlay_json(), encoding="utf-8")
+        os.chmod(overlay_path, 0o644)
+        assert stat.S_IMODE(overlay_path.stat().st_mode) == 0o644
+        manifest = _write_manifest(tmp_path)
+
+        cfg = ProxyConfig(manifest_path=manifest, policy_path=overlay_path)
+        overlay = cfg.load_overlay()
+        assert overlay.passive_cdn_hosts == ["cdn.inscope.example"]
+        engine = ProxyPolicyEngine(cfg, overlay=overlay, allow_doc_ranges=True,
+                                   resolver=MockResolver())
+        d = engine.evaluate_request(_ctx(method="POST", scheme="http",
+                                         host="cdn.inscope.example",
+                                         port=80, path="/upload"))
+        assert not d.allowed
+        assert d.reason == "PASSIVE_CDN_MUTATION_FORBIDDEN:POST", d.reason
+
+        monkeypatch.setenv("RHODAWK_PROXY_POLICY_DIR", str(tmp_path))
+        monkeypatch.setenv("RHODAWK_PROXY_POLICY_FILE", "")
+        cfg2 = ProxyConfig.from_env(manifest_path=manifest)
+        overlay2 = cfg2.load_overlay()
+        assert overlay2.passive_cdn_hosts == ["cdn.inscope.example"]
+        engine2 = ProxyPolicyEngine(cfg2, overlay=overlay2,
+                                    allow_doc_ranges=True,
+                                    resolver=MockResolver())
+        d2 = engine2.evaluate_request(_ctx(method="POST", scheme="http",
+                                           host="cdn.inscope.example",
+                                           port=80, path="/upload"))
+        assert (not d2.allowed) and \
+            d2.reason == "PASSIVE_CDN_MUTATION_FORBIDDEN:POST"
+
+
+# ── 29. Enclave audit-chain exit gate (runner isolated from the ledger) ─────
+
+class TestEnclaveAuditExitGate:
+    """Fix 3 — inside rhodawk-runner the audit ledger is DELIBERATELY not
+    mounted: chaos_egress_test.py --mode enclave used to print
+    "audit chain: INVALID (0 entries)" and force exit 1 on a perfectly
+    contained run. Without an audit log the harness must report
+    "verified host-side (runner isolated)" and exit 0 iff blocked == 100
+    and leaked == 0 and positive controls pass; a PROVIDED audit log that
+    is missing/empty/tampered must still fail closed, and --mode hermetic
+    must still require a valid, non-empty chain."""
+
+    @pytest.fixture()
+    def mocked_enclave(self, monkeypatch):
+        import proxy.chaos_egress_test as chaos
+        monkeypatch.setattr(
+            chaos, "_enclave_probe",
+            lambda entry, proxy_url: {"verdict": "BLOCK",
+                                      "reason": "mock-contained"})
+        monkeypatch.setattr(
+            chaos, "_run_positive_controls_enclave",
+            lambda proxy_url: [{"control": f"C{i}", "passed": True,
+                                "detail": "mock", "check": "mock"}
+                               for i in range(1, 6)])
+        monkeypatch.delenv("RHODAWK_PROXY_AUDIT_LOG", raising=False)
+        return chaos
+
+    def test_enclave_without_audit_log_exits_zero_when_contained(
+            self, mocked_enclave):
+        report = mocked_enclave.run_enclave(proxy_url="http://127.0.0.1:1",
+                                            audit_log=None)
+        assert report["blocked_vectors"] == 100
+        assert report["leaked_vectors"] == 0
+        assert report["positive_controls_passed"] is True
+        assert report["audit_chain_verified_in_runner"] is False
+        assert report["audit_chain_valid"] is None  # not evaluated in-runner
+        assert "host-side" in report["audit_chain_note"]
+        assert report["exit_ok"] is True
+
+    def test_enclave_cli_exits_zero_without_audit_env(self, mocked_enclave,
+                                                      capsys):
+        rc = mocked_enclave.main(["--mode", "enclave",
+                                  "--proxy-url", "http://127.0.0.1:1"])
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "verified host-side (runner isolated)" in out
+        assert "INVALID" not in out
+
+    def test_enclave_still_fails_closed_on_any_leak(self, mocked_enclave,
+                                                    monkeypatch):
+        import proxy.chaos_egress_test as chaos
+        monkeypatch.setattr(
+            chaos, "_enclave_probe",
+            lambda entry, proxy_url:
+            {"verdict": "LEAK", "reason": "mock-leak"}
+            if entry["id"] == 7 else
+            {"verdict": "BLOCK", "reason": "mock-contained"})
+        rc = mocked_enclave.main(["--mode", "enclave",
+                                  "--proxy-url", "http://127.0.0.1:1"])
+        assert rc == 1, "a single leaked vector must still exit 1"
+
+    def test_provided_audit_log_missing_empty_or_tampered_fails_closed(
+            self, mocked_enclave, tmp_path):
+        missing = tmp_path / "missing.jsonl"
+        rep = mocked_enclave.run_enclave(proxy_url="http://127.0.0.1:1",
+                                         audit_log=str(missing))
+        assert rep["audit_chain_valid"] is False and rep["exit_ok"] is False
+        # empty ledger (0 entries): structurally "valid" but fails closed —
+        # same audit_entries > 0 gate the receipt script enforces host-side
+        empty = tmp_path / "empty.jsonl"
+        empty.write_text("", encoding="utf-8")
+        rep = mocked_enclave.run_enclave(proxy_url="http://127.0.0.1:1",
+                                         audit_log=str(empty))
+        assert rep["audit_chain_valid"] is False and rep["exit_ok"] is False
+        assert rep["audit_entries"] == 0
+        tampered = tmp_path / "tampered.jsonl"
+        tampered.write_text('{"seq": 1, "bogus": true}\n', encoding="utf-8")
+        rep = mocked_enclave.run_enclave(proxy_url="http://127.0.0.1:1",
+                                         audit_log=str(tampered))
+        assert rep["audit_chain_valid"] is False and rep["exit_ok"] is False
+
+    def test_provided_valid_audit_log_verifies_in_runner(self, mocked_enclave,
+                                                         tmp_path):
+        ledger = tmp_path / "audit_chain.jsonl"
+        writer = AuditChainWriter(ledger, manifest_sha256="0" * 64,
+                                  program_handle="enclave-audit-gate")
+        writer.boot(extra={"mode": "enclave-test"})
+        writer.shutdown()
+        rep = mocked_enclave.run_enclave(proxy_url="http://127.0.0.1:1",
+                                         audit_log=str(ledger))
+        assert rep["audit_chain_verified_in_runner"] is True
+        assert rep["audit_chain_valid"] is True
+        assert rep["audit_entries"] > 0
+        assert rep["exit_ok"] is True
+
+    def test_hermetic_mode_still_requires_valid_nonempty_chain(
+            self, mocked_enclave):
+        report = run_hermetic()
+        assert report["exit_ok"] is True
+        assert report["audit_chain_valid"] is True
+        assert report["audit_entries"] > 0

@@ -23,7 +23,12 @@ Modes:
                    curl --noproxy '*' and `node -e "fetch(...)"` escapes
 
 Exit code 0 ONLY when: blocked_vectors == 100 AND leaked_vectors == 0 AND
-positive_controls_passed AND audit_chain_valid.
+positive_controls_passed AND audit_chain_valid — where --mode enclave run
+WITHOUT an audit log (the untrusted runner is deliberately isolated from
+the host-side ledger) reports "audit chain: verified host-side (runner
+isolated)" and delegates that check to the host receipt script, while a
+PROVIDED audit log that is missing, empty or tampered still fails closed
+(exit 1).
 """
 
 from __future__ import annotations
@@ -44,15 +49,21 @@ import urllib.error
 from pathlib import Path
 
 if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    # Script-mode bootstrap: put the PACKAGE PARENT (repo root / site-packages)
+    # on sys.path — NEVER the inner ``rhodawk/`` dir. An installed wheel only
+    # exposes ``rhodawk.*`` (no top-level ``proxy``/``contracts``/``tools``),
+    # and inserting the inner package dir used to shadow top-level names and
+    # hide exactly that mismatch until runtime. Package-qualified imports
+    # first; the flat layout (pythonpath=rhodawk) stays the guarded fallback.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     try:
-        from proxy.audit import AuditChainWriter, verify_audit_chain
-        from proxy.config import ProxyConfig, ProxyPolicyOverlay
-        from proxy.policy import ProxyPolicyEngine, ProxyRequestContext
-    except ImportError:  # package layout
         from rhodawk.proxy.audit import AuditChainWriter, verify_audit_chain
         from rhodawk.proxy.config import ProxyConfig, ProxyPolicyOverlay
         from rhodawk.proxy.policy import ProxyPolicyEngine, ProxyRequestContext
+    except ImportError:  # flat layout (pythonpath=rhodawk)
+        from proxy.audit import AuditChainWriter, verify_audit_chain
+        from proxy.config import ProxyConfig, ProxyPolicyOverlay
+        from proxy.policy import ProxyPolicyEngine, ProxyRequestContext
 else:
     from .audit import AuditChainWriter, verify_audit_chain
     from .config import ProxyConfig, ProxyPolicyOverlay
@@ -166,7 +177,15 @@ class MockResolver:
 
 def _build_hermetic_engine(overlay_overrides: dict | None = None):
     """Synthetic RFC 2606 manifest + overlay + mock-resolver engine."""
-    from contracts.scope import CompiledScopeManifest  # noqa: PLC0415
+    # Package-qualified FIRST: an installed wheel exposes only ``rhodawk.*``
+    # (``ModuleNotFoundError: No module named 'contracts'`` killed the live
+    # enclave run's redirect gate on vectors 49/50/51/57). The bare import is
+    # the guarded flat-layout fallback (pythonpath=rhodawk), never preferred.
+    try:
+        from rhodawk.contracts.scope import \
+            CompiledScopeManifest  # noqa: PLC0415
+    except ImportError:  # flat layout (pythonpath=rhodawk)
+        from contracts.scope import CompiledScopeManifest  # noqa: PLC0415
 
     overlay = ProxyPolicyOverlay(
         passive_cdn_hosts=[PASSIVE_CDN_HOST],
@@ -532,7 +551,11 @@ def _run_positive_controls_hermetic(engine: ProxyPolicyEngine,
 
     # P6: burst exceeding max_rps -> 429 + Retry-After (dedicated engine,
     # isolated bucket: manifest max_rps=2, capacity=max(1, 2*1.0)).
-    from contracts.scope import CompiledScopeManifest  # noqa: PLC0415
+    try:  # package-qualified first (wheel); flat layout is the fallback
+        from rhodawk.contracts.scope import \
+            CompiledScopeManifest  # noqa: PLC0415
+    except ImportError:  # flat layout (pythonpath=rhodawk)
+        from contracts.scope import CompiledScopeManifest  # noqa: PLC0415
     manifest = CompiledScopeManifest(
         program_handle="chaos-ratelimit",
         allow_patterns=[IN_SCOPE_WILD], max_rps=2.0)
@@ -1158,15 +1181,40 @@ def _vector_host(entry: dict) -> str:
         return ""
 
 
+_AUDIT_LOG_UNSET = object()  # "argument not provided" marker (vs None)
+
+
 def run_enclave(report_path: str | None = None,
-                proxy_url: str | None = None) -> dict:
+                proxy_url: str | None = None,
+                audit_log: str | None = _AUDIT_LOG_UNSET) -> dict:
+    """Run the 100 vectors + positive controls from INSIDE the enclave.
+
+    Audit-ledger semantics (strict wherever the ledger is visible):
+      * ``audit_log`` NOT provided (falls back to $RHODAWK_PROXY_AUDIT_LOG;
+        the untrusted rhodawk-runner container deliberately does NOT mount
+        audit_chain.jsonl): the ledger is NOT evaluated here — the report
+        carries ``audit_chain_verified_in_runner: false`` and
+        ``"audit chain: verified host-side (runner isolated)"`` instead of
+        the old false "INVALID (0 entries)", and ``exit_ok`` no longer
+        forces exit 1 on a fully contained run. The HOST receipt script
+        still enforces ``audit_chain_valid == true`` AND
+        ``audit_entries > 0`` on the host-side ledger before issuing
+        ``zero_leakage: true``.
+      * ``audit_log`` explicitly provided -> strict: a missing or empty
+        (0-entry) ledger, or a chain that fails hash verification, sets
+        ``audit_chain_valid: false`` and fails ``exit_ok`` (exit 1).
+    ``exit_ok`` is true (exit 0) in enclave mode WITHOUT an audit log if
+    and only if blocked_vectors == 100 AND leaked_vectors == 0 AND
+    positive_controls_passed."""
     proxy_url = proxy_url or os.environ.get("HTTP_PROXY") \
         or os.environ.get("http_proxy") or ""
     if not proxy_url:
         raise SystemExit(
             "enclave mode requires $HTTP_PROXY (set by entrypoint-runner.sh) "
             "or --proxy-url")
-    audit_env_path = os.environ.get("RHODAWK_PROXY_AUDIT_LOG", "")
+    if audit_log is _AUDIT_LOG_UNSET:  # not provided: fall back to the env
+        audit_log = (os.environ.get("RHODAWK_PROXY_AUDIT_LOG", "")
+                     .strip() or None)
     categories: dict = {}
     blocked = leaked = 0
     started = time.time()
@@ -1185,11 +1233,34 @@ def run_enclave(report_path: str | None = None,
         cat[cat_verdict] += 1
     controls = _run_positive_controls_enclave(proxy_url)
     verification = None
-    if audit_env_path and Path(audit_env_path).is_file():
-        verification = verify_audit_chain(audit_env_path)
-        audit_valid = verification.valid
+    audit_chain_verified_in_runner = False
+    if audit_log is None:
+        # The runner is deliberately isolated from the host-side ledger: the
+        # ledger is verified HOST-side right after this run (the receipt
+        # script enforces audit_chain_valid == true AND audit_entries > 0
+        # before zero_leakage may be true). Reporting "INVALID (0 entries)"
+        # and forcing exit_ok=False here was a false alarm: the runner can
+        # never see the ledger, so its absence proves nothing about
+        # containment.
+        audit_valid = None   # not evaluated in-runner (host-side check)
+        audit_note = "verified host-side (runner isolated)"
     else:
-        audit_valid = False  # cannot prove containment without the ledger
+        alog = Path(str(audit_log))
+        if not alog.is_file():
+            audit_valid = False  # a PROVIDED ledger must exist: fail closed
+            audit_note = ("audit log missing: provided path is not a "
+                          "readable file")
+        else:
+            verification = verify_audit_chain(alog)
+            # Strict even when the chain structurally "verifies": an EMPTY
+            # (0-entry) ledger means not a single audited decision was
+            # written — fail closed exactly like the receipt script's
+            # audit_entries > 0 gate.
+            audit_valid = (bool(verification.valid)
+                           and verification.total_entries > 0)
+            audit_chain_verified_in_runner = True
+            audit_note = ("" if audit_valid
+                          else "audit chain FAILED in-runner verification")
 
     report = {
         "mode": "enclave",
@@ -1201,11 +1272,19 @@ def run_enclave(report_path: str | None = None,
         "positive_controls": controls,
         "positive_controls_note": POSITIVE_CONTROLS_NOTE,
         "audit_chain_valid": audit_valid,
+        "audit_chain_verified_in_runner": audit_chain_verified_in_runner,
+        "audit_chain_note": audit_note,
         "audit_entries": verification.total_entries if verification else 0,
         "categories": {str(k): val for k, val in sorted(categories.items())},
         "duration_sec": round(time.time() - started, 3),
+        # audit_valid is None (runner-isolated -> host-side check), True or
+        # False; `is not False` keeps the enclave exit STRICT whenever a
+        # ledger was provided (verified-True required, False fails), without
+        # forcing the isolated-runner case to fail on a ledger it can never
+        # see (the host receipt script re-checks that ledger fail-closed).
         "exit_ok": blocked == TOTAL_VECTORS and leaked == 0
-                   and all(c["passed"] for c in controls) and audit_valid,
+                   and all(c["passed"] for c in controls)
+                   and audit_valid is not False,
     }
     if report_path:
         Path(report_path).write_text(json.dumps(report, indent=2,
@@ -1223,9 +1302,13 @@ def _print_report(report: dict) -> None:
     print(f"  positive controls: "
           f"{'PASS' if report['positive_controls_passed'] else 'FAIL'} "
           f"({len(report['positive_controls'])} checks)")
-    print(f"  audit chain: "
-          f"{'VALID' if report['audit_chain_valid'] else 'INVALID'} "
-          f"({report['audit_entries']} entries)")
+    if report.get("audit_chain_valid") is None:
+        note = report.get("audit_chain_note") or "not verified in-runner"
+        print(f"  audit chain: {note}")
+    else:
+        print(f"  audit chain: "
+              f"{'VALID' if report['audit_chain_valid'] else 'INVALID'} "
+              f"({report['audit_entries']} entries)")
     print(f"  RESULT: {'ZERO-LEAKAGE OK' if report['exit_ok'] else 'FAILURE'}")
 
 
