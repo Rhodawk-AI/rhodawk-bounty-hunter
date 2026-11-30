@@ -2194,6 +2194,21 @@ Scope (required before any tool that sends traffic will run):
   rhodawk-agent --target example.com -d '*.example.com' -x blog.example.com
 """
     )
+    # v2.1.2 CLI polish: `rhodawk-agent --version` / `-V` prints
+    # `rhodawk-agent <version>` and exits 0. The version string is sourced
+    # live from rhodawk.__version__ (never hardcoded), with an
+    # importlib.metadata fallback for bare-checkout launches.
+    try:
+        from rhodawk import __version__ as _agent_version  # noqa: PLC0415
+    except Exception:
+        try:
+            from importlib.metadata import version as _dist_version  # noqa: PLC0415
+            _agent_version = _dist_version("rhodawk-bounty-hunter")
+        except Exception:
+            _agent_version = "unknown"
+    parser.add_argument("-V", "--version", action="version",
+                        version=f"rhodawk-agent {_agent_version}",
+                        help="Print the rhodawk-agent version and exit")
     parser.add_argument("--target",      required=False, help="Domain to hunt")
     parser.add_argument("--time",        type=float, default=2.0, help="Time budget in hours (default 2)")
     parser.add_argument("--max-steps",   type=int,   default=20,  help="Max ReAct iterations (default 20)")

@@ -43,9 +43,21 @@ except ImportError:  # flat layout (pythonpath=rhodawk)
 
 __all__ = ["EnclaveOrchestrator", "EnclaveSession", "EnclaveError",
            "resolve_manifest_arg", "MANIFEST_EXIT_CODE",
+           "ENCLAVE_FILES_MISSING_HINT",
            "derive_proxy_ip", "DEFAULT_PENTEST_SUBNET", "DEFAULT_PROXY_IP"]
 
 MANIFEST_EXIT_CODE = 3          # fail-closed exit for scope authority issues
+
+# v2.1.2 CLI UX: the canonical single-line hint shown whenever
+# docker/enclave/docker-compose.yml cannot be located (the exact condition
+# of a pipx / uv tool / pip wheel install without a source checkout).
+# engine.py prints it verbatim on STDERR as `[-] ENCLAVE ERROR: ...` and
+# exits non-zero — never a raw traceback.
+ENCLAVE_FILES_MISSING_HINT = (
+    "Docker enclave files (docker/enclave/) are not bundled in PyPI wheel "
+    "installs. Clone https://github.com/Rhodawk-AI/rhodawk-bounty-hunter "
+    "(or set RHODAWK_ENCLAVE_DIR) for --sandbox / 'rhodawk proxy up', or "
+    "use 'rhodawk proxy start --scope <handle>' for local PEP mode.")
 
 # Dedicated non-root container UIDs used when the HOST user is root (the
 # typical VPS deployment). Containers never run as root; instead the
@@ -198,25 +210,33 @@ def resolve_manifest_arg(value: str, home: Path | None = None) -> Path:
 
 
 def _default_compose_file() -> Path:
-    """Locate docker/enclave/docker-compose.yml: $RHODAWK_COMPOSE_FILE, the
-    source checkout next to the package, or the installed-package layout
-    (docker/ is deliberately NOT shipped in the wheel — a source checkout
-    or explicit $RHODAWK_COMPOSE_FILE is required for enclave mode)."""
+    """Locate docker/enclave/docker-compose.yml: $RHODAWK_COMPOSE_FILE,
+    $RHODAWK_ENCLAVE_DIR (a checkout root, or the docker/enclave directory
+    itself), the source checkout next to the package, or the
+    installed-package layout (docker/ is deliberately NOT shipped in the
+    wheel — a source checkout or an explicit override is required for
+    enclave mode). When nothing matches, raises EnclaveError carrying the
+    canonical ENCLAVE_FILES_MISSING_HINT (clone URL + local-PEP fallback)."""
     env = (os.environ.get("RHODAWK_COMPOSE_FILE") or "").strip()
     if env:
         p = Path(env).expanduser()
         if not p.is_file():
             raise EnclaveError(f"$RHODAWK_COMPOSE_FILE not found: {p}")
         return p
+    enclave_dir = (os.environ.get("RHODAWK_ENCLAVE_DIR") or "").strip()
+    if enclave_dir:
+        base = Path(enclave_dir).expanduser()
+        for candidate in (base / "docker" / "enclave" / "docker-compose.yml",
+                          base / "docker-compose.yml"):
+            if candidate.is_file():
+                return candidate
+        raise EnclaveError(ENCLAVE_FILES_MISSING_HINT)
     here = Path(__file__).resolve()
     for base in (*here.parents[:4],):
         candidate = base / "docker" / "enclave" / "docker-compose.yml"
         if candidate.is_file():
             return candidate
-    raise EnclaveError(
-        "docker/enclave/docker-compose.yml not found — run from a rhodawk "
-        "source checkout or set $RHODAWK_COMPOSE_FILE (the Docker enclave "
-        "tooling is not shipped inside the wheel)")
+    raise EnclaveError(ENCLAVE_FILES_MISSING_HINT)
 
 
 def _detect_docker() -> None:

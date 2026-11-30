@@ -222,5 +222,7 @@ def test_mcp_serverinfo_version_equals_package_version(tmp_path):
     server_info = resp["result"]["serverInfo"]
     assert server_info["name"] == "rhodawk"
     # live-sandbox finding: used to report the hardcoded "0.1.0" whenever
-    # .claude-plugin/plugin.json was absent (pip/pipx/uv installs)
-    assert server_info["version"] == rhodawk.__version__ == "2.1.0"
+    # .claude-plugin/plugin.json was absent (pip/pipx/uv installs).
+    # v2.1.2: compared dynamically against rhodawk.__version__ — a literal
+    # pin here ("2.1.0") silently broke on every routine release bump.
+    assert server_info["version"] == rhodawk.__version__

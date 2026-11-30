@@ -27,6 +27,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -178,7 +179,15 @@ def test_b2_server_version_resolves_in_plain_clone():
     assert proc.returncode == 0, proc.stderr[-400:]
     data = json.loads(proc.stdout)
     assert data["repo_ok"], "_REPO must point at the repository root (B-2)"
-    assert data["v"] == "2.1.0", f"B-2: stale version {data['v']!r} on plain clone"
+    # v2.1.2: resolve the expected version from pyproject.toml instead of a
+    # literal pin ("2.1.0") — the pin silently broke on every routine
+    # release bump (it was already stale at 2.1.1).
+    _expected = re.search(r'^version\s*=\s*"([^"]+)"',
+                          (REPO / "pyproject.toml").read_text(
+                              encoding="utf-8"), re.M)
+    assert _expected, "pyproject.toml must declare a version"
+    assert data["v"] == _expected.group(1), \
+        f"B-2: stale version {data['v']!r} on plain clone"
     # the sibling package marker must not hardcode a version assignment —
     # it used to drift to a stale "0.1.0" while the package moved to 2.0.x
     init_src = (MCP_DIR / "__init__.py").read_text(encoding="utf-8")
