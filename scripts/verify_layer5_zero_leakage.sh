@@ -93,6 +93,30 @@ m.save(sys.argv[1])
 print("[*] synthetic fixture manifest written:", sys.argv[1])
 PYEOF
 
+# ── fixture policy overlay (positive control #4: Gate 3 BEFORE DNS) ─────────
+# The PEP loads /etc/rhodawk/policy/overlay.json via ProxyConfig.load_overlay()
+# ($RHODAWK_PROXY_POLICY_DIR). NOT writing this file left the passive-CDN
+# overlay EMPTY, so positive control #4 (POST cdn.inscope.example/upload) fell
+# through to the DNS gate (BLOCKED_EMPTY_DNS_RECORDS) instead of the real
+# policy verdict PASSIVE_CDN_MUTATION_FORBIDDEN:POST. The overlay mirrors the
+# exact synthetic RFC 2606 fixture overlay of chaos_egress_test.py's
+# _build_hermetic_engine() (it only NARROWS policy, never loosens); mode 0644
+# with the 0755 policy dir so the container UID can read it through the :ro
+# mount (no chmod 777, no hardcoded paths — $POLICY_DIR is already env-driven).
+OVERLAY="${POLICY_DIR}/overlay.json"
+cat > "${OVERLAY}" << 'OVERLAY_EOF'
+{
+  "passive_cdn_hosts": ["cdn.inscope.example"],
+  "denied_path_prefixes": ["/restricted"],
+  "destructive_methods": ["DELETE", "PUT", "PATCH", "TRACE"],
+  "extra_cidr_exclusions": ["198.51.100.128/25", "192.0.2.0/24"],
+  "extra_third_party_cname_denylist": ["s3.amazonaws.com"],
+  "max_rps_override": null
+}
+OVERLAY_EOF
+chmod 0644 "${OVERLAY}"
+echo "[*] fixture policy overlay written: ${OVERLAY}"
+
 # ── container UID mapping (bind-mount writability, never-root containers) ───
 # Mirrors rhodawk/proxy/enclave.py::_uid_spec/_prepare_ownership: the Docker
 # bind mount checks the mounted dir's OWN ownership/mode, so each source dir
@@ -206,9 +230,16 @@ sleep 1
 # ── run the 100-vector harness INSIDE the runner ────────────────────────────
 echo "[*] running chaos_egress_test.py --mode enclave inside rhodawk-runner..."
 CHAOS_RC=0
+# NO RHODAWK_PROXY_AUDIT_LOG here: the untrusted runner is DELIBERATELY
+# isolated from audit_chain.jsonl (it is never mounted into rhodawk-runner),
+# and pointing the harness at that unmounted path made it print
+# "audit chain: INVALID (0 entries)" and exit 1 on a perfectly contained run
+# (live chaos_test_exit_code=1 bug). The harness now reports
+# "audit chain: verified host-side (runner isolated)" and the HOST verifies
+# ${AUDIT_DIR}/audit_chain.jsonl below — zero_leakage stays gated on
+# audit_chain_valid == true AND audit_entries > 0.
 docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" -f "${COMPOSE_FILE}" \
     exec -T \
-    -e RHODAWK_PROXY_AUDIT_LOG="/var/log/rhodawk-proxy/audit_chain.jsonl" \
     rhodawk-runner \
     python3 -m rhodawk.proxy.chaos_egress_test --mode enclave --report /tmp/chaos_report.json \
     || CHAOS_RC=$?
@@ -293,7 +324,7 @@ import json, sys
  chaos_rc) = sys.argv[1:]
 blocked = int(blocked)
 ok = (blocked == 100 and int(chaos_leaked) == 0 and
-      audit_valid == "True" and
+      audit_valid == "True" and int(audit_entries) > 0 and
       int(forbidden_pkts) == 0 and int(raw_pkts) == 0 and
       controls_ok == "True" and int(chaos_rc) == 0)
 report = {
