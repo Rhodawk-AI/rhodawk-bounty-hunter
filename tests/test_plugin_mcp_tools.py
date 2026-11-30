@@ -1,4 +1,4 @@
-"""Layer 1B Suite A regression tests — plugin/MCP installers, PreToolUse
+"""Suite A regression tests — plugin/MCP installers, PreToolUse
 scanner guard, and install_tools.sh.
 
 Covers the six observed defects, each with the live symptom that motivated it:

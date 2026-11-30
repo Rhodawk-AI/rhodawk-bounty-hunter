@@ -9,7 +9,7 @@ description = "RhodawkAI Bounty Hunter — AI-powered bug bounty hunting, recon 
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
-authors = [{ name = "RhodawkAI" }]
+authors = [{ name = "RhodawkAI", email = "no-reply@rhodawkai.com" }]
 keywords = ["security", "bug-bounty", "recon", "pentest", "ai-agent", "mcp", "rhodawkai"]
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -26,7 +26,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=8.4.2"]
-# Layer 5 (v2.1.0): mitmproxy + dnspython power the air-gapped scope
+# v2.1.0: mitmproxy + dnspython power the air-gapped scope
 # enforcement proxy. Deliberately OPTIONAL — core `pipx install
 # rhodawk-bounty-hunter` stays lightweight and tests/check_wheel_clean.py
 # stays clean; only the Docker PEP image and `rhodawk proxy start` pay for
@@ -37,6 +37,7 @@ proxy = ["mitmproxy>=10.0.0", "dnspython>=2.6.0"]
 
 [project.urls]
 Homepage = "https://github.com/Rhodawk-AI/rhodawk-bounty-hunter"
+Website = "https://rhodawkai.com"
 Repository = "https://github.com/Rhodawk-AI/rhodawk-bounty-hunter"
 Issues = "https://github.com/Rhodawk-AI/rhodawk-bounty-hunter/issues"
 

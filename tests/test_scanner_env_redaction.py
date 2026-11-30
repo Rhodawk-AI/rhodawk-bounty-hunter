@@ -287,7 +287,7 @@ def test_rtw_adapter_delegation_env_redacted(monkeypatch, tmp_path):
 def test_engine_and_hunt_spawn_sites_use_shared_builder():
     """Every scanner spawn site routes through safe_scanner_env() (B-1):
     behavior is covered by the runtime tests above and in
-    test_audit_b1_b12_fixes.py; this pins that no site still builds a child
+    test_security_audit_hardening.py; this pins that no site still builds a child
     env by hand (the old {**redact_env_for_scanners(os.environ), ...} or
     bare os.environ.copy() patterns)."""
     engine_src = (REPO / "rhodawk" / "engine.py").read_text(encoding="utf-8")

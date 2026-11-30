@@ -32,7 +32,7 @@ from pathlib import Path
 # B-10: the pre-2.0 prefixes, spelled out explicitly. These strings are only
 # ever USED to look up legacy environment variables and the legacy data
 # directory — no branding gate in this repository forbids them (the single
-# static branding check, tests/test_layer1_polish.py, scans for the retired
+# static branding check, tests/test_install_polish.py, scans for the retired
 # product NAME only). The old "".join(fragment) assembly made the table hard
 # to read and audit for no protective effect.
 _OLD_PKG_PREFIX = "BUGHUNTER"
@@ -80,8 +80,7 @@ def data_home() -> Path:
     """The shared runtime data home: ``$RHODAWK_HOME`` when set, else
     ``~/.rhodawk``.
 
-    Single authority for every subsystem that writes runtime data (v2.1.0
-    Layer 5: the proxy audit chain, CA dirs and enclave state all derive
+    Single authority for every subsystem that writes runtime data (v2.1.0: the proxy audit chain, CA dirs and enclave state all derive
     their paths from here — no module may hardcode ``/root/.rhodawk`` or any
     other absolute home). Mirrors ``engine._data_home()`` and
     ``credentials.vault_dir()``; kept here so low-level modules that must not

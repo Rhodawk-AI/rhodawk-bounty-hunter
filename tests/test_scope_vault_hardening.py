@@ -1,6 +1,6 @@
-"""Layer 2 hardening regression tests (Credentials & Scope Authority).
+"""Scope-vault hardening regression tests (Credentials & Scope Authority).
 
-Live Ubuntu 24.04 sandbox testing of the Layer 2 surface surfaced four
+Live Ubuntu 24.04 sandbox testing of the credentials/scope surface surfaced four
 defects, each pinned here:
 
 1. ``$RHODAWK_HOME`` was ignored by the credentials vault helpers and by
@@ -207,7 +207,7 @@ def test_mcp_serverinfo_version_equals_package_version(tmp_path):
     pytest.importorskip("mcp")
     req = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
            "params": {"protocolVersion": "2024-11-05", "capabilities": {},
-                      "clientInfo": {"name": "pytest-layer2", "version": "0"}}}
+                      "clientInfo": {"name": "pytest-scope-vault", "version": "0"}}}
     env = {k: v for k, v in os.environ.items() if k != "RHODAWK_HOME"}
     env["RHODAWK_HOME"] = str(tmp_path / "rh-home")
     proc = subprocess.run(

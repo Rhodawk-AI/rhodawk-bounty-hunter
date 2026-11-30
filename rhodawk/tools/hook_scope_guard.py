@@ -708,7 +708,7 @@ def main(argv=None) -> int:
     # tests/test_prompts_and_hooks.py::TestHookScopeGuard::
     # test_unparseable_stdin_treated_as_non_target (empty stdin + no CLI
     # override -> exit 0) and locked again in
-    # tests/test_v206_blind_audit_fixes.py. Only a NON-empty payload we
+    # tests/test_blind_audit_fixes.py. Only a NON-empty payload we
     # cannot parse fails closed below (R-11).
     if stdin_data.strip():
         # FAIL CLOSED (R-11): a hook payload we cannot parse is NOT treated as
