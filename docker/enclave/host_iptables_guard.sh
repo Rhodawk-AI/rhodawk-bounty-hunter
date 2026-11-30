@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # host_iptables_guard.sh — optional host-side defense-in-depth for the
-# Layer 5 air-gapped enclave (v2.1.0).
+# Air-gapped enclave (v2.1.0).
 #
 # Even though pentest_net is `internal: true` (no gateway route), a
 # compromised container could still reach host-forwarded routes. This
@@ -17,7 +17,7 @@
 # RHODAWK_PROXY_PORT. Requires root and iptables.
 set -euo pipefail
 
-CHAIN="RHODAWK_LAYER5_GUARD"
+CHAIN="RHODAWK_ENCLAVE_GUARD"
 
 usage() {
     echo "usage: $0 {apply|status|remove} [--subnet <cidr>] [--proxy-ip <ip>] [--proxy-port <port>]" >&2

@@ -1,4 +1,4 @@
-"""Layer 1C packaging polish regression tests (Suite B follow-up).
+"""Packaging wrapper polish regression tests (Suite B follow-up).
 
 Independent blank-container testing of Suite B install paths (pip, pipx,
 uv tool, npm/npx) surfaced two defects this file pins:

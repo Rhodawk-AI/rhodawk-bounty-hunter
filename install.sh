@@ -26,7 +26,7 @@ cd "$SCRIPT_DIR"
 
 # ── v2.0.0 data-directory migration: pre-2.0 home -> ~/.rhodawk ──────────
 # B-10: the retired home name is written as an explicit literal. The only
-# branding gate in the repo (tests/test_layer1_polish.py) scans for the
+# branding gate in the repo (tests/test_install_polish.py) scans for the
 # retired product NAME — never this directory — so the old fragment
 # assembly protected nothing and only obscured the migration logic.
 _rhw_legacy="$HOME/.bughunter"
@@ -262,7 +262,7 @@ register_pretooluse_scope_guard() {
     # Layer 1B Issue #4: prefer the managed-venv interpreter for the REGISTERED
     # hook command when it exists (hook_scope_guard.py imports cleanly under
     # both system python3 and the venv python — stdlib-only, verified by
-    # tests/test_layer1b_plugin_mcp_tools.py). The merger below still runs on
+    # tests/test_plugin_mcp_tools.py). The merger below still runs on
     # system python3 (stdlib json only).
     local guard_python="python3"
     local venv_python="${RHODAWK_HOME:-$HOME/.rhodawk}/venv/bin/python"

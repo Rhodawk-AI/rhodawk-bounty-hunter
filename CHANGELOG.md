@@ -5,7 +5,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: Se
 
 ## [2.1.0] — 2026-11-29
 
-Sprint 1: **Layer 5 — air-gapped scope-enforcement proxy (PEP), end-user
+Highlights: **air-gapped scope-enforcement proxy (PEP), end-user
 sandbox CLI & 100-vector zero-leakage harness.** No existing fail-closed
 gate is weakened; `contracts/scope.py` schema fields and the
 `manifest_sha256` calculation are untouched (existing compiled manifests
@@ -95,7 +95,7 @@ matching is REUSED from `tools/scope_checker.py` (never duplicated).
     packets, <1s); `--mode enclave` probes the real PEP from inside
     the runner. Exit 0 only at `blocked==100 && leaked==0 && controls
     PASS && audit chain VALID`.
-- **Docker air-gapped enclave (`docker/layer5/`)** —
+- **Docker air-gapped enclave (`docker/enclave/`)** —
   `Dockerfile.proxy` (python:3.12-slim, non-root `pep`, installs
   `.[proxy]`, private CA key `0600` owned by the PEP only) with
   `entrypoint-proxy.sh` exporting ONLY the public CA cert (`0644`) into
@@ -125,14 +125,14 @@ matching is REUSED from `tools/scope_checker.py` (never duplicated).
   `CURL_CA_BUNDLE`/`NODE_EXTRA_CA_CERTS` through
   `safe_scanner_env()` while all secret-pattern stripping continues
   unchanged (a hypothetical `*_PROXY_TOKEN` secret is still stripped).
-- **`scripts/verify_layer5_zero_leakage.sh`** — one-command VPS/host
+- **`scripts/verify_zero_leakage.sh`** — one-command VPS/host
   receipt: auto-detects the external interface (never hardcodes
   `eth0`), compiles a synthetic RFC 2606/5737 fixture manifest, brings
   the enclave up, captures host-side `tcpdump` on the forbidden test
   destinations + any raw pentest_net egress, runs
   `chaos_egress_test.py --mode enclave` inside the runner, verifies the
   audit chain, counts captured packets, and issues
-  `layer5_zero_leakage_receipt.json` (teardown on `trap EXIT`).
+  `zero_leakage_receipt.json` (teardown on `trap EXIT`).
 - **`rhodawk/_compat.py`** — `data_home()` helper (the shared
   `$RHODAWK_HOME` / `~/.rhodawk` contract) so the proxy modules derive
   every path from it without importing the engine.
@@ -143,7 +143,7 @@ matching is REUSED from `tools/scope_checker.py` (never duplicated).
   to `2.1.0` across `pyproject.toml`, `rhodawk/__init__.py`,
   `npm/package.json`, `.claude-plugin/plugin.json` and the version-pin
   tests.
-- **Tests** — new `tests/test_layer5_proxy.py` covering manifest
+- **Tests** — new `tests/test_scope_proxy.py` covering manifest
   fail-closed boot, all 9 gates + precedence, DnsGuard
   (CNAME/mapped-IPv6/rebinding/split-horizon), Gate 9 redirects,
   audit-chain tamper detection (edit/delete/swap/truncate/refuse-
@@ -151,7 +151,7 @@ matching is REUSED from `tools/scope_checker.py` (never duplicated).
   (`verify-audit`/`chaos-test` exit codes, `--sandbox` fail-closed
   exit 3 pre-Docker, `safe_scanner_env()` transport-var preservation),
   and a static zero-hardcoding scan over `rhodawk/proxy/`,
-  `docker/layer5/` and the receipt script.
+  `docker/enclave/` and the receipt script.
 
 ### Fixed
 
@@ -163,7 +163,7 @@ matching is REUSED from `tools/scope_checker.py` (never duplicated).
   mount enforces the mounted dir's OWN ownership/mode, so the sources
   must match the container identity. Production-grade fix, no root
   containers, no `chmod 777`:
-  - `docker/layer5/docker-compose.yml` — `user:` directives are now
+  - `docker/enclave/docker-compose.yml` — `user:` directives are now
     env-driven per service: `RHODAWK_PROXY_USER` (default
     `10001:10001`) and `RHODAWK_RUNNER_USER` (default `10002:10002`),
     plus explicit writable `HOME` (`/tmp` for the PEP, `/home/hunter`
@@ -183,13 +183,13 @@ matching is REUSED from `tools/scope_checker.py` (never duplicated).
     BOTH containers; the user's original `$RHODAWK_HOME/scope/...`
     manifest is never chmod'ed/chown'ed/bind-mounted, and the staged
     copy is re-verified against `manifest_sha256` (fail-closed).
-  - `docker/layer5/entrypoint-proxy.sh` — `--set command_history=false`
+  - `docker/enclave/entrypoint-proxy.sh` — `--set command_history=false`
     (headless PEP has no interactive history) plus a fail-fast
     confdir-writability probe with an actionable error instead of bare
     `PermissionError` tracebacks. `RHODAWK_PROXY_CA_DIR` /
     `confdir` / compose mount path verified consistent
     (`/var/lib/rhodawk-proxy/ca`).
-  - `scripts/verify_layer5_zero_leakage.sh` — same UID mapping + staged
+  - `scripts/verify_zero_leakage.sh` — same UID mapping + staged
     0644 manifest copy for root and non-root receipt runs.
 
 
@@ -247,7 +247,7 @@ are untouched.
 
 ### Tests
 
-- New `tests/test_v208_audit_sweep.py` covers all three fixes at runtime:
+- New `tests/test_audit_sweep.py` covers all three fixes at runtime:
   injected secrets never reach `run_cmd()`/`run_zero_day_fuzzer()` children,
   pattern stripping preserves the allowlist, the crt.sh parser survives a
   quote/command-substitution target with zero command execution plus a
@@ -398,7 +398,7 @@ untouched.
   JSON still fails closed (exit 2 + `SCOPE_HOOK_BLOCK`). The contract is
   now spelled out in-source and locked by regression tests.
 - **Minimal-host test resilience (B-14)**: venv-spawning tests
-  (`test_layer1_polish.py`, `test_layer1b_plugin_mcp_tools.py`) skip
+  (`test_install_polish.py`, `test_plugin_mcp_tools.py`) skip
   cleanly with `ensurepip/python3-venv not installed on host` when
   `ensurepip` is absent instead of dying with `CalledProcessError`;
   `test_wheel_cleanliness.py` falls back to `python -m build
@@ -413,7 +413,7 @@ untouched.
 
 ### Added
 
-- `tests/test_v206_blind_audit_fixes.py` — regression coverage for the
+- `tests/test_blind_audit_fixes.py` — regression coverage for the
   OpenCode uninstall, the `--no-rtw` / `RHODAWK_SKIP_RTW` opt-out, the
   `brain.py` legacy env alias, the scope-aggregator cache path, and the
   locked hook empty-stdin contract.

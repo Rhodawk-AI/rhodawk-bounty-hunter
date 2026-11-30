@@ -1,6 +1,6 @@
-"""rhodawk.proxy — Layer 5 Air-Gapped Scope Enforcement Proxy (PEP).
+"""rhodawk.proxy — Air-Gapped Scope Enforcement Proxy (PEP).
 
-Sprint 1 subsystem: a fail-closed Policy Enforcement Point that sits between
+Subsystem: a fail-closed Policy Enforcement Point that sits between
 the hunting tools and the internet inside an air-gapped Docker enclave and
 authorizes every outbound request against a SHA-256-verified
 ``CompiledScopeManifest`` (the single authoritative scope engine —

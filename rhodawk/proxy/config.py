@@ -1,4 +1,4 @@
-"""config.py — Layer 5 proxy configuration & policy overlay (Component 1).
+"""config.py — scope-proxy configuration & policy overlay (Component 1).
 
 Everything is dynamic: targets come from the SHA-256-verified
 ``CompiledScopeManifest``, engagement-specific rules from an optional
@@ -64,7 +64,7 @@ DEFAULT_THIRD_PARTY_CNAME_DENYLIST: tuple = (
     "marketo.com",
 )
 
-# Transport vars the Layer 5 runner images export and every child needs.
+# Transport vars the enclave runner images export and every child needs.
 # credentials.safe_scanner_env() preserves them (exact-name allowlist) so a
 # proxy-pointed scanner child actually uses the PEP.
 PROXY_TRANSPORT_ENV_VARS: tuple = (

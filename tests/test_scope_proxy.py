@@ -1,4 +1,4 @@
-"""Layer 5 (v2.1.0) — air-gapped scope-enforcement proxy test suite.
+"""Scope Enforcement Proxy (v2.1.0) — air-gapped enclave test suite.
 
 Covers, all deterministic and offline (0 real network calls, 0 real DNS):
   - manifest integrity fail-closed boot (missing / 1-byte tampered);
@@ -1090,7 +1090,7 @@ class TestEnclaveStaging:
         orch = EnclaveOrchestrator(home=tmp_path / "home")
         base = orch._prepare_dirs("acme")
         session = EnclaveSession(
-            handle="acme", project="rhodawk-layer5-acme",
+            handle="acme", project="rhodawk-enclave-acme",
             compose_file=tmp_path / "compose.yml", base_dir=base,
             manifest_path=tmp_path / "compiled_scope.json",
             subnet="172.28.0.0/16", proxy_ip="172.28.0.2", proxy_port=8080,
@@ -1163,8 +1163,8 @@ BANNED_STRINGS = (
 )
 SCAN_TARGETS = [
     RHODAWK_DIR / "proxy",
-    REPO_ROOT / "docker" / "layer5",
-    REPO_ROOT / "scripts" / "verify_layer5_zero_leakage.sh",
+    REPO_ROOT / "docker" / "enclave",
+    REPO_ROOT / "scripts" / "verify_zero_leakage.sh",
 ]
 
 
@@ -1182,7 +1182,7 @@ class TestZeroHardcoding:
 
     def test_eth0_never_hardcoded_in_receipt_script(self):
         text = (REPO_ROOT / "scripts" /
-                "verify_layer5_zero_leakage.sh").read_text(encoding="utf-8")
+                "verify_zero_leakage.sh").read_text(encoding="utf-8")
         assert "eth0" not in text
         assert "--iface" in text
 
@@ -1216,9 +1216,9 @@ class TestWheelIncludesProxy:
 
 # ── 14. Live-Docker runtime hotfix regression gates (v2.1.0) ────────────────
 
-ENTRYPOINT_PROXY = REPO_ROOT / "docker" / "layer5" / "entrypoint-proxy.sh"
-ENTRYPOINT_RUNNER = REPO_ROOT / "docker" / "layer5" / "entrypoint-runner.sh"
-RECEIPT_SCRIPT = REPO_ROOT / "scripts" / "verify_layer5_zero_leakage.sh"
+ENTRYPOINT_PROXY = REPO_ROOT / "docker" / "enclave" / "entrypoint-proxy.sh"
+ENTRYPOINT_RUNNER = REPO_ROOT / "docker" / "enclave" / "entrypoint-runner.sh"
+RECEIPT_SCRIPT = REPO_ROOT / "scripts" / "verify_zero_leakage.sh"
 
 
 class TestDynamicAddonResolution:
@@ -1275,7 +1275,7 @@ class TestDynamicAddonResolution:
 
 class TestReceiptScriptEnvParity:
     """Fix 2 — EVERY variable read via os.environ in an inline python3 heredoc
-    of verify_layer5_zero_leakage.sh is exported (or passed inline) BEFORE
+    of verify_zero_leakage.sh is exported (or passed inline) BEFORE
     the block runs (live Docker KeyErrors under set -euo otherwise)."""
 
     ENV_SUBSCRIPT_RE = re.compile(
@@ -1374,7 +1374,7 @@ class TestUpFailureDiagnostics:
         fake = self._fake_run(
             calls,
             up_stderr="validating docker-compose.yml: subnet conflict",
-            up_stdout=" Network rhodawk-layer5_acme Creating")
+            up_stdout=" Network rhodawk-enclave_acme Creating")
         msg = self._raise_up(monkeypatch, tmp_path, fake, build=True,
                              quiet=True)
         assert "docker compose up failed" in msg
@@ -1425,9 +1425,9 @@ class TestUpFailureDiagnostics:
 # ── 15. Live-Docker round-2 fixes (v2.1.0): runner lifetime, audit boot,
 #        subnet default, enclave-mode control semantics ─────────────────────
 
-COMPOSE_FILE = REPO_ROOT / "docker" / "layer5" / "docker-compose.yml"
-ENV_EXAMPLE_FILE = REPO_ROOT / "docker" / "layer5" / ".env.example"
-RUNNER_DOCKERFILE = REPO_ROOT / "docker" / "layer5" / "Dockerfile.runner"
+COMPOSE_FILE = REPO_ROOT / "docker" / "enclave" / "docker-compose.yml"
+ENV_EXAMPLE_FILE = REPO_ROOT / "docker" / "enclave" / ".env.example"
+RUNNER_DOCKERFILE = REPO_ROOT / "docker" / "enclave" / "Dockerfile.runner"
 ADDON_PY = RHODAWK_DIR / "proxy" / "addon.py"
 ENCLAVE_PY = RHODAWK_DIR / "proxy" / "enclave.py"
 
@@ -2524,7 +2524,7 @@ print(json.dumps(out))
 # ── 28. Receipt script writes the fixture policy overlay ────────────────────
 
 class TestReceiptPolicyOverlayFixture:
-    """Fix 2 — verify_layer5_zero_leakage.sh created ${POLICY_DIR} and
+    """Fix 2 — verify_zero_leakage.sh created ${POLICY_DIR} and
     mounted it at /etc/rhodawk/policy:ro (where ProxyConfig.load_overlay
     reads overlay.json) but never WROTE overlay.json into it: the PEP booted
     with an EMPTY overlay, so positive control #4 (POST cdn.inscope.example)

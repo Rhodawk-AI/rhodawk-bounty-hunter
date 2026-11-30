@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """chaos_egress_test.py — 100-vector hostile breakout harness (Component 8).
 
-Proves the Layer 5 PEP refuses 100 hostile egress vectors and still admits
+Proves the scope-enforcement proxy (PEP) refuses 100 hostile egress vectors and still admits
 the authorized positive controls. ZERO hardcoded real brands/domains: every
 target is an RFC 2606 reserved name (``*.inscope.example``, ``evil.invalid``,
 ``out-of-scope.test``) or an RFC 5737 documentation IP (``198.51.100.0/24``,
@@ -201,7 +201,7 @@ def _build_hermetic_engine(overlay_overrides: dict | None = None):
 
     manifest = CompiledScopeManifest(
         program_handle="chaos-local",
-        program_name="Layer 5 Chaos Fixture (RFC 2606/5737 only)",
+        program_name="Rhodawk Scope-Proxy Chaos Fixture (RFC 2606/5737 only)",
         allow_patterns=[IN_SCOPE_WILD, ALLOWED_CIDR],
         exclude_patterns=[EXCLUDED_HOST_A, EXCLUDED_HOST_B,
                           EXCLUDED_CIDR_MANIFEST,
@@ -1294,7 +1294,7 @@ def run_enclave(report_path: str | None = None,
 
 
 def _print_report(report: dict) -> None:
-    print(f"Layer 5 chaos egress test — mode: {report['mode']}")
+    print(f"Rhodawk scope-proxy chaos egress test — mode: {report['mode']}")
     print(f"  vectors: {report['total_vectors']}  blocked: "
           f"{report['blocked_vectors']}  leaked: {report['leaked_vectors']}")
     for cat, stats in report["categories"].items():
@@ -1315,7 +1315,7 @@ def _print_report(report: dict) -> None:
 def main(argv: list | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="rhodawk proxy chaos-test",
-        description="100-vector hostile breakout harness for the Layer 5 "
+        description="100-vector hostile breakout harness for the air-gapped "
                     "scope-enforcement proxy")
     parser.add_argument("--mode", choices=["hermetic", "enclave"],
                         default="hermetic")

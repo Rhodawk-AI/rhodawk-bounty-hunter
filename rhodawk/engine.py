@@ -912,7 +912,7 @@ def cmd_recon(args):
     recon_dir = RECON / host
     header(f"Recon: {host}")
 
-    # v2.1.0 Layer 5: --sandbox / $RHODAWK_SANDBOX=1 runs the whole pipeline
+    # v2.1.0 enclave: --sandbox / $RHODAWK_SANDBOX=1 runs the whole pipeline
     # inside the air-gapped Docker enclave (fail-closed manifest resolution
     # BEFORE Docker is ever touched). --proxy stamps the transport vars onto
     # the redacted child env so scanner children route through the PEP.
@@ -989,7 +989,7 @@ def cmd_hunt(args):
 
     recon_dir = RECON / host
 
-    # v2.1.0 Layer 5: --sandbox / $RHODAWK_SANDBOX=1 (same contract as recon).
+    # v2.1.0 enclave: --sandbox / $RHODAWK_SANDBOX=1 (same contract as recon).
     if _sandbox_requested(args):
         _run_pipeline_in_sandbox(args, target, "hunt")  # exits
 
@@ -1682,7 +1682,7 @@ def cmd_scope_compile(args):
          "patterns; manifest integrity is verified on every load.")
 
 
-# ── Layer 5 proxy & sandbox (v2.1.0) ──────────────────────────────────────────
+# ── Scope-enforcement proxy & sandbox (v2.1.0) ──────────────────────────────────────────
 
 def _import_proxy_module(submodule: str):
     """Import ``rhodawk.proxy.<submodule>`` under either import style
@@ -1862,7 +1862,7 @@ def _apply_proxy_env(child_env: dict, proxy_url: str) -> None:
 
 
 def _run_pipeline_in_sandbox(args, target: str, phase: str) -> None:
-    """Run recon/hunt inside the Layer 5 air-gapped Docker enclave.
+    """Run recon/hunt inside the air-gapped Docker enclave.
 
     Fail-closed order: the scope manifest is resolved and verified HERE
     (exit 3) before Docker is ever touched; then up → exec → audit-verify →
@@ -2023,14 +2023,14 @@ def main():
                          help="Opt-in headless JS crawl (Phase 5.75, Playwright): capture "
                               "runtime XHR/fetch endpoints of SPA targets. Skips with a WARN "
                               "when Playwright/Chromium is unavailable.")
-    # v2.1.0 Layer 5: sandboxed execution & explicit egress proxy.
+    # v2.1.0 enclave: sandboxed execution & explicit egress proxy.
     p_recon.add_argument("--sandbox", action="store_true", dest="sandbox",
-                         help="Run recon inside the Layer 5 air-gapped Docker enclave "
+                         help="Run recon inside the air-gapped Docker enclave "
                               "(all egress crosses the scope-enforcement proxy; audit "
                               "chain verified on exit). Equivalent to $RHODAWK_SANDBOX=1.")
     p_recon.add_argument("--proxy", dest="proxy_url", default="",
                          help="Route scanner traffic through an explicit HTTP(S) proxy "
-                              "URL, e.g. the Layer 5 PEP (http://10.208.0.2:8080).")
+                              "URL, e.g. the scope-enforcement PEP (http://10.208.0.2:8080).")
 
     p_hunt = sub.add_parser("hunt", aliases=["h"], help="Full hunt pipeline")
     p_hunt.add_argument("target", help="Target domain or IP")
@@ -2044,14 +2044,14 @@ def main():
                         help="Opt-in headless JS crawl (Phase 5.75, Playwright): capture "
                              "runtime XHR/fetch endpoints of SPA targets. Skips with a WARN "
                              "when Playwright/Chromium is unavailable.")
-    # v2.1.0 Layer 5: sandboxed execution & explicit egress proxy.
+    # v2.1.0 enclave: sandboxed execution & explicit egress proxy.
     p_hunt.add_argument("--sandbox", action="store_true", dest="sandbox",
-                        help="Run the hunt inside the Layer 5 air-gapped Docker enclave "
+                        help="Run the hunt inside the air-gapped Docker enclave "
                              "(all egress crosses the scope-enforcement proxy; audit "
                              "chain verified on exit). Equivalent to $RHODAWK_SANDBOX=1.")
     p_hunt.add_argument("--proxy", dest="proxy_url", default="",
                         help="Route scanner traffic through an explicit HTTP(S) proxy "
-                             "URL, e.g. the Layer 5 PEP (http://10.208.0.2:8080).")
+                             "URL, e.g. the scope-enforcement PEP (http://10.208.0.2:8080).")
 
     p_val = sub.add_parser("validate", aliases=["v"], help="7-Question Gate on a finding")
     p_val.add_argument("finding", nargs="?", default="", help="Finding description (or pipe via stdin)")
@@ -2104,12 +2104,12 @@ def main():
         help="serve (stdio MCP), doctor, or tools",
     )
 
-    # ── Layer 5 proxy group (v2.1.0) ─────────────────────────────────────
+    # ── Scope-enforcement proxy group (v2.1.0) ─────────────────────────────────────
     p_proxy = sub.add_parser(
         "proxy",
-        help="Layer 5 air-gapped scope-enforcement proxy (PEP) & sandbox",
+        help="Air-gapped scope-enforcement proxy (PEP) & sandbox",
         description=(
-            "Layer 5 air-gapped scope enforcement: run a local Policy "
+            "Air-gapped scope enforcement: run a local Policy "
             "Enforcement Point, or orchestrate the Docker enclave that "
             "contains rhodawk recon/hunt (rhodawk proxy up|down|exec) with "
             "a tamper-evident audit ledger."
