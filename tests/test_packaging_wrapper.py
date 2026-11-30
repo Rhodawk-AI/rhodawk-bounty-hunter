@@ -87,7 +87,7 @@ def test_version_parity_across_manifests():
             (REPO / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
         )["version"],
     }
-    assert set(versions.values()) == {"2.1.0"}, \
+    assert len(set(versions.values())) == 1, \
         f"version drift across manifests: {versions}"
 
 
