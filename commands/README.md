@@ -1,6 +1,6 @@
 # Commands
 
-33 slash commands installed into `~/.claude/commands/` by `install.sh`.
+42 slash commands installed into `~/.claude/commands/` by `install.sh`.
 
 ## Core Workflow
 | Command | What It Does |

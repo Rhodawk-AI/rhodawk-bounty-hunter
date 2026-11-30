@@ -11,11 +11,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
     cat <<'EOF'
-Usage: ./uninstall.sh [--agent claude|opencode|pi|codex|agents|standalone|all] [--global|--project] [options]
+Usage: ./uninstall.sh [--agent claude|opencode|pi|codex|agents|standalone|mcp|all] [--global|--project] [options]
 
 Examples:
   ./uninstall.sh --agent standalone
   ./uninstall.sh --agent codex --global
+  ./uninstall.sh --agent mcp --yes
   ./uninstall.sh --agent all --yes
   ./uninstall.sh --agent standalone --purge-config
 
@@ -23,6 +24,12 @@ Standalone uninstall removes the rhodawk AND rhodawk-agent commands plus the
 rhodawk-managed venv (~/.rhodawk/venv, marker-guarded). ~/.rhodawk/.env,
 config.json and all recon/findings/report data are preserved unless
 --purge-config is supplied (which still only removes config.json).
+
+MCP uninstall (--agent mcp) removes the mcpServers["rhodawk"] entry that
+./install.sh --agent mcp --client claude merged into ~/.claude/settings.json
+(and the OpenCode MCP config when present), preserving every other user
+mcpServers entry, and cleans the installer's settings.json.bak residue after
+a clean removal. --agent claude / opencode / all also clean that entry.
 
 Options:
   --global          Remove global installation (default)
@@ -64,7 +71,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$AGENT" in
-    claude|antigravity|gemini|agy|opencode|claude-opencode|pi|codex|agents|generic|standalone|engine|all) ;;
+    claude|antigravity|gemini|agy|opencode|claude-opencode|pi|codex|agents|generic|standalone|engine|mcp|all) ;;
     *)
         echo "Unsupported agent: $AGENT" >&2
         usage >&2
@@ -135,6 +142,60 @@ remove_files() {
     done
 }
 
+# v2.1.4 Bug #14: --agent mcp installs (and --agent claude / all) used to
+# orphan mcpServers["rhodawk"] in ~/.claude/settings.json — pointing at a
+# removed binary after uninstall — and left the installer's settings.json.bak
+# behind. This removes ONLY the rhodawk entry (every other user mcpServers
+# entry is preserved verbatim), and cleans the installer-created .bak residue
+# after a clean removal.
+uninstall_mcp_entries() {
+    local settings="$1"
+    [ -n "$settings" ] && [ -f "$settings" ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    local _mcp_out
+    _mcp_out="$(python3 - "$settings" <<'PY' 2>/dev/null
+import json
+import os
+import sys
+
+settings_path = sys.argv[1]
+try:
+    with open(settings_path, encoding="utf-8") as fh:
+        settings = json.load(fh)
+except (OSError, ValueError):
+    sys.exit(0)  # unreadable/unparseable — nothing registered here
+if not isinstance(settings, dict):
+    sys.exit(0)
+servers = settings.get("mcpServers")
+if not isinstance(servers, dict) or "rhodawk" not in servers:
+    sys.exit(0)  # no rhodawk entry — other user entries untouched
+del servers["rhodawk"]
+if not servers:
+    del settings["mcpServers"]  # container became empty — drop it too
+tmp = settings_path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(settings, fh, indent=2)
+    fh.write("\n")
+os.replace(tmp, settings_path)
+print("REMOVED mcpServers.rhodawk")
+PY
+)" || true
+    case "$_mcp_out" in
+        *REMOVED*)
+            echo "✓ Removed orphaned mcpServers.rhodawk entry: $settings"
+            removed=$((removed + 1))
+            # Installer residue: the atomic merge writes settings.json.bak
+            # (a snapshot of the PRE-merge file). Once the entry is cleanly
+            # removed the backup is stale clutter pointing at the removed
+            # server — drop it (only when it is the installer's rhodawk one).
+            if [ -f "$settings.bak" ] \
+               && grep -qi "rhodawk" "$settings.bak" 2>/dev/null; then
+                remove_path "$settings.bak" "installer backup residue ($settings.bak)"
+            fi
+            ;;
+    esac
+}
+
 uninstall_claude() {
     local root="${1:-}"
     if [ -z "$root" ]; then
@@ -160,6 +221,12 @@ uninstall_claude() {
         remove_files "$agents_src/*.md" "$root/agents" "Claude agent"
     fi
     remove_claude_scope_guard "$root"
+    # v2.1.4 Bug #14: also remove the mcpServers["rhodawk"] entry that
+    # `./install.sh --agent mcp --client claude` merged into settings.json —
+    # BEFORE the "another harness still needs the CLI" check below, so a
+    # Claude+MCP-only install no longer keeps dangling rhodawk CLI links
+    # alive through the orphaned MCP reference.
+    uninstall_mcp_entries "$root/settings.json"
     # v2.0.7 review fix: the default Claude install now links BOTH `rhodawk`
     # and `rhodawk-agent` (install_cli_commands) — so the Claude uninstall
     # must reclaim those links too, or every Claude-only user kept orphaned
@@ -274,6 +341,13 @@ uninstall_opencode() {
     if [ -n "$agents_src" ]; then
         remove_files "$agents_src/*.md" "$root/agents" "OpenCode agent"
     fi
+    # v2.1.4 Bug #14: clean a rhodawk MCP entry from the OpenCode MCP config
+    # when one is present (the MCP setup step tells users to merge
+    # opencode-config.json manually) — best-effort, other entries preserved.
+    local _oc_cfg
+    for _oc_cfg in "$root/opencode.json" "$root/config.json"; do
+        uninstall_mcp_entries "$_oc_cfg"
+    done
 }
 
 uninstall_pi() {
@@ -500,6 +574,18 @@ case "$AGENT" in
     agents|generic) uninstall_agents ;;
     antigravity|gemini|agy) uninstall_antigravity ;;
     standalone|engine) uninstall_standalone ;;
+    mcp)
+        # v2.1.4 Bug #14: dedicated MCP uninstall — removes ONLY the merged
+        # mcpServers["rhodawk"] client entries (Claude settings.json, plus the
+        # OpenCode MCP config when present) and the installer's .bak residue.
+        # CLI links and the venv are untouched (install --agent mcp never
+        # created them).
+        uninstall_mcp_entries "$HOME/.claude/settings.json"
+        _oc_root="${OPENCODE_CONFIG_DIR:-$HOME/.config/opencode}"
+        for _oc_cfg in "$_oc_root/opencode.json" "$_oc_root/config.json"; do
+            uninstall_mcp_entries "$_oc_cfg"
+        done
+        ;;
     all)
         uninstall_claude
         uninstall_antigravity
@@ -511,13 +597,15 @@ case "$AGENT" in
         ;;
 esac
 
+RH_DATA_HOME="${RHODAWK_HOME:-$HOME/.rhodawk}"
 if [ "$PURGE_CONFIG" = "yes" ]; then
-    remove_path "$HOME/.rhodawk/config.json" "RhodawkAI Bounty Hunter configuration"
-    if [ -d "$HOME/.rhodawk" ] && [ -z "$(find "$HOME/.rhodawk" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
-        rmdir "$HOME/.rhodawk"
+    # v2.1.4 Bug #19: config.json honors $RHODAWK_HOME everywhere now.
+    remove_path "$RH_DATA_HOME/config.json" "RhodawkAI Bounty Hunter configuration"
+    if [ -d "$RH_DATA_HOME" ] && [ -z "$(find "$RH_DATA_HOME" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+        rmdir "$RH_DATA_HOME"
     fi
 else
-    echo "Preserved configuration: $HOME/.rhodawk/config.json"
+    echo "Preserved configuration: $RH_DATA_HOME/config.json"
 fi
 
 if [ "$removed" -eq 0 ]; then

@@ -564,24 +564,46 @@ ensure_managed_venv() {
     if [ "${RHODAWK_SKIP_DEPS:-0}" = "1" ]; then
         echo "[i] RHODAWK_SKIP_DEPS=1 — skipping venv + pip setup (raw engine symlink mode)"
     elif command -v python3 >/dev/null 2>&1; then
-        if [ ! -x "$venv_dir/bin/python" ]; then
-            echo "[*] Creating isolated venv at $venv_dir (PEP 668-safe) ..."
-            python3 -m venv "$venv_dir" \
-                || echo "[!] python3 -m venv failed (python3-venv package missing?) — falling back to raw engine symlink"
-        else
+        # v2.1.4 Bug #13: venv health = a working python AND a working pip.
+        # The old check (`-x bin/python`) printed "[+] Reusing existing venv"
+        # for a half-built pip-less venv (python3-venv/ensurepip missing) and
+        # then contradicted itself with "[i] No managed venv" in --agent mcp.
+        if [ -x "$venv_dir/bin/python" ] \
+           && "$venv_dir/bin/python" -m pip --version >/dev/null 2>&1; then
             echo "[+] Reusing existing venv at $venv_dir"
+        elif [ -d "$venv_dir" ]; then
+            echo "[!] Existing venv at $venv_dir is broken (python or pip unusable) — rebuilding it"
+            rm -rf "$venv_dir"
         fi
-        if [ -x "$venv_dir/bin/pip" ]; then
+        if [ ! -d "$venv_dir" ]; then
+            echo "[*] Creating isolated venv at $venv_dir (PEP 668-safe) ..."
+            if ! python3 -m venv "$venv_dir"; then
+                echo "[!] python3 -m venv failed (python3-venv package missing?) — removing the half-built venv and falling back to raw engine symlink" >&2
+                echo "    Remediation: sudo apt-get install python3-venv   # or: uv tool install rhodawk-bounty-hunter" >&2
+                rm -rf "$venv_dir"
+            elif ! "$venv_dir/bin/python" -m pip --version >/dev/null 2>&1; then
+                echo "[!] venv created but pip is unusable (ensurepip missing) — removing the broken venv and falling back to raw engine symlink" >&2
+                echo "    Remediation: sudo apt-get install python3-venv   # or: uv tool install rhodawk-bounty-hunter" >&2
+                rm -rf "$venv_dir"
+            fi
+        fi
+        if [ -x "$venv_dir/bin/python" ] \
+           && "$venv_dir/bin/python" -m pip --version >/dev/null 2>&1; then
             echo "[*] Installing rhodawk + rhodawk-agent (editable) into the venv ..."
             if "$venv_dir/bin/pip" install --quiet -e "$repo_dir"; then
                 venv_ok=1
                 # Marker so uninstall.sh only ever removes a venv we created.
                 touch "$venv_dir/.rhodawk-managed-venv"
-                echo "[+] rhodawk + rhodawk-agent installed (editable); requests + mcp live inside the venv"
+                echo "[+] rhodawk + rhodawk-agent installed (editable) into the managed venv"
                 echo "[+] System Python untouched (PEP 668-safe)"
             else
                 echo "[!] pip install -e . failed (offline / no wheels?) — falling back to raw engine symlink"
             fi
+        else
+            # v2.1.4 Bug #13: NEVER claim a managed venv exists when the
+            # health check failed — an honest warning with remediation only.
+            echo "[!] No working managed venv ($venv_dir) — continuing in raw engine symlink mode" >&2
+            echo "    The mcp SDK + cloud deps need the venv. Remediation: sudo apt-get install python3-venv, then re-run ./install.sh; or: uv tool install rhodawk-bounty-hunter" >&2
         fi
     fi
 }
@@ -606,6 +628,19 @@ install_cli_commands() {
     venv_dir="${venv_dir:-${RHODAWK_HOME:-$HOME/.rhodawk}/venv}"
 
     existing_cmd="$(command -v rhodawk 2>/dev/null || true)"
+    # v2.1.4 Bug #15: an npm global install (@rhodawkai/bounty-hunter) and a
+    # standalone install share the `rhodawk` name — `npm install -g` fails
+    # with EEXIST while the standalone symlink exists. Detect the npm-managed
+    # wrapper and print the coexistence options instead of letting the user
+    # hit a cryptic EEXIST later.
+    if [ -n "$existing_cmd" ] && [ -f "$existing_cmd" ] \
+       && grep -q "@rhodawkai/bounty-hunter" "$existing_cmd" 2>/dev/null; then
+        echo "[i] Existing npm-managed rhodawk wrapper detected: $existing_cmd (@rhodawkai/bounty-hunter)"
+        echo "    While this standalone symlink exists, 'npm install -g @rhodawkai/bounty-hunter' fails with EEXIST."
+        echo "    Coexistence options: (a) uninstall standalone first: ./uninstall.sh --agent standalone --yes"
+        echo "    (b) run the npm build without installing: npx @rhodawkai/bounty-hunter"
+        echo "    (c) override deliberately: npm install -g --force @rhodawkai/bounty-hunter"
+    fi
     if [ -n "${RHODAWK_BIN_DIR:-}" ]; then
         bin_dir="$RHODAWK_BIN_DIR"
     elif [ -n "$existing_cmd" ] && [[ -e "$existing_cmd" || -L "$existing_cmd" ]]; then
@@ -782,7 +817,8 @@ install_mcp() {
     echo "  rhodawk mcp tools"
     echo ""
     echo "Python SDK:"
-    echo "  installed into the managed venv below (mcp>=2.2.0) — never bare system pip"
+    echo "  mcp>=2.2.0 is installed into the managed venv when the venv is"
+    echo "  healthy (see the [+] / [!] lines below) — never bare system pip"
     echo ""
     echo "Claude Code — merge $MCP_SRC/rhodawk-mcp/claude-config.json into ~/.claude/settings.json mcpServers"
     echo "              (or let the installer do it safely: ./install.sh --agent mcp --client claude)"

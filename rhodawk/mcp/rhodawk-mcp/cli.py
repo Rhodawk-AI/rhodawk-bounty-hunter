@@ -91,7 +91,11 @@ def cmd_doctor() -> int:
         _base = Path(_home).expanduser() if _home else Path.home() / ".rhodawk"
         mem = Path(_env).expanduser() if _env else _base / "hunt-memory"
     print(f"[*] RHODAWK_MEMORY_DIR={mem} exists={mem.exists()}")
-    cfg = Path.home() / ".rhodawk" / "config.json"
+    # v2.1.4 Bug #19: provider config honors $RHODAWK_HOME like every other
+    # runtime write (parity with engine.CONFIG / brain._load_saved_config).
+    _cfg_home = get_env("RHODAWK_HOME")
+    _cfg_base = Path(_cfg_home).expanduser() if _cfg_home else Path.home() / ".rhodawk"
+    cfg = _cfg_base / "config.json"
     print(f"[*] provider config {cfg} exists={cfg.exists()}")
 
     # sibling integrations

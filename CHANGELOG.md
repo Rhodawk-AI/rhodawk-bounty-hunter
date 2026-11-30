@@ -3,6 +3,121 @@
 All notable changes to RhodawkAI Bounty Hunter are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [2.1.4] — 2026-11-30
+
+Highlights: **all 19 black-box audit findings fixed** (scope containment,
+PreToolUse hook fail-closed, CLI/agent validation, installer/uninstaller,
+output noise, docs). No fail-closed gate is weakened — every gate that was
+fail-open now fails closed, and every explicit scope authority now outranks
+the local-target convenience paths.
+
+### Fixed — Security & scope containment (#1–#6)
+
+- **#1 (HIGH)** Explicit scope authority now ALWAYS outranks the
+  IP/CIDR/`.local` self-scoping convenience: `rhodawk recon target.local
+  --scope-domain example.com` fails closed with exit 3 (0 packets, 0 tools)
+  — `cmd_recon` gained the same ephemeral-manifest validation `cmd_hunt`
+  already had (`rhodawk/engine.py`), and `recon_engine.sh`'s pre-flight gate
+  checks explicit `--scope-domain` patterns BEFORE the self-scope branch for
+  every target type (`rhodawk/tools/recon_engine.sh`).
+- **#2 (HIGH)** Link-local/cloud metadata targets (169.254.0.0/16 incl.
+  169.254.169.254, IPv6 fe80::/10, AWS fd00:ec2::254,
+  metadata.google.internal) are hard-blocked pre-flight (exit 3) by all
+  three gates — engine pre-flight (`engine.py`), `recon_engine.sh` and
+  `_scope_gate.sh` — via one shared helper
+  (`scope_checker.metadata_target_block_reason` / `--forbidden-target-check`).
+  Explicit override only: `RHODAWK_SCOPE_UNSAFE=1` / `--no-scope-check`,
+  with a loud stderr warning.
+- **#3 (MEDIUM)** `$RHODAWK_SCOPE_MANIFEST` is consulted for local targets
+  exactly like public ones (strict precedence `--scope-manifest` > env >
+  auto-resolved), and engine-level target-membership verification (SHA-256
+  already enforced by the resolver) now aborts with exit 3 before any spawn
+  when the resolved authority does not cover the target; the verified path
+  is forwarded to BOTH `recon_engine.sh` and `vuln_scanner.sh`.
+- **#4 (MEDIUM)** `rhodawk hunt` enforces the vuln-scan scope/manifest
+  requirement PRE-FLIGHT — with no scope authority and no explicit opt-out,
+  it aborts with exit 3 and remediation hints BEFORE recon sends a single
+  packet (no more wasted full recon phase followed by a scanner-gate abort).
+- **#5 (MEDIUM)** The PreToolUse scope guard fails closed (exit 2,
+  `SCOPE_HOOK_BLOCK: malformed PreToolUse payload (missing/invalid
+  tool_name)`) when a dict payload's `tool_name` is missing/empty/non-string;
+  empty-stdin and CLI-override contracts unchanged.
+- **#6 (LOW)** The PreToolUse guard now validates TARGET MEMBERSHIP for
+  active MCP payloads (`tool_input.target/url/domain`) AND Bash CLI
+  invocations (`rhodawk recon|r|hunt|h|full-hunt <target>`,
+  `recon_engine.sh <target>`) with proper flag/value skipping
+  (`--provider`, `--model`, `--scope-manifest`, `--scope-domain`, `--proxy`,
+  ...), against the verified manifest — exit 2 on out-of-scope targets.
+
+### Fixed — CLI, agent & validation (#7–#12)
+
+- **#7 (MEDIUM)** `rhodawk login` on non-TTY stdin fails fast with exit 2
+  and actionable alternatives (`--status`, `--logout`,
+  `rhodawk setup --provider <p>`) instead of hanging forever;
+  `google_oauth.interactive_google_oauth_login` raises immediately too.
+- **#8 (MEDIUM)** `rhodawk validate`/`triage` FAIL CLOSED with exit 1 when
+  no LLM provider is available and the verdict is UNKNOWN; the explicit
+  `--allow-unverified` flag is the operator opt-in. Verifiers package is
+  confirmed present in the built wheel.
+- **#9 (LOW)** The `DECISION:` banner + divider renders exactly once in
+  `rhodawk validate` output (embedded duplicate banners in provider
+  explanations are dropped; offline UNKNOWN included).
+- **#10 (LOW)** `rhodawk-agent` checks the Ollama backend BEFORE creating
+  the session directory (`_agent_preflight_backend`) and catches startup
+  failures in `main()` — one actionable line, exit 1, no Python traceback,
+  no orphan session dir.
+- **#11 (LOW)** `rhodawk setup --provider ollama` keeps the fast
+  non-interactive persistence (0600, exit 0) but now emits a `[WARN]` on
+  stderr (1.5 s non-blocking probe) when Ollama is unreachable or the
+  selected model is not pulled, with the `ollama pull` hint.
+- **#12 (LOW)** `rhodawk proxy start --scope <path>` distinguishes an
+  explicit-but-missing filesystem path (`SCOPE BLOCK: scope manifest file
+  not found: <path>`) from a handle/target mismatch — still exit 3.
+
+### Fixed — Installer, uninstaller & packaging (#13–#15)
+
+- **#13 (MEDIUM)** `install.sh` validates venv health by BOTH a working
+  `bin/python` AND working pip (`python -m pip --version`); a mid-creation
+  failure removes the half-built directory; `[+] Reusing existing venv` /
+  managed-venv claims are never printed for a broken venv — an honest `[!]`
+  warning with `python3-venv` / `uv tool install` remediation instead.
+- **#14 (MEDIUM)** `uninstall.sh` gained `--agent mcp`, cleans
+  `mcpServers["rhodawk"]` from `~/.claude/settings.json` (also during
+  `--agent claude`, `--agent opencode` when present, and `--agent all`)
+  preserving every other user MCP entry, and removes the installer's
+  `settings.json.bak` residue after a clean removal.
+- **#15 (LOW)** npm/standalone coexistence documented exactly (uninstall
+  standalone first / `npx` / `npm install -g --force`) in README.md and
+  npm/README.md; `install.sh` detects an existing npm-managed `rhodawk`
+  wrapper and prints the coexistence notice instead of a later cryptic
+  EEXIST.
+
+### Fixed — Output noise, diagnostics & docs (#16–#19)
+
+- **#16 (LOW)** The hermetic chaos-test runner no longer prints the
+  EXPECTED internal-fixture warning (`app.inscope.example/private`) on line
+  1 (`scope_checker.suppressed_pattern_warnings` context manager, used only
+  by the fixture builder); real operator manifests keep warning.
+- **#17 (LOW)** `rhodawk doctor` prints a `[WARN]/[PASS] reconFTW
+  capabilities <n>/7 ready` row directly beneath the reconFTW checkout row
+  (fix: `bash install_tools.sh --rtw-deps`) so 0/7 readiness is visible.
+- **#18 (LOW)** `delta.json` written on the initial baseline run now carries
+  `"is_initial_baseline": true` (false once a previous run exists) so
+  consumers distinguish first-run baseline from a zero-change diff; the file
+  is still written on the first run (existing consumers/tests unchanged).
+- **#19 (LOW)** Docs/config parity: uninstall.sh documentation updated
+  (antigravity AND mcp are both supported); commands/README.md count fixed
+  to 42; OPENCODE.md install flag fixed to `--agent opencode`;
+  `config.json` consistently honors `$RHODAWK_HOME` across `engine.py`,
+  `brain.py`, `capability_registry.py` and `mcp/rhodawk-mcp/cli.py`
+  (credentials.py vault already honored it) — README Honest Limitations
+  updated accordingly.
+
+### Version bump
+
+- 2.1.3 → 2.1.4 across `pyproject.toml`, `rhodawk/__init__.py`,
+  `npm/package.json`, `.claude-plugin/plugin.json`.
+
 ## [2.1.0] — 2026-11-29
 
 Highlights: **air-gapped scope-enforcement proxy (PEP), end-user

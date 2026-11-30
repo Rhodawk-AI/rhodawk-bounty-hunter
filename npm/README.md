@@ -32,6 +32,21 @@ npm install -g @rhodawkai/bounty-hunter
 npx @rhodawkai/bounty-hunter doctor
 ```
 
+### Coexistence with a standalone install (v2.1.4)
+
+The npm wrapper and `./install.sh --agent standalone` both install a `rhodawk`
+binary. While the standalone symlink (e.g. `/usr/local/bin/rhodawk`) exists,
+`npm install -g @rhodawkai/bounty-hunter` fails with **EEXIST**. Pick ONE:
+
+```bash
+./uninstall.sh --agent standalone --yes      # (a) remove the standalone link first
+npx @rhodawkai/bounty-hunter doctor          # (b) use the npm build without installing
+npm install -g --force @rhodawkai/bounty-hunter   # (c) override deliberately
+```
+
+`./install.sh` detects an existing npm-managed `rhodawk` wrapper and prints
+the same notice with these options before linking anything.
+
 The wrapper exposes a single binary: `rhodawk`.
 
 1. If a real `rhodawk` is already on `PATH` (pipx / uv tool / source install),

@@ -433,6 +433,29 @@ _rhodawk_audit_scope_block() {
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$TARGET" "$1" >> "$_hm/audit.jsonl" 2>/dev/null || true
 }
 
+# ── v2.1.4 Bug #2: link-local / cloud metadata targets are FORBIDDEN ────────
+# _detect_target_type classified 169.254.x as "local" and the self-scoping
+# path happily scanned the AWS/GCP metadata endpoint. Hard-block BEFORE the
+# scope gate (0 packets, 0 tools): 169.254.0.0/16, IPv6 link-local fe80::/10,
+# fd00:ec2::254 and metadata.google.internal are never a scan target — even
+# when a scope flag or manifest names them. The ONLY override is an explicit
+# authorized-lab opt-in (--no-scope-check or RHODAWK_SCOPE_UNSAFE=1), which
+# warns loudly instead of failing silently.
+if [ "$SCOPE_OPT_OUT" != "1" ] && [ "${RHODAWK_SCOPE_UNSAFE:-}" != "1" ] \
+   && command -v python3 >/dev/null 2>&1 \
+   && python3 "$BASE_DIR/tools/scope_checker.py" \
+        --forbidden-target-check "$TARGET" >/dev/null 2>&1; then
+    log_err "SCOPE BLOCK: link-local/cloud metadata target forbidden: $TARGET (169.254.0.0/16, fe80::/10, fd00:ec2::254, metadata.google.internal are never scan targets)"
+    log_err "0 packets sent, 0 tools executed. Explicit authorized-lab override: RHODAWK_SCOPE_UNSAFE=1 or --no-scope-check."
+    _rhodawk_audit_scope_block "link-local/cloud metadata target forbidden: $TARGET"
+    exit 3
+elif [ "$SCOPE_OPT_OUT" = "1" ] || [ "${RHODAWK_SCOPE_UNSAFE:-}" = "1" ]; then
+    if python3 "$BASE_DIR/tools/scope_checker.py" \
+            --forbidden-target-check "$TARGET" >/dev/null 2>&1; then
+        log_warn "SCOPE: link-local/cloud metadata target '$TARGET' is FORBIDDEN — proceeding ONLY because --no-scope-check / RHODAWK_SCOPE_UNSAFE=1 is set (authorized lab testing; this may hit your own cloud metadata endpoint)"
+    fi
+fi
+
 # ── v2.0.7 P0: program-handle → target manifest auto-match ───────────────
 # scope-compile keys the manifest by PROGRAM HANDLE
 # (<RHODAWK_HOME>/recon/<handle>/scope/compiled_scope.json) while this engine
@@ -480,7 +503,21 @@ elif [ -n "$SCOPE_MANIFEST" ]; then
     else
         log_info "Scope gate: compiled manifest verified ($SCOPE_MANIFEST)"
     fi
+elif [ ${#SCOPE_DOMAIN_ARGS[@]} -gt 0 ]; then
+    # v2.1.4 Bug #1: explicit --scope-domain patterns ALWAYS outrank the
+    # IP/CIDR/.local self-scoping convenience, whatever the target type. The
+    # old branch order let `recon target.local --scope-domain example.com`
+    # silently self-scope and scan target.local while ignoring the explicit
+    # contradicting authority. Explicit authority decides; an out-of-scope
+    # target fails closed here (0 packets).
+    if ! python3 "$BASE_DIR/tools/scope_checker.py" \
+            ${SC_CHECK_ARGS[@]+"${SC_CHECK_ARGS[@]}"} "$TARGET" >/dev/null 2>&1; then
+        SCOPE_GATE_BLOCK="target '$TARGET' is outside the provided scope patterns"
+    fi
 elif [ "$TARGET_TYPE" != "domain" ]; then
+    # v2.1.4 Bug #1: self-scoping is now ONLY the unscoped local-lab
+    # convenience (NO explicit scope patterns, NO manifest) for non-metadata
+    # local targets — explicit authority always wins above.
     log_info "Scope gate: target type '$TARGET_TYPE' self-scopes to the target itself"
 elif [ ${#SCOPE_DOMAIN_ARGS[@]} -eq 0 ]; then
     SCOPE_GATE_BLOCK="no --scope-domain pattern provided (fail-closed pre-flight gate)"

@@ -90,7 +90,7 @@ from urllib.request import Request, urlopen
 
 from tools.prompt_safety import delimit_untrusted
 try:
-    from rhodawk._compat import get_env, ensure_home_migrated
+    from rhodawk._compat import get_env, ensure_home_migrated, data_home
 except ImportError:  # flat / script execution — resolve package dir
     import os as _compat_os, sys as _compat_sys
     _compat_dir = _compat_os.path.abspath(__file__)
@@ -98,7 +98,7 @@ except ImportError:  # flat / script execution — resolve package dir
         _compat_dir = _compat_os.path.dirname(_compat_dir)
     if _compat_dir not in _compat_sys.path:
         _compat_sys.path.insert(0, _compat_dir)
-    from _compat import get_env, ensure_home_migrated
+    from _compat import get_env, ensure_home_migrated, data_home
 
 try:
     import ollama as _ollama_lib
@@ -339,12 +339,13 @@ class LLMClient:
     def _load_saved_config() -> dict:
         ensure_home_migrated()
         """Load the provider config saved by `rhodawk setup` — the same file
-        engine.py writes (Path.home()/.rhodawk/config.json). RHODAWK_CONFIG_FILE
+        engine.py writes (now $RHODAWK_HOME/config.json, default
+        ~/.rhodawk/config.json — v2.1.4 Bug #19 parity). RHODAWK_CONFIG_FILE
         overrides the path for tests/CI. Accepts both the uppercase keys the
         wizard saves (NVIDIA_API_KEY, NVIDIA_NIM_BASE_URL) and the lowercase
         variants (nvidia_api_key, nvidia_nim_base_url). Never raises."""
         path = (get_env("RHODAWK_CONFIG_FILE")
-                or str(Path.home() / ".rhodawk" / "config.json"))
+                or str(data_home() / "config.json"))
         try:
             cfg = json.loads(Path(path).read_text(encoding="utf-8"))
             return cfg if isinstance(cfg, dict) else {}

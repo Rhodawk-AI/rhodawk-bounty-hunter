@@ -427,7 +427,14 @@ class TestScopedRedirectEnforcement:
 
     def test_cmd_recon_and_hunt_set_scope_enforced(self, monkeypatch):
         """Unit: SCOPE_ENFORCED=1 whenever scoping is active; absent for
-        --no-scope-check. Matches hunt.py run_recon's rule."""
+        --no-scope-check. Matches hunt.py run_recon's rule.
+
+        v2.1.4 alignment (Bugs #1/#4): the --scope-domain leg now uses an
+        IN-SCOPE target (explicit authority is validated pre-flight and an
+        out-of-scope one exits 3), and the hunt leg runs with the explicit
+        RHODAWK_SCOPE_UNSAFE=1 opt-out — with no authority at all, hunt
+        aborts BEFORE recon (the Bug #4 fix) instead of setting SCOPE_ENFORCED
+        on a wasted phase."""
         sys.path.insert(0, str(REPO_ROOT / "rhodawk"))
         import engine
         captured = {}
@@ -459,8 +466,15 @@ class TestScopedRedirectEnforcement:
         assert "SCOPE_ENFORCED" not in captured["env"]
         ns.no_scope_check = False
         ns.scope_domain = ["*.example.test"]
+        # v2.1.4 Bug #1: explicit scope authority is validated pre-flight —
+        # drive the scope-domain leg with a target the patterns authorize.
+        ns.target = "sub.example.test"
         engine.cmd_recon(ns)
         assert captured["env"].get("SCOPE_ENFORCED") == "1"
+        # v2.1.4 Bug #4: a hunt with NO scope authority aborts pre-flight
+        # (exit 3, recon never spawned). Use the explicit opt-out so this
+        # leg still exercises the SCOPE_ENFORCED=1 child-env propagation.
+        monkeypatch.setenv("RHODAWK_SCOPE_UNSAFE", "1")
         engine.cmd_hunt(argparse.Namespace(
             target="127.0.0.1:8080", scope_domain=[], scope_exclude=[],
             no_scope_check=False))

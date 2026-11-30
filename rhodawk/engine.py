@@ -93,7 +93,10 @@ DATA_HOME = _data_home()
 RECON    = DATA_HOME / "recon"
 FINDINGS = DATA_HOME / "findings"
 REPORTS  = DATA_HOME / "reports"
-CONFIG   = Path.home() / ".rhodawk" / "config.json"
+# v2.1.4 Bug #19: config.json honors $RHODAWK_HOME like every other runtime
+# write (RECON/FINDINGS/REPORTS above) — the hardcoded Path.home() path made
+# isolated RHODAWK_HOME runs still read/write ~/.rhodawk/config.json.
+CONFIG   = DATA_HOME / "config.json"
 
 # ── Colors ─────────────────────────────────────────────────────────────────────
 GREEN  = "\033[0;32m"
@@ -367,9 +370,43 @@ def _cmd_setup_noninteractive(requested_provider, requested_model) -> None:
             cfg["models"] = {}
         cfg.setdefault("models", {})[provider] = requested_model
     save_config(cfg)
+    if provider == "ollama":
+        # v2.1.4 Bug #11: keep the fast prompt-free persistence (0600, exit 0),
+        # but a saved ollama provider that is not actually reachable (or whose
+        # model is not pulled) used to fail SILENTLY at first LLM call. Probe
+        # briefly (1.5s timeout, non-blocking) and WARN on stderr with the fix.
+        _warn_ollama_reachability(requested_model)
     ok("Setup complete: provider=" + provider
        + (f" model={requested_model}" if requested_model else "")
        + f" config={CONFIG}")
+
+
+def _warn_ollama_reachability(model) -> None:
+    """v2.1.4 Bug #11: short non-blocking reachability probe for a saved
+    ollama provider. Never blocks or fails the setup run (exit stays 0);
+    only emits an actionable [WARN] on stderr when Ollama is unreachable or
+    the selected model is not pulled."""
+    import urllib.request  # noqa: PLC0415
+    try:
+        with urllib.request.urlopen("http://localhost:11434/api/tags",
+                                    timeout=1.5) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 — unreachable is a warning, not an error
+        print(f"{YELLOW}{BOLD}[!]{NC} WARN: Ollama is not reachable at "
+              "http://localhost:11434 — the saved ollama provider will fail "
+              "at the first LLM call.", file=sys.stderr)
+        print(f"{YELLOW}    Fix: start it with `ollama serve`, pull a model "
+              f"(`ollama pull {model or 'qwen2.5:14b'}`), or pick another "
+              "provider: rhodawk setup --provider <p>", file=sys.stderr)
+        return
+    names = [str(m.get("name") or m.get("model") or "")
+             for m in (payload.get("models") or []) if isinstance(m, dict)]
+    if model and not any(n == model or n.split(":")[0] == model.split(":")[0]
+                         for n in names):
+        print(f"{YELLOW}{BOLD}[!]{NC} WARN: Ollama is running but model "
+              f"'{model}' is not pulled — the first LLM call will fail.",
+              file=sys.stderr)
+        print(f"{YELLOW}    Fix: ollama pull {model}", file=sys.stderr)
 
 
 def cmd_setup(args):
@@ -687,6 +724,21 @@ def cmd_login(args):
             warn("Not logged in with Google OAuth. Run: rhodawk login")
         return
 
+    # v2.1.4 Bug #7: interactive OAuth can never complete without a terminal —
+    # `rhodawk login < /dev/null` used to hang forever with no prompt. Fail
+    # fast (exit 2) with the actionable alternatives instead. --status and
+    # --logout stay non-interactive-safe (handled above).
+    if not sys.stdin.isatty():
+        err("rhodawk login requires an interactive terminal for the Google "
+            "OAuth consent flow — stdin is not a TTY, so the browser/consent "
+            "prompt would hang forever (this run made no network requests).")
+        info("Check saved credentials:    rhodawk login --status")
+        info("Remove saved credentials:   rhodawk login --logout")
+        info("Non-interactive alternative: rhodawk setup --provider <p> "
+             "--model <m>  (API-key providers, e.g. groq / openai / claude / "
+             "deepseek / nvidia)")
+        sys.exit(2)
+
     no_browser = bool(getattr(args, "no_browser", False))
     try:
         creds = interactive_google_oauth_login(no_browser=no_browser)
@@ -995,6 +1047,65 @@ def _save_ephemeral_manifest(manifest_obj) -> "tuple[str, tempfile.TemporaryDire
         raise
 
 
+def _metadata_target_block_reason(target: str) -> str:
+    """v2.1.4 Bug #2: block reason for link-local/cloud metadata targets
+    (169.254.0.0/16, fe80::/10, fd00:ec2::254, metadata.google.internal).
+
+    Thin wrapper over the shared scope_checker helper so the engine
+    pre-flight, recon_engine.sh and _scope_gate.sh can never disagree."""
+    try:
+        from rhodawk.tools.scope_checker import metadata_target_block_reason
+    except ImportError:  # flat / script execution layout
+        tools_dir = Path(__file__).resolve().parent / "tools"
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        from scope_checker import metadata_target_block_reason
+    return metadata_target_block_reason(target)
+
+
+def _metadata_target_preflight(args, target: str) -> None:
+    """v2.1.4 Bug #2: hard-block link-local/cloud metadata targets BEFORE any
+    spawn (exit 3, 0 packets, 0 tools) — even when a scope flag or manifest
+    names them. The ONLY override is an explicit unsafe opt-in
+    (RHODAWK_SCOPE_UNSAFE=1 or --no-scope-check), which warns loudly on
+    stderr instead of failing silently."""
+    reason = _metadata_target_block_reason(target)
+    if not reason:
+        return
+    if (get_env("RHODAWK_SCOPE_UNSAFE", default="").strip() == "1"
+            or getattr(args, "no_scope_check", False)):
+        warn(f"SCOPE: link-local/cloud metadata target '{target}' is "
+             f"FORBIDDEN ({reason}) — proceeding ONLY because an explicit "
+             "RHODAWK_SCOPE_UNSAFE=1 / --no-scope-check opt-out is set "
+             "(authorized lab testing; this may hit your own cloud "
+             "metadata endpoint)")
+        return
+    err(f"SCOPE BLOCK: link-local/cloud metadata target forbidden: "
+        f"{target} ({reason}). Cloud metadata endpoints (169.254.169.254, "
+        "fd00:ec2::254, metadata.google.internal, fe80::/10) are never a "
+        "scan target — 0 packets sent, 0 tools executed.")
+    info("Authorized-lab override (explicit): RHODAWK_SCOPE_UNSAFE=1 or "
+         "--no-scope-check")
+    sys.exit(3)
+
+
+def _manifest_membership_block(manifest_path: str, target: str) -> str:
+    """v2.1.4 Bug #3: verify the target is INSIDE a resolved compiled manifest
+    (SHA-256 integrity is already enforced by the resolver / from_manifest).
+    Returns "" when in scope; a non-empty message means the caller must
+    abort with exit 3 BEFORE spawning anything."""
+    try:
+        ScopeChecker, _ = _import_scope_types()
+        checker = ScopeChecker.from_manifest(str(manifest_path))
+        if checker.is_in_scope(target):
+            return ""
+    except Exception as exc:  # noqa: BLE001 — any unusable authority blocks
+        return (f"resolved scope manifest is unusable: {exc} "
+                f"({manifest_path})")
+    return (f"target '{target}' is outside the compiled scope manifest "
+            f"{manifest_path}")
+
+
 def cmd_recon(args):
     """Run recon pipeline then AI surface analysis."""
     from tools.target_normalize import recon_dirname
@@ -1014,6 +1125,11 @@ def cmd_recon(args):
     recon_dir = RECON / host
     header(f"Recon: {host}")
 
+    # v2.1.4 Bug #2: hard-block link-local/cloud metadata targets BEFORE any
+    # spawn (0 packets, 0 tools) — even on the local-target path and even when
+    # passed via a scope flag or manifest.
+    _metadata_target_preflight(args, target)
+
     # v2.1.0 enclave: --sandbox / $RHODAWK_SANDBOX=1 runs the whole pipeline
     # inside the air-gapped Docker enclave (fail-closed manifest resolution
     # BEFORE Docker is ever touched). --proxy stamps the transport vars onto
@@ -1030,52 +1146,95 @@ def cmd_recon(args):
     if manifest_block:
         err(f"SCOPE BLOCK: {manifest_block}")
         sys.exit(3)
-    manifest_argv = ["--scope-manifest", manifest_path] if manifest_path else []
-    # v2.0.7 §7 (revised after review): `--quick` is forwarded to
-    # recon_engine.sh, whose QUICK_MODE skips amass and shrinks fuzz coverage.
-    # Everything scope-relevant stays on: pre-flight gate, SCOPE_ENFORCED
-    # redirect suppression, and AI surface analysis.
-    quick_argv = ["--quick"] if getattr(args, "quick", False) else []
 
-    script = TOOLS / "recon_engine.sh"
-    if script.exists():
-        info("Running recon pipeline...")
-        # B2: whenever scoping is active (explicit patterns, or the fail-closed
-        # self-scoped path), tell recon_engine.sh to run scope-enforced so
-        # httpx does NOT follow redirects blindly — an in-scope host must not
-        # be able to 302 the probe onto an out-of-scope host. Same rule as
-        # tools/hunt.py run_recon.
-        # full_env=True + redaction: vault/platform/LLM secrets never reach
-        # scanner subprocesses (mission fix 4); RECON_OUT_DIR still pinned.
-        child_env = safe_scanner_env({"RECON_OUT_DIR": str(recon_dir)})
-        if manifest_path:
-            child_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path
-        _apply_proxy_env(child_env, _proxy_url_from_args(args))
-        if not getattr(args, "no_scope_check", False):
-            child_env["SCOPE_ENFORCED"] = "1"
-        success, output = _run_shell(["bash", str(script), target, *quick_argv,
-                                      *_scope_flag_args(args),
-                                      *manifest_argv, *_js_crawl_args(args)],
-                                     env=child_env, full_env=True)
-        if "SCOPE BLOCK" in output:
-            # Live-run fix: the pre-flight scope gate fired — 0 packets sent,
-            # 0 tools executed. Abort the whole command with a non-zero exit
-            # instead of continuing to AI analysis on an out-of-scope target.
-            err("Recon blocked by the pre-flight scope gate — aborting")
+    # v2.1.4 Bug #3: the resolved manifest (explicit flag, $RHODAWK_SCOPE_MANIFEST,
+    # target-derived path or auto-match — strict precedence, integrity verified
+    # by the resolver) must ALSO cover the target. An explicit/env authority
+    # that does not authorize the target fails closed HERE (exit 3) before any
+    # spawn. List-file targets are skipped (their contents are enforced
+    # line-by-line by the engine's post-enumeration scope filter).
+    no_scope_opt_out = getattr(args, "no_scope_check", False)
+    if manifest_path and not no_scope_opt_out and not os.path.isfile(target):
+        membership_block = _manifest_membership_block(manifest_path, target)
+        if membership_block:
+            err(f"SCOPE BLOCK: {membership_block}")
             sys.exit(3)
-        if not success:
-            warn("Recon had issues — continuing with AI analysis")
-    else:
-        warn("recon_engine.sh not found — skipping to AI analysis")
 
-    info("Running AI surface analysis...")
-    brain = _get_brain()
-    result = brain.analyze_recon(str(recon_dir) if recon_dir.exists() else target)
-    # Step 1C: brain._stream already prints the analysis live — printing the
-    # return value here duplicated the entire report (once before the
-    # "[+] Saved: .../01_recon_analysis.md" line, once right after). One print.
-    if not result:
-        warn("AI analysis returned no output — check provider with: rhodawk providers")
+    # v2.1.4 Bug #1: explicit scope authority (--scope-domain /
+    # --scope-manifest / $RHODAWK_SCOPE_MANIFEST) ALWAYS outranks the
+    # recon_engine.sh IP/CIDR/.local self-scoping convenience — an explicit
+    # contradicting authority (`recon target.local --scope-domain example.com`)
+    # fails closed HERE (exit 3, 0 spawns), exactly like `hunt` does. The
+    # unscoped local-lab convenience (NO explicit scope flags/manifest) is
+    # unchanged (minus forbidden metadata targets, Bug #2 above).
+    scope_domain_vals = _cli_pattern_values(getattr(args, "scope_domain", []))
+    ephemeral_scope_dir = None
+    try:
+        if not manifest_path and scope_domain_vals and not no_scope_opt_out:
+            ephemeral, ephemeral_block = _build_ephemeral_scope_manifest(
+                scope_domain_vals,
+                _cli_pattern_values(getattr(args, "scope_exclude", [])),
+                target=target)
+            if ephemeral_block or ephemeral is None:
+                err(f"SCOPE BLOCK: {ephemeral_block}")
+                sys.exit(3)
+            manifest_path, ephemeral_scope_dir = _save_ephemeral_manifest(
+                ephemeral)
+            info("Scope authority: compiled ephemeral manifest from "
+                 "--scope-domain/--scope-exclude (cli_flags)")
+
+        manifest_argv = ["--scope-manifest", manifest_path] if manifest_path else []
+        # v2.0.7 §7 (revised after review): `--quick` is forwarded to
+        # recon_engine.sh, whose QUICK_MODE skips amass and shrinks fuzz coverage.
+        # Everything scope-relevant stays on: pre-flight gate, SCOPE_ENFORCED
+        # redirect suppression, and AI surface analysis.
+        quick_argv = ["--quick"] if getattr(args, "quick", False) else []
+
+        script = TOOLS / "recon_engine.sh"
+        if script.exists():
+            info("Running recon pipeline...")
+            # B2: whenever scoping is active (explicit patterns, or the fail-closed
+            # self-scoped path), tell recon_engine.sh to run scope-enforced so
+            # httpx does NOT follow redirects blindly — an in-scope host must not
+            # be able to 302 the probe onto an out-of-scope host. Same rule as
+            # tools/hunt.py run_recon.
+            # full_env=True + redaction: vault/platform/LLM secrets never reach
+            # scanner subprocesses (mission fix 4); RECON_OUT_DIR still pinned.
+            child_env = safe_scanner_env({"RECON_OUT_DIR": str(recon_dir)})
+            if manifest_path:
+                child_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path
+            _apply_proxy_env(child_env, _proxy_url_from_args(args))
+            if not no_scope_opt_out:
+                child_env["SCOPE_ENFORCED"] = "1"
+            success, output = _run_shell(["bash", str(script), target, *quick_argv,
+                                          *_scope_flag_args(args),
+                                          *manifest_argv, *_js_crawl_args(args)],
+                                         env=child_env, full_env=True)
+            if "SCOPE BLOCK" in output:
+                # Live-run fix: the pre-flight scope gate fired — 0 packets sent,
+                # 0 tools executed. Abort the whole command with a non-zero exit
+                # instead of continuing to AI analysis on an out-of-scope target.
+                err("Recon blocked by the pre-flight scope gate — aborting")
+                sys.exit(3)
+            if not success:
+                warn("Recon had issues — continuing with AI analysis")
+        else:
+            warn("recon_engine.sh not found — skipping to AI analysis")
+
+        info("Running AI surface analysis...")
+        brain = _get_brain()
+        result = brain.analyze_recon(str(recon_dir) if recon_dir.exists() else target)
+        # Step 1C: brain._stream already prints the analysis live — printing the
+        # return value here duplicated the entire report (once before the
+        # "[+] Saved: .../01_recon_analysis.md" line, once right after). One print.
+        if not result:
+            warn("AI analysis returned no output — check provider with: rhodawk providers")
+    finally:
+        # v2.1.4: ephemeral cleanup on EVERY exit path (blocked runs included) —
+        # the CLI-derived manifest is per-run state and must never leak into
+        # $RHODAWK_HOME/recon/ or $RHODAWK_HOME/scope/ (same contract as cmd_hunt).
+        if ephemeral_scope_dir is not None:
+            ephemeral_scope_dir.cleanup()
 
 
 def cmd_hunt(args):
@@ -1091,6 +1250,11 @@ def cmd_hunt(args):
 
     recon_dir = RECON / host
 
+    # v2.1.4 Bug #2: hard-block link-local/cloud metadata targets BEFORE any
+    # spawn (0 packets, 0 tools) — even on the local-target path and even when
+    # passed via --scope-domain 169.254.169.254.
+    _metadata_target_preflight(args, target)
+
     # v2.1.0 enclave: --sandbox / $RHODAWK_SANDBOX=1 (same contract as recon).
     if _sandbox_requested(args):
         _run_pipeline_in_sandbox(args, target, "hunt")  # exits
@@ -1102,6 +1266,38 @@ def cmd_hunt(args):
     manifest_path, manifest_block = _resolve_scope_manifest_for(args, target)
     if manifest_block:
         err(f"SCOPE BLOCK: {manifest_block}")
+        sys.exit(3)
+
+    no_scope_opt_out = getattr(args, "no_scope_check", False)
+    scope_domain_vals = _cli_pattern_values(getattr(args, "scope_domain", []))
+    scope_exclude_vals = _cli_pattern_values(getattr(args, "scope_exclude", []))
+
+    # v2.1.4 Bug #3: the resolved manifest (explicit flag > $RHODAWK_SCOPE_MANIFEST
+    # > auto-resolved — strict precedence, SHA-256 verified by the resolver) is
+    # consulted for BOTH local and public targets, and its target membership is
+    # verified HERE so an authority that does not cover the target fails closed
+    # before any spawn. List-file targets are skipped (contents enforced
+    # line-by-line by the engine's post-enumeration scope filter).
+    if manifest_path and not no_scope_opt_out and not os.path.isfile(target):
+        membership_block = _manifest_membership_block(manifest_path, target)
+        if membership_block:
+            err(f"SCOPE BLOCK: {membership_block}")
+            sys.exit(3)
+
+    # v2.1.4 Bug #4: enforce the vuln-scan scope/manifest requirement
+    # PRE-FLIGHT. The old split-brain ran the whole recon phase self-scoped
+    # and THEN aborted at vuln_scanner.sh (_scope_gate.sh, exit 3) — the entire
+    # recon phase was wasted. No valid scope authority and no explicit opt-out
+    # means abort NOW, before a single packet or tool.
+    if not (manifest_path or scope_domain_vals or no_scope_opt_out
+            or get_env("RHODAWK_SCOPE_UNSAFE", default="").strip() == "1"):
+        err("SCOPE BLOCK: no scope authority for hunt — the vuln scanner "
+            "requires a compiled scope manifest, so the recon phase was NOT "
+            "started (0 packets sent, 0 tools executed).")
+        info("Remediation (any one): rhodawk scope-compile <handle> | "
+             "--scope-manifest <path> | $RHODAWK_SCOPE_MANIFEST | "
+             "--scope-domain <pattern> | RHODAWK_SCOPE_UNSAFE=1 "
+             "(authorized local testing only)")
         sys.exit(3)
 
     # v2.0.7 review fix (CLI scope flags -> scanner handoff): the previous
@@ -1124,9 +1320,6 @@ def cmd_hunt(args):
     #   Case D: --no-scope-check                      -> unchanged explicit
     #           opt-out (child-env RHODAWK_SCOPE_UNSAFE=1 only, never
     #           os.environ).
-    no_scope_opt_out = getattr(args, "no_scope_check", False)
-    scope_domain_vals = _cli_pattern_values(getattr(args, "scope_domain", []))
-    scope_exclude_vals = _cli_pattern_values(getattr(args, "scope_exclude", []))
     ephemeral_scope_dir = None
     try:
         if manifest_path and scope_exclude_vals and not no_scope_opt_out:
@@ -1251,6 +1444,35 @@ def cmd_validate(args):
 
     brain = _get_brain()
     decision, explanation = brain.triage_finding(finding)
+
+    # v2.1.4 Bug #9: the decision block must render EXACTLY once. Some
+    # provider paths return an explanation that already embeds a rendered
+    # "DECISION: ..." banner; printing the standalone block AND that
+    # explanation duplicated the banner + divider back-to-back. Drop any
+    # embedded DECISION line from the explanation so the block below is the
+    # single render (offline UNKNOWN included).
+    if explanation and "DECISION:" in explanation:
+        explanation = "\n".join(
+            line for line in explanation.splitlines()
+            if not line.strip().startswith("DECISION:")
+        ).strip()
+
+    # v2.1.4 Bug #8: an unverified finding must never exit 0. Offline (no LLM
+    # provider) triage returns UNKNOWN, and the old exit 0 let unverified
+    # findings flow into automated pipelines as if vetted. Fail closed with
+    # exit 1 unless the operator explicitly passes --allow-unverified.
+    if (decision == "UNKNOWN"
+            and not getattr(brain, "enabled", True)
+            and not getattr(args, "allow_unverified", False)):
+        print(f"\n{BOLD}{'─'*60}{NC}")
+        print(f"{RED}{BOLD}DECISION: {decision}{NC}")
+        print(f"{YELLOW}Unverified — no LLM provider available, and this gate "
+              f"FAILS CLOSED (exit 1) on an UNKNOWN verdict.{NC}")
+        print(f"{BOLD}{'─'*60}{NC}")
+        warn("Options: configure a provider (rhodawk setup) and re-run, or "
+             "pass --allow-unverified to knowingly accept an unverified "
+             "verdict.")
+        sys.exit(1)
 
     print(f"\n{BOLD}{'─'*60}{NC}")
     if decision.startswith("PASS"):
@@ -1515,6 +1737,38 @@ def cmd_doctor(args):
     else:
         record("PASS", "reconFTW checkout",
                f"{str(rtw.get('head_commit', '?'))[:9]} matches pin, +x ok")
+
+    # v2.1.4 Bug #17: a healthy checkout row is NOT a readiness verdict —
+    # every delegated capability can still be 0/7 ready (RTW_MISSING_DEPS) and
+    # delegated phases silently skip. Print the readiness row DIRECTLY beneath
+    # the checkout row with the exact fix command.
+    try:
+        try:
+            from tools.capability_registry import (  # noqa: PLC0415
+                CAPABILITIES as _RTW_CAPS, load_state as _rtw_load_state,
+                STATE_NATIVE as _RTW_S_NATIVE,
+                STATE_RTW_AVAILABLE as _RTW_S_RTW_OK)
+        except ImportError:  # flat / script execution layout
+            from capability_registry import (  # noqa: PLC0415
+                CAPABILITIES as _RTW_CAPS, load_state as _rtw_load_state,
+                STATE_NATIVE as _RTW_S_NATIVE,
+                STATE_RTW_AVAILABLE as _RTW_S_RTW_OK)
+        _rtw_state = _rtw_load_state() or {}
+        _rtw_ready = sum(1 for _st in _rtw_state.values()
+                         if _st in (_RTW_S_NATIVE, _RTW_S_RTW_OK))
+        _rtw_total = len(_RTW_CAPS)
+        if _rtw_ready == _rtw_total and _rtw_total:
+            record("PASS", "reconFTW capabilities",
+                   f"{_rtw_ready}/{_rtw_total} ready")
+        else:
+            record("WARN", "reconFTW capabilities",
+                   f"{_rtw_ready}/{_rtw_total} ready — delegated phases "
+                   "silently skip (RTW_MISSING_DEPS)",
+                   "bash install_tools.sh --rtw-deps   # repo checkout")
+    except Exception as _rtw_exc:  # noqa: BLE001 — diagnostic only, never fails doctor
+        record("WARN", "reconFTW capabilities",
+               f"readiness unknown: {_rtw_exc}",
+               "python3 -m rhodawk.tools.capability_registry")
 
     # 3. Single managed Chromium (optional — headless SPA crawling)
     chromium = _doctor_chromium_path()
@@ -2189,9 +2443,20 @@ def main():
 
     p_val = sub.add_parser("validate", aliases=["v"], help="7-Question Gate on a finding")
     p_val.add_argument("finding", nargs="?", default="", help="Finding description (or pipe via stdin)")
+    # v2.1.4 Bug #8: offline (no provider) verdicts are UNKNOWN — exit 1 by
+    # default so unverified findings never masquerade as vetted; this flag is
+    # the explicit operator opt-in to accept that.
+    p_val.add_argument("--allow-unverified", dest="allow_unverified",
+                       action="store_true",
+                       help="Exit 0 even when no LLM provider is available and "
+                            "the verdict is UNKNOWN (explicit opt-in)")
 
     p_triage = sub.add_parser("triage", aliases=["t"], help="Fast triage (alias for validate)")
     p_triage.add_argument("finding", nargs="?", default="", help="Finding description")
+    p_triage.add_argument("--allow-unverified", dest="allow_unverified",
+                          action="store_true",
+                          help="Exit 0 even when no LLM provider is available and "
+                               "the verdict is UNKNOWN (explicit opt-in)")
 
     p_rep = sub.add_parser("report", aliases=["rep"], help="Write submission-ready bug report")
     p_rep.add_argument("--findings-dir", default="", help="Path to findings/<target> directory")

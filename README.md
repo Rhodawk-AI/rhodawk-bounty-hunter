@@ -144,6 +144,14 @@ pipx install 'rhodawk-bounty-hunter[proxy]'
 pipx install rhodawk-bounty-hunter      # install the real package first
 npm install -g @rhodawkai/bounty-hunter
 npx @rhodawkai/bounty-hunter doctor
+
+# Coexistence with a standalone install (v2.1.4): both ship a `rhodawk`
+# binary, so `npm install -g` fails with EEXIST while
+# /usr/local/bin/rhodawk (from `./install.sh --agent standalone`) exists.
+# Pick ONE of:
+./uninstall.sh --agent standalone --yes   # (a) remove the standalone link first
+npx @rhodawkai/bounty-hunter doctor       # (b) use the npm build without installing
+npm install -g --force @rhodawkai/bounty-hunter   # (c) override deliberately
 ```
 
 ### Option B — Full Source Install (external binaries, Docker enclave, scripts)
@@ -195,11 +203,12 @@ claude mcp add rhodawk -- rhodawk mcp serve
 ```bash
 ./uninstall.sh --agent standalone              # removes rhodawk + rhodawk-agent
                                                 # + the managed venv (~/.rhodawk/venv)
-./uninstall.sh --agent standalone --purge-config   # also deletes ~/.rhodawk/config.json
+./uninstall.sh --agent standalone --purge-config   # also deletes config.json ($RHODAWK_HOME-aware)
+./uninstall.sh --agent mcp --yes               # removes the merged mcpServers["rhodawk"] entry + .bak residue
 ./uninstall.sh --agent all --yes               # every target, no confirmation prompt
 
-# Supported --agent values: claude · opencode · pi · codex · agents · standalone · all
-# (uninstall.sh does not have --agent antigravity or --agent mcp targets)
+# Supported --agent values: claude · antigravity · opencode · pi · codex · agents · standalone · mcp · all
+# (--agent claude / opencode / all also clean the mcpServers["rhodawk"] entry; other user MCP entries are preserved)
 
 ./uninstall_tools.sh       # removes the external scanning binaries (git-clone checkout only)
 ```
@@ -250,8 +259,9 @@ run `rhodawk proxy up --build` or `rhodawk recon|hunt --sandbox` — see
 | **LiteLLM** | Uses your existing provider keys | opt-in via `LITELLM_API_KEY` |
 | **Requesty** | Pay-as-you-go | `REQUESTY_API_KEY`, optional `REQUESTY_BASE_URL` for EU routing |
 
-`rhodawk setup` persists the chosen provider and model in
-`~/.rhodawk/config.json`. API keys persist in the credential vault
+`rhodawk setup` persists the chosen provider and model in `config.json`
+(under `$RHODAWK_HOME`, default `~/.rhodawk/config.json` — v2.1.4: honored
+consistently everywhere). API keys persist in the credential vault
 `~/.rhodawk/.env` (`chmod 600`, directory `chmod 700`). A key typed at the
 `rhodawk setup` prompt is currently saved in `config.json` (also `chmod 600`).
 
@@ -575,7 +585,7 @@ first hunt.
 | **Air-gapped egress PEP** | `rhodawk.proxy` 9-gate policy engine: every outbound request/CONNECT/redirect authorized against the SHA-256-verified manifest + `ProxyPolicyOverlay`; DNS-rebinding-resistant CNAME/IP gate with IP pinning; hash-chained audit ledger; 100-vector zero-leakage harness (`rhodawk proxy chaos-test`) |
 | **Credential vault** | `chmod 600 ~/.rhodawk/.env` (directory `0700`), atomic writes |
 | **Report gate** | Report-ready requires verifier-confirmed status **and** linked evidence **and** enforced scope |
-| **Data home** | Recon, findings, reports, proxy audit logs and the vault live under `$RHODAWK_HOME` (default `~/.rhodawk`), never the package install tree — except `config.json`, which currently always resolves to `~/.rhodawk/config.json` (or `$RHODAWK_CONFIG_FILE` if set) regardless of `$RHODAWK_HOME` |
+| **Data home** | Recon, findings, reports, proxy audit logs, the vault AND `config.json` live under `$RHODAWK_HOME` (default `~/.rhodawk`), never the package install tree — `config.json` consistently honors `$RHODAWK_HOME` in engine, brain, credentials, capability registry and the MCP doctor (v2.1.4); `$RHODAWK_CONFIG_FILE` overrides the path for tests/CI |
 
 **Model-assisted (prompt-level — NOT hard boundaries):**
 
