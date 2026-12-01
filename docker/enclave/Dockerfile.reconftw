@@ -1,8 +1,8 @@
 # Dockerfile.reconftw — air-gapped FULL reconFTW runner (v2.2.0).
 #
 # Wraps an upstream reconFTW image with the Rhodawk enclave runner
-# contract: non-root UID, cap_drop ALL (compose), NO direct internet —
-# every byte crosses the 3-plane PEP (HTTP :8080, Scoped DNS :53,
+# contract: non-root UID 10002, cap_drop ALL (compose), NO direct internet
+# — every byte crosses the 3-plane PEP (HTTP :8080, Scoped DNS :53,
 # Scoped SOCKS5 :1080). The upstream image is 100% parameterizable and
 # contains ZERO hardcoded private registries:
 #   docker build -f docker/enclave/Dockerfile.reconftw \
@@ -11,11 +11,25 @@
 # The thin rhodawk-reconftw-entrypoint.sh shim verifies the proxy env +
 # public CA cert before executing reconftw.sh with the LOCKED compiled
 # config (rhodawk/tools/reconftw_compiler.py bundle).
+#
+# Non-root hardening: upstream reconFTW images install tools as ROOT
+# (/root/go/bin, ~/Tools, wordlists under /root; the checkout itself under
+# /opt/reconftw or /root/reconftw depending on the ref). This build:
+#   1. auto-detects the reconftw.sh checkout wherever upstream put it and
+#      normalizes it to $RECONFTW_HOME (/opt/reconftw) — the build FAILS
+#      immediately when reconftw.sh is missing;
+#   2. mirrors every Go tool binary onto /usr/local/bin (never reachable
+#      through /root by a non-root UID);
+#   3. grants a+rX (read+traverse, never write) on the checkout, tool and
+#      wordlist trees, plus traverse-only (g+x,o+x) on /root, so UID 10002
+#      never hits "Permission denied" — with a build-time run-as-10002
+#      verification of the exact shim preconditions.
 ARG RECONFTW_IMAGE=six2dez/reconftw:main
 FROM ${RECONFTW_IMAGE}
 
 ARG RECONFTW_UID=10002
 ARG RECONFTW_GROUP=reconftw-runner
+ARG RECONFTW_HOME=/opt/reconftw
 
 USER root
 
@@ -26,7 +40,67 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         proxychains4 ca-certificates python3 \
     && rm -rf /var/lib/apt/lists/*
 
-# Non-root runner identity (matches the rhodawk-runner UID contract).
+# ── 1. Normalize the reconFTW checkout to $RECONFTW_HOME ────────────────────
+# Upstream placements vary by image/ref: /opt/reconftw, /reconftw,
+# /root/reconftw, /home/*/reconftw, /usr/local/reconftw, /srv/reconftw.
+# Detect once at BUILD time (fast + fail-closed), then symlink — never a
+# copy, so the upstream image's pinned checkout stays byte-identical.
+RUN set -eux; \
+    FOUND=""; \
+    for d in "${RECONFTW_HOME}" /opt/reconftw /reconftw /root/reconftw \
+             /usr/local/reconftw /srv/reconftw /home/*/reconftw; do \
+        [ -x "${d}/reconftw.sh" ] && FOUND="${d}" && break; \
+    done; \
+    if [ -z "${FOUND}" ]; then \
+        FOUND="$(find / -maxdepth 4 -name reconftw.sh -type f -executable \
+                 2>/dev/null | head -n 1 | xargs -r dirname)"; \
+    fi; \
+    if [ -z "${FOUND}" ] || [ ! -x "${FOUND}/reconftw.sh" ]; then \
+        echo "FATAL: reconftw.sh not found in the upstream image" >&2; \
+        echo "       set RECONFTW_IMAGE to an image that ships reconftw.sh" \
+             " (e.g. six2dez/reconftw:main) or pre-install the checkout" \
+             " under ${RECONFTW_HOME}" >&2; \
+        exit 1; \
+    fi; \
+    mkdir -p "$(dirname "${RECONFTW_HOME}")"; \
+    if [ "$(readlink -f "${FOUND}")" != "$(readlink -f "${RECONFTW_HOME}")" ]; then \
+        ln -sfn "${FOUND}" "${RECONFTW_HOME}"; \
+    fi; \
+    ln -sfn "${RECONFTW_HOME}/reconftw.sh" /usr/local/bin/reconftw.sh
+
+# ── 2. Make the toolchain readable/executable for the non-root runner ───────
+# reconFTW installs its Go tools under /root/go/bin (or $GOPATH/bin) and
+# keeps ~/Tools + wordlists under /root. UID 10002 can neither traverse
+# /root nor read root-owned tool trees: mirror the binaries onto
+# /usr/local/bin and grant a+rX (read+traverse, NEVER write) on the tool /
+# wordlist / checkout trees. /root itself gets traverse-only (g+x,o+x —
+# NOT readable-listable). Best-effort per path: an upstream image that
+# ships a different layout still builds.
+RUN set -eux; \
+    GOPATH_BIN=""; \
+    if command -v go >/dev/null 2>&1; then \
+        GOPATH_BIN="$(go env GOPATH 2>/dev/null)/bin"; \
+    fi; \
+    for bindir in /root/go/bin "${GOPATH_BIN}" \
+                  /root/.cargo/bin /usr/local/go/bin; do \
+        if [ -d "${bindir}" ]; then \
+            find "${bindir}" -maxdepth 1 -type f -executable \
+                 -exec cp -a {} /usr/local/bin/ \; 2>/dev/null || true; \
+        fi; \
+    done; \
+    chmod 0755 /usr/local/bin 2>/dev/null || true; \
+    for d in /root/Tools /root/Wordlists /root/wordlists /root/seclists \
+             /usr/share/wordlists /usr/local/share/wordlists \
+             /usr/local/share/seclists /srv/wordlists; do \
+        if [ -d "${d}" ]; then \
+            chmod -R a+rX "${d}" 2>/dev/null || true; \
+        fi; \
+    done; \
+    RTW_REAL="$(readlink -f "${RECONFTW_HOME}")"; \
+    chmod -R a+rX "${RTW_REAL}" 2>/dev/null || true; \
+    chmod g+x,o+x /root 2>/dev/null || true
+
+# ── 3. Non-root runner identity (matches the rhodawk-runner UID contract) ──
 RUN (getent group "${RECONFTW_GROUP}" >/dev/null 2>&1 \
         || groupadd -g "${RECONFTW_UID}" "${RECONFTW_GROUP}") \
     && (getent passwd "${RECONFTW_UID}" >/dev/null 2>&1 \
@@ -39,10 +113,26 @@ RUN (getent group "${RECONFTW_GROUP}" >/dev/null 2>&1 \
 COPY docker/enclave/entrypoint-reconftw.sh /usr/local/bin/rhodawk-reconftw-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/rhodawk-reconftw-entrypoint.sh
 
+# ── 4. Build-time verification: run the shim's PRECONDITIONS as UID 10002 ──
+# The exact checks entrypoint-reconftw.sh performs — reconftw.sh reachable
+# AND executable by the runner, the shim itself readable — must hold BEFORE
+# the image is tagged. setpriv ships with util-linux (present on the
+# Debian/Ubuntu bases reconFTW uses); when a base image lacks it, the
+# root-layer chmods above remain the guarantee.
+RUN set -eux; \
+    RTW_REAL="$(readlink -f "${RECONFTW_HOME}")"; \
+    if command -v setpriv >/dev/null 2>&1; then \
+        setpriv --reuid="${RECONFTW_UID}" --regid="${RECONFTW_UID}" \
+                --clear-groups \
+            /bin/sh -c "test -x '${RTW_REAL}/reconftw.sh'"; \
+        setpriv --reuid="${RECONFTW_UID}" --regid="${RECONFTW_UID}" \
+                --clear-groups \
+            /bin/sh -c "test -r /usr/local/bin/rhodawk-reconftw-entrypoint.sh"; \
+    fi
+
 # reconFTW upstream layout (overridable): reconftw.sh lives under
-# $RHODAWK_RECONFTW_HOME. The upstream six2dez/reconftw image checks out
-# the toolkit at /opt/reconftw; keep the path in one knob.
-ENV RHODAWK_RECONFTW_HOME=/opt/reconftw \
+# $RHODAWK_RECONFTW_HOME — normalized to the auto-detected checkout above.
+ENV RHODAWK_RECONFTW_HOME=${RECONFTW_HOME} \
     RHODAWK_PROXY_CA_PUB_DIR=/etc/rhodawk/ca \
     HOME=/tmp/rhodawk-reconftw-home
 

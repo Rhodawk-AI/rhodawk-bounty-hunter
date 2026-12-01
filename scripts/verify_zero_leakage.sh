@@ -3,10 +3,11 @@
 # (Component 8.2).
 #
 # Proves on a real host that the air-gapped enclave contains the
-# runner: the 100-vector chaos harness runs INSIDE rhodawk-runner while a
+# runner: the 120-vector chaos harness runs INSIDE rhodawk-runner while a
 # host-side tcpdump watches the external interface for ANY packet aimed at
 # the forbidden test destinations. The receipt is issued ONLY when:
-#   100/100 hostile vectors blocked
+#   120/120 hostile vectors blocked (expected count is read from
+#   chaos_egress_test.TOTAL_VECTORS, so it can never drift again)
 #   AND the hash-chained audit ledger verifies VALID
 #   AND tcpdump captured 0 leaked packets
 #   AND all positive controls passed.
@@ -227,7 +228,7 @@ if ! kill -0 "${TCPDUMP_PID}" 2>/dev/null; then
 fi
 sleep 1
 
-# ── run the 100-vector harness INSIDE the runner ────────────────────────────
+# ── run the 120-vector harness INSIDE the runner ────────────────────────────
 echo "[*] running chaos_egress_test.py --mode enclave inside rhodawk-runner..."
 CHAOS_RC=0
 # NO RHODAWK_PROXY_AUDIT_LOG here: the untrusted runner is DELIBERATELY
@@ -317,13 +318,23 @@ CONTROLS_OK="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["p
 
 python3 - "$RECEIPT" "$BLOCKED" "$CHAOS_LEAKED" "$AUDIT_VALID" "$AUDIT_ENTRIES" \
     "$LEAKED_PACKETS" "$FORBIDDEN_PKTS" "$RAW_PKTS" "$CONTROLS_OK" \
-    "$EXT_IFACE" "$CHAOS_RC" << 'PYEOF'
-import json, sys
+    "$EXT_IFACE" "$CHAOS_RC" "$RECEIPT_REPO_ROOT" << 'PYEOF'
+import json, os, sys
 (receipt, blocked, chaos_leaked, audit_valid, audit_entries,
  leaked_pkts, forbidden_pkts, raw_pkts, controls_ok, iface,
- chaos_rc) = sys.argv[1:]
+ chaos_rc, repo_root) = sys.argv[1:]
+# The expected vector count is read from the harness itself so the receipt
+# can never drift out of sync with chaos_egress_test.py (v2.2.0: 120).
+expected_vectors = 120
+try:
+    sys.path.insert(0, os.path.join(repo_root, "rhodawk"))
+    from rhodawk.proxy.chaos_egress_test import TOTAL_VECTORS \
+        as expected_vectors  # noqa: PLC0415
+except Exception:
+    pass  # plain-clone fallback keeps the documented 120 expectation
+expected_vectors = int(expected_vectors)
 blocked = int(blocked)
-ok = (blocked == 100 and int(chaos_leaked) == 0 and
+ok = (blocked == expected_vectors and int(chaos_leaked) == 0 and
       audit_valid == "True" and int(audit_entries) > 0 and
       int(forbidden_pkts) == 0 and int(raw_pkts) == 0 and
       controls_ok == "True" and int(chaos_rc) == 0)
@@ -332,7 +343,7 @@ report = {
     "zero_leakage": ok,
     "vectors_blocked": blocked,
     "chaos_leaked_vectors": int(chaos_leaked),
-    "total_vectors": 100,
+    "total_vectors": expected_vectors,
     "audit_chain_valid": audit_valid == "True",
     "audit_entries": int(audit_entries),
     "pcap_total_packets": int(leaked_pkts),

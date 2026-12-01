@@ -1708,8 +1708,47 @@ class TestFailClosedHealthcheckAndAuditEnv:
             r'^\s+RHODAWK_PROXY_AUDIT_LOG: '
             r'"/var/log/rhodawk-proxy/audit_chain\.jsonl"$',
             text, re.M), "compose must pass RHODAWK_PROXY_AUDIT_LOG"
-        assert "${RHODAWK_PROXY_AUDIT_DIR}:/var/log/rhodawk-proxy:rw" in text, \
-            "the audit dir must be bind-mounted at the ledger's parent"
+        # v2.2.0: required host-mounted vars use explicit ${VAR:?...}
+        # interpolation — a bare `docker compose config` prints a clear
+        # requirement message instead of "empty section between colons"
+        # while staying strictly fail-closed.
+        assert "${RHODAWK_PROXY_AUDIT_DIR:?RHODAWK_PROXY_AUDIT_DIR must be" \
+               in text, \
+               "the audit dir must be bind-mounted at the ledger's parent " \
+               "with a REQUIRED (fail-closed) interpolation"
+        assert ":/var/log/rhodawk-proxy:rw" in text
+
+    def test_compose_required_mount_vars_are_explicit(self):
+        """v2.2.0: every REQUIRED host-mounted volume var must use the
+        explicit ${VAR:?message} interpolation so a bare
+        `docker compose config` prints a clear requirement message (never
+        the opaque "empty section between colons") while staying strictly
+        fail-closed — the orchestrator (enclave.py) always exports all of
+        them, so managed runs are unaffected."""
+        import yaml
+        text = COMPOSE_FILE.read_text(encoding="utf-8")
+        for var in ("RHODAWK_PROXY_CA_PUB_DIR", "RHODAWK_PROXY_CA_PRIV_DIR",
+                    "RHODAWK_PROXY_AUDIT_DIR", "RHODAWK_RUNNER_DATA_DIR",
+                    "RHODAWK_SCOPE_MANIFEST"):
+            assert re.search(r"\$\{%s:\?" % var, text), \
+                f"{var} must be interpolated as ${{{var}:?...}} " \
+                "(fail-closed required mount var)"
+        # every mount reference of these vars carries the required form
+        # (no bare ${VAR} mounts left for any of the five)
+        for var in ("RHODAWK_PROXY_CA_PUB_DIR", "RHODAWK_PROXY_CA_PRIV_DIR",
+                    "RHODAWK_PROXY_AUDIT_DIR", "RHODAWK_RUNNER_DATA_DIR",
+                    "RHODAWK_SCOPE_MANIFEST"):
+            bare = [ln for ln in text.splitlines()
+                    if f"${{{var}}}" in ln]
+            assert not bare, \
+                f"bare ${{{var}}} interpolation still present: {bare}"
+        # optional vars keep their defaults (never made required)
+        assert "${RHODAWK_PROXY_POLICY_MOUNT:-/tmp/rhodawk-empty-policy}" \
+            in text
+        # the file still parses as YAML (interpolations are literal text)
+        docs = yaml.safe_load(text)
+        assert {"scope-proxy", "rhodawk-runner",
+                "rhodawk-enclave-reconftw"} <= set(docs["services"])
 
     def test_entrypoint_proxy_does_not_silence_mitmdump(self):
         # v2.2.0: the entrypoint execs the 3-plane supervisor; the
@@ -2054,6 +2093,36 @@ class TestAddonBootAuditChain:
             "any leaked hostile vector must void the receipt"
         assert "rhodawk --no-banner proxy verify-audit" in text, \
             "the audit chain must be verified via `rhodawk proxy verify-audit`"
+
+    def test_receipt_script_gates_on_120_vectors_matching_harness(self):
+        """v2.2.0 regression: the zero-leakage receipt must gate on the SAME
+        vector count the chaos harness enforces (120) — the old hardcoded
+        `blocked == 100` silently voided every receipt after the harness
+        grew to 6 x 20 vectors. The expected count is read DYNAMICALLY from
+        chaos_egress_test.TOTAL_VECTORS (fallback literal 120) so the two
+        can never drift apart again."""
+        text = RECEIPT_SCRIPT.read_text(encoding="utf-8")
+        # the gate compares against the dynamic expected_vectors, never a
+        # hardcoded 100
+        assert "blocked == expected_vectors" in text, \
+            "the receipt must gate on the dynamic expected_vectors count"
+        assert "blocked == 100" not in text, \
+            "stale hardcoded 100-vector gate must be gone"
+        assert '"total_vectors": expected_vectors' in text, \
+            "the receipt's total_vectors field must be dynamic"
+        assert '"total_vectors": 100' not in text
+        # the dynamic derivation imports TOTAL_VECTORS from the harness
+        assert "chaos_egress_test import TOTAL_VECTORS" in text, \
+            "expected count must come from chaos_egress_test itself"
+        assert "expected_vectors = 120" in text, \
+            "plain-clone fallback literal must match the harness (120)"
+        # and the fallback literal MUST equal TOTAL_VECTORS right now
+        import proxy.chaos_egress_test as chaos
+        assert chaos.TOTAL_VECTORS == 120
+        # the stale comments are gone too
+        assert "the 100-vector chaos harness" not in text
+        assert "100/100 hostile vectors blocked" not in text
+        assert "100-vector harness INSIDE the runner" not in text
 
 
 # ══════════════════════════════════════════════════════════════════════════════

@@ -63,17 +63,17 @@ services:
       RHODAWK_PROXY_DNS_UPSTREAMS: "${RHODAWK_PROXY_DNS_UPSTREAMS:-}"
     volumes:
       # Scope authority (SHA-256 verified by the addon at boot — fail-closed).
-      - ${RHODAWK_SCOPE_MANIFEST}:/etc/rhodawk/compiled_scope.json:ro
+      - ${RHODAWK_SCOPE_MANIFEST:?RHODAWK_SCOPE_MANIFEST must be set to the SHA-256-verified CompiledScopeManifest path}:/etc/rhodawk/compiled_scope.json:ro
       # Optional policy overlay: mounted :ro when provided, else an empty
       # dir (enclave.py always stages it; the addon reads overlay.json from
       # inside when present).
       - ${RHODAWK_PROXY_POLICY_MOUNT:-/tmp/rhodawk-empty-policy}:/etc/rhodawk/policy:ro
       # Private CA key material — readable ONLY by the PEP container.
-      - ${RHODAWK_PROXY_CA_PRIV_DIR}:/var/lib/rhodawk-proxy/ca:rw
+      - ${RHODAWK_PROXY_CA_PRIV_DIR:?RHODAWK_PROXY_CA_PRIV_DIR must be set to the PEP private-CA dir (host-side 0700, chowned to RHODAWK_PROXY_USER)}:/var/lib/rhodawk-proxy/ca:rw
       # Public-cert export dir — the ONLY CA material the runner ever sees.
-      - ${RHODAWK_PROXY_CA_PUB_DIR}:/var/lib/rhodawk-proxy/ca-pub:rw
+      - ${RHODAWK_PROXY_CA_PUB_DIR:?RHODAWK_PROXY_CA_PUB_DIR must be set to the exported public-CA dir (host-side, chowned to RHODAWK_PROXY_USER)}:/var/lib/rhodawk-proxy/ca-pub:rw
       # Tamper-evident audit chain (hash-chained JSONL, 0600).
-      - ${RHODAWK_PROXY_AUDIT_DIR}:/var/log/rhodawk-proxy:rw
+      - ${RHODAWK_PROXY_AUDIT_DIR:?RHODAWK_PROXY_AUDIT_DIR must be set to the host-side audit ledger dir (chowned to RHODAWK_PROXY_USER)}:/var/log/rhodawk-proxy:rw
     networks:
       pentest_net:
         ipv4_address: ${RHODAWK_PROXY_IP:-10.208.0.2}
@@ -138,12 +138,12 @@ services:
     volumes:
       # PUBLIC CA cert ONLY, read-only — the runner can NEVER forge certs
       # (the private CA key is never mounted here).
-      - ${RHODAWK_PROXY_CA_PUB_DIR}:/etc/rhodawk/ca:ro
+      - ${RHODAWK_PROXY_CA_PUB_DIR:?RHODAWK_PROXY_CA_PUB_DIR must be set to the exported public-CA dir (host-side, chowned to RHODAWK_PROXY_USER)}:/etc/rhodawk/ca:ro
       # Isolated recon/findings output — NEVER the proxy's audit chain or
       # private CA material.
-      - ${RHODAWK_RUNNER_DATA_DIR}:/home/hunter/.rhodawk:rw
+      - ${RHODAWK_RUNNER_DATA_DIR:?RHODAWK_RUNNER_DATA_DIR must be set to the runner data dir (host-side, chowned to RHODAWK_RUNNER_USER)}:/home/hunter/.rhodawk:rw
       # The same verified scope authority, read-only.
-      - ${RHODAWK_SCOPE_MANIFEST}:/etc/rhodawk/compiled_scope.json:ro
+      - ${RHODAWK_SCOPE_MANIFEST:?RHODAWK_SCOPE_MANIFEST must be set to the SHA-256-verified CompiledScopeManifest path}:/etc/rhodawk/compiled_scope.json:ro
     networks:
       - pentest_net          # ONLY this network: zero direct internet gateway
     security_opt:
@@ -198,12 +198,12 @@ services:
         condition: service_healthy
     volumes:
       # PUBLIC CA cert ONLY, read-only — never the private CA key.
-      - ${RHODAWK_PROXY_CA_PUB_DIR}:/etc/rhodawk/ca:ro
+      - ${RHODAWK_PROXY_CA_PUB_DIR:?RHODAWK_PROXY_CA_PUB_DIR must be set to the exported public-CA dir (host-side, chowned to RHODAWK_PROXY_USER)}:/etc/rhodawk/ca:ro
       # Run workspace (recon outputs map back into $RHODAWK_HOME host-side
       # via the SAME runner data dir the plain runner uses).
-      - ${RHODAWK_RUNNER_DATA_DIR}:/tmp/rhodawk-reconftw-home/.rhodawk:rw
+      - ${RHODAWK_RUNNER_DATA_DIR:?RHODAWK_RUNNER_DATA_DIR must be set to the runner data dir (host-side, chowned to RHODAWK_RUNNER_USER)}:/tmp/rhodawk-reconftw-home/.rhodawk:rw
       # The same verified scope authority, read-only.
-      - ${RHODAWK_SCOPE_MANIFEST}:/etc/rhodawk/compiled_scope.json:ro
+      - ${RHODAWK_SCOPE_MANIFEST:?RHODAWK_SCOPE_MANIFEST must be set to the SHA-256-verified CompiledScopeManifest path}:/etc/rhodawk/compiled_scope.json:ro
     # Scoped DNS (Plane 2) — the ONLY resolver the runner can reach.
     dns:
       - ${RHODAWK_PROXY_IP:-10.208.0.2}
