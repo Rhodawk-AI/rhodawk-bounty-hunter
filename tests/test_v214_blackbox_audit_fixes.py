@@ -58,6 +58,7 @@ def run_cli(args, home: Path, timeout=90, stdin=None, extra_env=None):
         "RHODAWK_HOME": str(home),
         "RHODAWK_NO_BIN_PATH": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
+        "OLLAMA_HOST": "http://127.0.0.1:1",
     }
     env.update(extra_env or {})
     return subprocess.run(
