@@ -18,6 +18,7 @@ never redirect the socket to ``169.254.169.254`` or ``127.0.0.1``.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import time
@@ -33,7 +34,7 @@ except ImportError:  # flat layout (pythonpath=rhodawk)
     from audit import AuditChainWriter
 
 __all__ = ["ScopeEnforcementAddon", "PinTable", "run_local_proxy",
-           "MITMPROXY_AVAILABLE"]
+           "MITMPROXY_AVAILABLE", "strict_minimal_env"]
 
 try:  # lazy, guarded: the [proxy] extra may legitimately be absent
     from mitmproxy import http  # noqa: F401
@@ -347,6 +348,33 @@ class ScopeEnforcementAddon:
             pass
 
 
+# Strict child-env allowlist when the shared credentials builder is
+# unavailable: os.system basics + RHODAWK_* wiring ONLY. Never a full
+# os.environ fallback — an operator shell carrying LLM/platform/VCS secrets
+# must never reach the proxy child (v2.2.0 fail-closed fix: the previous
+# ``except ImportError: env = os.environ.copy()`` fell back to the RAW
+# environment whenever credentials.py could not be imported).
+_STRICT_ENV_BASE_KEYS = ("PATH", "HOME", "LANG", "TZ", "TMPDIR",
+                         "SHELL", "TERM")
+
+
+def strict_minimal_env(overrides: dict | None = None) -> dict:
+    """Build a strict, minimal, secret-free child environment.
+
+    Allowlist: the OS basics in ``_STRICT_ENV_BASE_KEYS`` (present and
+    non-empty in the parent env) plus EVERY ``RHODAWK_*`` variable (the
+    proxy/scope/home wiring the PEP needs) plus the explicit overrides.
+    Nothing else passes — tokens, API keys and cloud credentials can never
+    leak into a mitmdump/supervisor child through this builder."""
+    env = {k: os.environ[k] for k in _STRICT_ENV_BASE_KEYS
+           if os.environ.get(k)}
+    env.update({k: v for k, v in os.environ.items()
+                if k.startswith("RHODAWK_")})
+    if overrides:
+        env.update({k: v for k, v in overrides.items() if v is not None})
+    return env
+
+
 def run_local_proxy(config: ProxyConfig) -> int:
     """Launch ``mitmdump`` with the scope-enforcement addon (host mode).
 
@@ -368,18 +396,21 @@ def run_local_proxy(config: ProxyConfig) -> int:
             "pip install 'rhodawk-bounty-hunter[proxy]' (or pipx install "
             "'rhodawk-bounty-hunter[proxy]')")
     import subprocess
-    env = {}
+    overrides = {
+        "RHODAWK_SCOPE_MANIFEST": str(config.manifest_path),
+        "RHODAWK_PROXY_BIND_HOST": config.listen_host,
+        "RHODAWK_PROXY_PORT": str(config.listen_port),
+        "RHODAWK_PROXY_AUDIT_LOG": str(config.audit_log_path),
+    }
     try:
         from rhodawk.tools.credentials import safe_scanner_env
-        env = safe_scanner_env({
-            "RHODAWK_SCOPE_MANIFEST": str(config.manifest_path),
-            "RHODAWK_PROXY_BIND_HOST": config.listen_host,
-            "RHODAWK_PROXY_PORT": str(config.listen_port),
-            "RHODAWK_PROXY_AUDIT_LOG": str(config.audit_log_path),
-        })
+        env = safe_scanner_env(overrides)
     except ImportError:
-        import os
-        env = os.environ.copy()
+        # FAIL CLOSED: never fall back to the raw os.environ. The strict
+        # minimal allowlist carries OS basics + RHODAWK_* wiring only, so a
+        # missing credentials module can never leak operator secrets into
+        # the proxy child.
+        env = strict_minimal_env(overrides)
     return subprocess.call(cmd, env=env)
 
 

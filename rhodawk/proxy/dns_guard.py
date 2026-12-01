@@ -260,6 +260,29 @@ class DnsGuard:
 
     # ── main gate ────────────────────────────────────────────────────────
 
+    def answer_name_blocked(self, name: str) -> str | None:
+        """Plane 2 (v2.2.0) answer-scrubbing helper: a deterministic block
+        reason when a name appearing in an upstream DNS answer (CNAME
+        target, or the authority behind A/AAAA records) must NOT be handed
+        to the runner — metadata hostname, manifest exclusion, or
+        third-party SaaS denylist hit. ``None`` = the name is clean.
+
+        Unlike :meth:`verify_host` this does NOT resolve anything — the
+        caller (dns_server.py) already has the wire answer and only needs
+        the name-level policy verdict."""
+        name = _normalize_host(name)
+        if not name:
+            return "BLOCKED_EMPTY_DNS_RECORDS:"
+        if name in METADATA_HOSTNAMES:
+            return f"BLOCKED_METADATA_HOST:{name}"
+        excluded_rule = self._excluded_by_scope(name)
+        if excluded_rule:
+            return f"BLOCKED_CNAME_IN_EXCLUSIONS:{name}"
+        saas = _matches_denylist(name, self.cname_denylist)
+        if saas:
+            return f"BLOCKED_3RD_PARTY_SAAS_CNAME:{name}"
+        return None
+
     def verify_host(self, host: str) -> DnsGuardResult:
         """Full pre-flight verification for one authority hostname."""
         host = _normalize_host(host)

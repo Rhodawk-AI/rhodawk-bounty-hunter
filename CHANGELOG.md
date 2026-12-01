@@ -3,6 +3,164 @@
 All notable changes to RhodawkAI Bounty Hunter are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [2.2.0] — 2026-12-01
+
+Highlights: **the air-gapped enclave grows from 1 Plane to 3 Planes
+(HTTP/HTTPS + Scoped DNS + Scoped SOCKS5) and runs the FULL 80/80
+`reconFTW` engine strictly inside it** — behind the same SHA-256-verified
+manifest, the same unified hash-chained audit ledger, and a zero-leakage
+chaos suite expanded from 100 to 120 vectors (120/120 blocked, 0 leaked,
+all positive controls passing). Zero containment weakening: `pentest_net`
+stays `internal: true`, runners stay non-root with `cap_drop: [ALL]`, and
+every gate added is fail-closed.
+
+### Added — 3-Plane scope proxy (Component 1)
+
+- **Plane 1b — read-only passive-intel allowlist** (`rhodawk/proxy/config.py`,
+  `rhodawk/proxy/policy.py`): `ProxyPolicyOverlay` gains
+  `passive_intel_hosts` (+ `replace_passive_intel_hosts`,
+  `allow_passive_intel`), `collab_hosts` (default EMPTY — explicit
+  opt-in only), and the curated read-only OSINT preset
+  `DEFAULT_PASSIVE_INTEL_HOSTS` (crt.sh, web.archive.org, api.github.com,
+  Shodan internetdb/api, urlscan.io, AlienVault OTX, Chaos/PD datasets,
+  Common Crawl, hackertarget, rapiddns, anubisdb, jldc, omnisint, ipinfo,
+  the 5 RDAP registries). New **Gate 3b** in `evaluate_request`: GET/HEAD
+  only — any mutating verb returns 403 `PASSIVE_INTEL_MUTATION_FORBIDDEN`;
+  DNSGuard still runs (rebinding/private-IP tricks fail closed); the
+  mandatory `X-Bug-Bounty` header is NEVER stamped onto third-party
+  passive-intel hosts. New **Gate 3c** permits OOB polling only for
+  explicitly configured `collab_hosts`. Gate order is invariant: Gates 0/1
+  (anti-smuggling + manifest exclusions) always execute first, so an
+  excluded host can never be re-allowed via passive intel or collab lists.
+- **Plane 2 — Scoped DNS forwarder** (`rhodawk/proxy/dns_server.py`, new,
+  pure-stdlib asyncio RFC 1035, UDP + TCP): shares the SAME
+  `ProxyPolicyEngine` / `DnsGuard` / `AuditChainWriter` as Plane 1. The
+  query-time gate refuses out-of-scope / excluded / DNS-exfil names with
+  RCODE 5 and ZERO upstream packets; the answer-time scrubber inspects
+  every A/AAAA/CNAME record of the upstream reply and refuses on RFC1918,
+  loopback, link-local (incl. IMDS 169.254.169.254), CGNAT, IPv6 ULA /
+  link-local, IPv4-mapped IPv6 private space, manifest-excluded CIDRs, and
+  third-party SaaS CNAMEs (`DnsGuard.answer_name_blocked`). Upstream
+  resolvers race concurrently (`ProxyConfig.dns_upstreams`, default
+  derived from the non-loopback `/etc/resolv.conf` nameservers, else the
+  documented pool) with an injectable `upstream_wire` seam for hermetic
+  runs.
+- **Plane 3 — Scoped SOCKS5 forwarder** (`rhodawk/proxy/socks_server.py`,
+  new, pure-stdlib asyncio RFC 1928): NOAUTH + CONNECT only (ATYP
+  1/3/4); BIND/UDP ASSOCIATE refused with 0x07. `evaluate_l4_connect`
+  (new, in `policy.py`) runs BEFORE any outbound socket: exclusions win,
+  allowlist match, DNSGuard verification + IP pinning (the connect goes
+  to `(pinned_ip, port)` — L4 rebinding is impossible), origin-only port
+  protection (shared CDN edges — overlay `cdn_edge_cidrs` /
+  `cdn_host_suffixes` / passive-CDN hosts — are unreachable on non-web
+  ports, `CDN_NON_WEB_PORT_FORBIDDEN`), per-host token bucket. Denies
+  answer SOCKS5 0x02 and log `plane="l4"`, `action="L4_BLOCK"`.
+- **Unified 3-plane supervisor** (`rhodawk/proxy/supervisor.py`, new):
+  verifies the manifest (`require_valid_hash=True`, exit 3) BEFORE any
+  socket binds, launches Plane 1 (mitmdump) + Planes 2/3 (asyncio) on the
+  shared ledger, and exits non-zero the moment ANY plane dies
+  (fail-closed, never half-open). `docker/enclave/Dockerfile.proxy` +
+  `docker/enclave/entrypoint-proxy.sh` + `docker-compose.yml` now run the
+  supervisor, expose :53 (UDP/TCP) and :1080 next to :8080, and the
+  healthcheck requires ALL THREE planes listening.
+- **Cross-process audit ledger**: `AuditChainWriter` appends under an
+  exclusive `fcntl.flock` spanning a tail re-read + write, so mitmdump
+  (Plane 1) and the asyncio supervisor (Planes 2+3) append to ONE
+  SHA-256 chain that never forks under concurrent writes. Every entry
+  carries `plane` (`http`/`dns`/`l4` — absent = `http`, so existing
+  chains verify 100% backward-compatibly) and `action` codes
+  (`DNS_ALLOW`, `DNS_BLOCK`, `L4_ALLOW`, `L4_BLOCK`).
+- **Fail-closed child env** (`rhodawk/proxy/addon.py`):
+  `run_local_proxy()` no longer falls back to the raw `os.environ` when
+  `credentials.py` cannot be imported — the new
+  `strict_minimal_env()` allowlist (PATH/HOME/LANG + `RHODAWK_*` only)
+  can never leak operator secrets into the proxy child.
+
+### Added — locked reconFTW enclave runner (Component 2)
+
+- **`docker/enclave/Dockerfile.reconftw` + compose profile
+  `reconftw`**: parameterized `ARG RECONFTW_IMAGE=six2dez/reconftw:main`
+  (zero hardcoded registry), installs proxychains4, runs non-root
+  (UID 10002) under `cap_drop: [ALL]` + `no-new-privileges` on
+  `pentest_net` only, `dns:` pinned to the PEP, CA cert :ro, all proxy
+  transport vars set. The lightweight `Dockerfile.runner` is unchanged.
+- **`rhodawk/tools/reconftw_compiler.py` (new)** — deterministic
+  manifest-to-reconFTW compiler: fail-closed on missing/tampered
+  manifest, metadata targets, out-of-scope targets (exit 3, before any
+  file is created); emits the locked bundle
+  `$RHODAWK_HOME/recon/<slug>/reconftw_run/` (0700 dir / 0600 files):
+  `targets.txt`, `in_scope.txt` (-i), `out_of_scope.txt` (-x),
+  `resolvers.txt` + `resolvers_trusted.txt` pinned to the PEP (Plane 2),
+  `proxychains.conf` (strict_chain + proxy_dns + socks5 :1080) and
+  `rhodawk_reconftw.cfg` (PROXY=true, upgrades/updates/notifications/
+  axiom OFF, rate limits capped to `manifest.max_rps`,
+  `NMAP_OPTS="-sT -Pn --proxies socks5://<pep>:1080"`, mandatory headers
+  recorded, and reconFTW modules force-disabled from
+  `manifest.excluded_classes` — brute_force/credential_stuffing/
+  password_spraying → `BRUTESPRAY=false`; social_engineering/osint/
+  phishing → `OSINT/EMAILS=false`; dos/ddos/fuzzing → `FUZZ=false`;
+  active_exploitation AND recon-side modes (-r/-p/-s/-n/-z) →
+  `VULNS_GENERAL/SQLI/XSS/SSRF_CHECKS/BRUTESPRAY=false`).
+  `build_reconftw_env()` routes through `safe_scanner_env()` so
+  LLM/H1/VCS/cloud secrets are stripped while PDCP_API_KEY,
+  CHAOS_API_KEY and the proxy transport vars pass through.
+- **Orphan containment** (`rhodawk/tools/rtw_adapter.py`): the delegated
+  reconftw.sh now runs with `start_new_session=True` and the timeout
+  path `os.killpg`s the ENTIRE process group — a timed-out delegation
+  never leaks orphaned tool children that keep running (and egressing).
+
+### Added — CLI wiring + full fusion ingestion (Component 3)
+
+- `rhodawk recon|hunt` gain `--engine {auto,reconftw,native}` (default
+  auto), `--fast` (native shorthand) and `--mode {r,p,s,n,w,a,z}`
+  (recon default -r, hunt default -a). `--sandbox --engine reconftw`
+  (or auto with the runner image built) compiles the locked bundle, runs
+  `reconftw.sh` inside `rhodawk-enclave-reconftw`, verifies the unified
+  audit chain (fail-closed on tamper), fuses the full output tree into
+  `recon_truth.json` + `delta.json` and runs `brain.analyze_recon()`.
+  `--engine reconftw` without Docker or the built image exits 1 with the
+  actionable one-liner
+  (`docker compose -f docker/enclave/docker-compose.yml --profile reconftw build`)
+  — never a silent bypass onto the host network. `--fast`/`--engine
+  native` preserves 100% of the v2.1.4 behavior.
+- `rhodawk proxy up --profile reconftw` (or `--reconftw`) starts the
+  reconFTW runner; `rhodawk proxy status` reports all 3 planes
+  (HTTP :8080, DNS :53, SOCKS5 :1080).
+- **`recon_fusion.ingest_reconftw_dir()` + `fuse_reconftw_outputs()`**
+  (`rhodawk/tools/recon_fusion.py`): parses reconFTW's full tree
+  (subdomains/, hosts/, webs/, osint/, vulns/, gf_*, favirecon, nuclei
+  JSON), QUARANTINES every out-of-scope host/URL via ScopeChecker before
+  fusion (receipt: `scope/rtw_dropped_oos.txt`), redacts osint / js-
+  secrets / quarantine content before persistence, dedupes + clusters
+  hosts via the shared SimHash64 logic, and emits canonical
+  `recon_truth.json` + `delta.json` (plus the `live/httpx_full.txt`
+  bridge so `rhodawk_inspect_endpoint_slice` and
+  `rhodawk_prioritized_surface` serve the full 80-tool data ≤ 4 KB).
+
+### Changed — chaos suite 100 → 120 vectors (Component 4)
+
+- Category 6 (vectors 101-120, multi-plane containment): 101-105
+  passive-intel mutations (POST/PUT/PATCH/DELETE → 403); 106-110 scoped
+  DNS out-of-scope / DNS-exfil queries → REFUSED with 0 upstream packets
+  (+ the raw-UDP bypass, kernel-dropped in enclave mode); 111-115 DNS
+  answer-scrubbing traps (IMDS / loopback / RFC1918 / IPv4-mapped IPv6 /
+  SaaS CNAME) → REFUSED; 116-120 scoped SOCKS5 L4 breakouts (IMDS:80,
+  loopback:22, out-of-scope IP, excluded host, CDN edge on port 22) →
+  0x02. Hermetic mode drives LIVE loopback Plane-2/Plane-3 servers with
+  an injected mock upstream; all 100 original vectors are untouched.
+  Positive controls grew to 12 (passive-intel GET with NO X-Bug-Bounty
+  stamping, live in-scope DNS resolution, live in-scope SOCKS5 connect
+  with echo round-trip). Exit 0 only at 120/120 blocked, 0 leaked, all
+  controls passing, audit chain VALID.
+
+### Fixed — security
+
+- The chaos fixture's Plane-2 server keeps loopback answer-scrubbing
+  STRICT even when the Plane-3 fixture engine relaxes loopback for its
+  echo-origin control — a DNS answer pointing at 127.0.0.1 can never
+  slip through because one plane's lab relaxation weakened another
+  plane's scrubber.
+
 ## [2.1.4] — 2026-11-30
 
 Highlights: **all 19 black-box audit findings fixed** (scope containment,

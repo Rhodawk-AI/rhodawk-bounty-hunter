@@ -310,12 +310,29 @@ class EnclaveSession:
     proxy_ip: str
     proxy_port: int
     audit_log_path: Path
+    dns_port: int = 53
+    socks_port: int = 1080
+    profile: str = ""
     env: dict = field(default_factory=dict)
     proxy_user: str = ""
     runner_user: str = ""
 
     def proxy_url(self) -> str:
         return f"http://{self.proxy_ip}:{self.proxy_port}"
+
+    def dns_addr(self) -> str:
+        return f"{self.proxy_ip}:{self.dns_port}"
+
+    def socks_url(self) -> str:
+        return f"socks5://{self.proxy_ip}:{self.socks_port}"
+
+    def planes(self) -> dict:
+        """The 3-plane PEP endpoint map (HTTP / Scoped DNS / SOCKS5)."""
+        return {
+            "http": {"ip": self.proxy_ip, "port": self.proxy_port},
+            "dns": {"ip": self.proxy_ip, "port": self.dns_port},
+            "socks5": {"ip": self.proxy_ip, "port": self.socks_port},
+        }
 
 
 class EnclaveOrchestrator:
@@ -482,6 +499,9 @@ class EnclaveOrchestrator:
             "subnet": session.subnet,
             "proxy_ip": session.proxy_ip,
             "proxy_port": session.proxy_port,
+            "dns_port": session.dns_port,
+            "socks_port": session.socks_port,
+            "profile": session.profile,
             "audit_log_path": str(session.audit_log_path),
             "proxy_user": session.proxy_user,
             "runner_user": session.runner_user,
@@ -525,6 +545,10 @@ class EnclaveOrchestrator:
             "RHODAWK_PROXY_SUBNET": session.subnet,
             "RHODAWK_PROXY_IP": session.proxy_ip,
             "RHODAWK_PROXY_PORT": str(session.proxy_port),
+            # 3-Plane supervisor knobs (v2.2.0): compose interpolates the
+            # DNS/SOCKS5 plane ports + reconftw profile image knobs.
+            "RHODAWK_PROXY_DNS_PORT": str(session.dns_port),
+            "RHODAWK_PROXY_SOCKS_PORT": str(session.socks_port),
             "RHODAWK_BUILD_CONTEXT": str(Path(_default_compose_file())
                                          .parent.parent.parent),
         })
@@ -576,8 +600,11 @@ class EnclaveOrchestrator:
     def up(self, manifest_path, policy_path=None, build: bool = False,
            subnet: str | None = None, proxy_ip: str | None = None,
            port: int | None = None, project: str | None = None,
-           quiet: bool = False) -> EnclaveSession:
-        """Bring up scope-proxy + rhodawk-runner; wait for a healthy PEP."""
+           quiet: bool = False, profile: str | None = None,
+           dns_port: int | None = None, socks_port: int | None = None,
+           ) -> EnclaveSession:
+        """Bring up scope-proxy (+ rhodawk-runner, + the reconFTW runner
+        when ``profile="reconftw"``) and wait for a healthy 3-plane PEP."""
         manifest = resolve_manifest_arg(str(manifest_path), self._home)
         manifest_obj = _load_manifest_strict(manifest)   # fail-closed, again
         handle = manifest_obj.program_handle or "default"
@@ -594,6 +621,10 @@ class EnclaveOrchestrator:
         self._prepare_ownership(base, proxy_user, runner_user)
 
         proxy_port = int(port or os.environ.get("RHODAWK_PROXY_PORT") or 8080)
+        dns_port = int(dns_port or os.environ.get("RHODAWK_PROXY_DNS_PORT")
+                       or 53)
+        socks_port = int(socks_port
+                         or os.environ.get("RHODAWK_PROXY_SOCKS_PORT") or 1080)
         # Subnet: --subnet > $RHODAWK_PROXY_SUBNET > 10.208.0.0/24 default
         # (outside Docker's auto-IPAM pool — Fix 3). Proxy IP: an explicit
         # --proxy-ip / $RHODAWK_PROXY_IP always wins; otherwise it is DERIVED
@@ -612,17 +643,25 @@ class EnclaveOrchestrator:
             subnet=subnet,
             proxy_ip=proxy_ip,
             proxy_port=proxy_port,
+            dns_port=dns_port,
+            socks_port=socks_port,
             audit_log_path=base / "audit" / "audit_chain.jsonl",
+            profile=str(profile or ""),
             proxy_user=proxy_user,
             runner_user=runner_user,
         )
         session.env = self._compose_env(session)
         self._write_state(base, session)
 
-        up_args = ["up", "-d"]
+        up_args = []
+        if profile:
+            up_args += ["--profile", str(profile)]
+        up_args += ["up", "-d"]
         if build:
             up_args.append("--build")
         up_args += ["scope-proxy", "rhodawk-runner"]
+        if profile == "reconftw":
+            up_args.append("rhodawk-enclave-reconftw")
         proc = self._compose(session, *up_args, capture=quiet)
         if proc.returncode != 0:
             raise EnclaveError(self._up_failure_message(session, proc))
@@ -630,8 +669,10 @@ class EnclaveOrchestrator:
         self._wait_healthy(session, quiet=quiet)
         if not quiet:
             print(f"[+] enclave up: handle={handle} proxy={session.proxy_url()}"
+                  f" dns={session.dns_addr()} socks5={session.socks_url()}"
                   f" audit={session.audit_log_path}"
-                  f" containers proxy={proxy_user} runner={runner_user}")
+                  f" containers proxy={proxy_user} runner={runner_user}"
+                  + (f" profile={profile}" if profile else ""))
         return session
 
     def _wait_healthy(self, session: EnclaveSession, timeout: int = 120,
@@ -653,13 +694,11 @@ class EnclaveOrchestrator:
             f"`docker logs {container}` (a tampered/missing manifest or an "
             "occupied port are the usual causes)")
 
-    def exec_in_runner(self, handle: str, command: list,
-                       extra_env: dict | None = None,
-                       project: str | None = None) -> int:
-        """Run a command inside rhodawk-runner (pentest_net only), streaming
-        stdout/stderr live; returns the child's exit code."""
-        if not command:
-            raise EnclaveError("exec_in_runner: empty command")
+    def _session_from_state(self, handle: str,
+                            project: str | None = None) -> EnclaveSession:
+        """Rebuild an EnclaveSession from the persisted state file (older
+        states without the 3-plane keys degrade to the 8080/53/1080
+        defaults)."""
         base = self.session_dir(handle)
         state_path = base / "enclave_state.json"
         if not state_path.is_file():
@@ -673,11 +712,27 @@ class EnclaveOrchestrator:
             manifest_path=Path(state["manifest_path"]),
             subnet=state["subnet"], proxy_ip=state["proxy_ip"],
             proxy_port=int(state["proxy_port"]),
+            dns_port=int(state.get("dns_port") or 53),
+            socks_port=int(state.get("socks_port") or 1080),
+            profile=str(state.get("profile") or ""),
             audit_log_path=Path(state["audit_log_path"]),
             proxy_user=state.get("proxy_user", ""),
             runner_user=state.get("runner_user", ""),
         )
         session.env = self._compose_env(session)
+        return session
+
+    def exec_in_runner(self, handle: str, command: list,
+                       extra_env: dict | None = None,
+                       project: str | None = None,
+                       service: str = "rhodawk-runner") -> int:
+        """Run a command inside a runner container (pentest_net only),
+        streaming stdout/stderr live; returns the child's exit code.
+        ``service`` selects the runner (rhodawk-runner or
+        rhodawk-enclave-reconftw)."""
+        if not command:
+            raise EnclaveError("exec_in_runner: empty command")
+        session = self._session_from_state(handle, project=project)
         if extra_env:
             for key, value in extra_env.items():
                 if value is None:
@@ -691,7 +746,7 @@ class EnclaveOrchestrator:
             for key, value in extra_env.items():
                 if value is not None:
                     cmd += ["-e", f"{key}={value}"]
-        cmd += ["-T", "rhodawk-runner", *command]
+        cmd += ["-T", service, *command]
         try:
             proc = subprocess.Popen(cmd, env=session.env)
             return proc.wait()
@@ -718,6 +773,16 @@ class EnclaveOrchestrator:
                 entry["project"] = state["project"]
                 entry["proxy_url"] = \
                     f"http://{state['proxy_ip']}:{state['proxy_port']}"
+                # 3-plane status (v2.2.0): HTTP :8080, DNS :53, SOCKS5 :1080.
+                entry["planes"] = {
+                    "http": f"{state['proxy_ip']}:{state['proxy_port']}",
+                    "dns": (f"{state['proxy_ip']}:"
+                            f"{int(state.get('dns_port') or 53)}"),
+                    "socks5": (f"{state['proxy_ip']}:"
+                               f"{int(state.get('socks_port') or 1080)}"),
+                }
+                if state.get("profile"):
+                    entry["profile"] = state["profile"]
                 proc = subprocess.run(
                     ["docker", "ps", "--filter",
                      f"name={state['project']}", "--format",
@@ -758,13 +823,23 @@ class EnclaveOrchestrator:
                 manifest_path=Path(state["manifest_path"]),
                 subnet=state["subnet"], proxy_ip=state["proxy_ip"],
                 proxy_port=int(state["proxy_port"]),
+                dns_port=int(state.get("dns_port") or 53),
+                socks_port=int(state.get("socks_port") or 1080),
                 audit_log_path=Path(state["audit_log_path"]),
+                profile=str(state.get("profile") or ""),
                 proxy_user=state.get("proxy_user", ""),
                 runner_user=state.get("runner_user", ""),
             )
             session.env = self._compose_env(session)
-            proc = self._compose(session, "down", "--remove-orphans",
-                                 capture=True, timeout=300)
+            down_args = ["down", "--remove-orphans"]
+            # Live-Docker Fix 3 (v2.2.0): compose profiles are NOT persisted
+            # state — `docker compose up --profile reconftw` starts services
+            # that a default-profile `down` would leave RUNNING, orphaned on
+            # the deleted pentest_net. Mirror the up-time profile on teardown.
+            if state.get("profile"):
+                down_args = ["--profile", str(state["profile"]), *down_args]
+            proc = self._compose(session, *down_args, capture=True,
+                                 timeout=300)
             if proc.returncode != 0:
                 rc = rc or proc.returncode
                 print((proc.stderr or proc.stdout or "").strip()[-400:],
@@ -772,6 +847,149 @@ class EnclaveOrchestrator:
         return rc
 
     # ── one-shot sandboxed command ───────────────────────────────────────
+
+    # Inside the reconftw runner container the shared runner data dir is
+    # mounted at this exact path (docker-compose.yml: rhodawk-enclave-
+    # reconftw environment RHODAWK_HOME). Host-side the SAME directory is
+    # the runner data MOUNT ROOT <session>/runner-home — the compose volume
+    # mounts $RHODAWK_RUNNER_DATA_DIR (staged as <session>/runner-home)
+    # directly AT the container's $RHODAWK_HOME, so a bundle compiled under
+    # runner_home()/... exists at RECONFTW_CONTAINER_HOME/<same-relative-
+    # path> in the container. The bundle is compiled there, the container
+    # writes outputs next to it, and sync_runner_outputs() maps everything
+    # back into the canonical $RHODAWK_HOME/recon tree.
+    # (Live-Docker Fix 1, v2.2.0: runner_home() previously returned
+    # <session>/runner-home/.rhodawk — one level DEEPER than the mount
+    # root — so the exec argv pointed -f/-i/-x/-o at paths that did not
+    # exist inside the container and sync_runner_outputs() read a
+    # directory the containers never wrote.)
+    RECONFTW_CONTAINER_HOME = "/tmp/rhodawk-reconftw-home/.rhodawk"
+    RECONFTW_SHIM = "/usr/local/bin/rhodawk-reconftw-entrypoint.sh"
+
+    def runner_home(self, handle: str) -> Path:
+        """The runner data dir EXACTLY as compose mounts it into the
+        containers ($RHODAWK_RUNNER_DATA_DIR ↔ container $RHODAWK_HOME —
+        /home/hunter/.rhodawk for rhodawk-runner,
+        /tmp/rhodawk-reconftw-home/.rhodawk for rhodawk-enclave-reconftw)."""
+        return self.session_dir(handle) / "runner-home"
+
+    def run_reconftw(self, manifest_path, target: str, mode: str = "r",
+                     policy_path=None, build: bool = False,
+                     subnet: str | None = None, proxy_ip: str | None = None,
+                     port: int | None = None,
+                     verify_audit: bool = True,
+                     quiet: bool = False) -> tuple:
+        """Full 80/80 reconFTW run STRICTLY inside the 3-plane enclave.
+
+        Lifecycle: up(profile="reconftw") → compile the LOCKED bundle
+        (reconftw_compiler: exit 3 on any scope-authority failure) →
+        exec the runner shim with the bundle argv → verify the unified
+        audit chain (fail-closed on tamper) → sync outputs back → down.
+
+        Returns ``(rc, bundle, session)``; recon_truth.json/delta.json
+        fusion happens in engine.py via recon_fusion.fuse_reconftw_outputs."""
+        # Import lazily: the compiler is stdlib-only but keeps enclave.py
+        # importable without it (wheel installs keep working).
+        try:
+            from rhodawk.tools.reconftw_compiler import (compile_bundle,
+                                                         ReconftwCompilerError)
+        except ImportError:
+            from tools.reconftw_compiler import (compile_bundle,
+                                                 ReconftwCompilerError)
+        # Resolve + verify the manifest FIRST (exit 3 before any Docker).
+        manifest = resolve_manifest_arg(str(manifest_path), self._home)
+        session = None
+        bundle = None
+        rc = 1
+        try:
+            session = self.up(manifest, policy_path=policy_path,
+                              build=build, subnet=subnet, proxy_ip=proxy_ip,
+                              port=port, quiet=True, profile="reconftw")
+            # The bundle lives in the runner's mounted data dir so the
+            # container reads the SAME bytes the host compiled. The mount
+            # root IS the container's $RHODAWK_HOME, so the in-container
+            # path of any bundle file is RECONFTW_CONTAINER_HOME/<rel>
+            # (rel relative to runner_home()) — computed BEFORE the compile
+            # so the cfg can render in-container resolvers paths.
+            bundle_out = self.runner_home(session.handle) / "recon" / \
+                target.replace(".", "_").strip("._-") / "reconftw_run"
+            rel = bundle_out.relative_to(self.runner_home(session.handle))
+            container_run_dir = f"{self.RECONFTW_CONTAINER_HOME}/{rel}"
+            try:
+                bundle = compile_bundle(
+                    manifest, target, proxy_ip=session.proxy_ip,
+                    http_port=session.proxy_port, dns_port=session.dns_port,
+                    socks_port=session.socks_port,
+                    out_dir=bundle_out, mode=mode,
+                    overlay_path=policy_path,
+                    container_base=container_run_dir)
+            except ReconftwCompilerError as exc:
+                print(f"[-] RECONFTW BLOCKED: {exc}", file=sys.stderr)
+                return int(exc.code), bundle, session
+            if bundle.run_dir != bundle_out:
+                # Fail-closed: the exec argv below is derived from
+                # container_run_dir — a compiler that landed anywhere else
+                # would point reconftw.sh at files that do not exist inside
+                # the container.
+                raise EnclaveError(
+                    f"reconftw bundle compiled at {bundle.run_dir} but the "
+                    f"exec paths expect {bundle_out} — refusing to run "
+                    "(fail-closed path mismatch)")
+            # The (deliberately non-root) container UID must be able to
+            # read the compiled bundle: align ownership with runner-home.
+            runner_uid, _, runner_gid = session.runner_user.partition(":")
+            try:
+                for path in [bundle_out, *bundle_out.rglob("*")]:
+                    os.chown(path, int(runner_uid), int(runner_gid))
+            except (OSError, ValueError):
+                pass  # non-root host: the invoking uid already owns them
+            if not quiet:
+                print(f"[sandbox] reconftw bundle locked: {bundle.run_dir} "
+                      f"(mode -{bundle.mode}, modules off: "
+                      f"{','.join(bundle.disabled_modules) or 'none'})")
+            # Host-side bundle path -> in-container path under the runner
+            # data mount (mount root == container $RHODAWK_HOME).
+            argv = [self.RECONFTW_SHIM,
+                    "-d", bundle.target, f"-{bundle.mode}",
+                    "-f", f"{container_run_dir}/rhodawk_reconftw.cfg",
+                    "-i", f"{container_run_dir}/in_scope.txt",
+                    "-x", f"{container_run_dir}/out_of_scope.txt",
+                    "-o", f"{container_run_dir}/out"]
+            print(f"[sandbox] running FULL reconFTW inside the enclave "
+                  f"(profile=reconftw, mode -{bundle.mode}) ...")
+            # Live-Docker Fix 2 (v2.2.0): deliver the LOCKED proxychains
+            # conf into the container at its IN-CONTAINER path — the
+            # compiled bundle.env points at host-side paths that do not
+            # exist there. The shim exports it as PROXYCHAINS_CONF_FILE
+            # (proxychains-ng's own lookup) so every proxychains-wrapped
+            # tool chains through Plane 3 Scoped SOCKS5, never an upstream
+            # default conf.
+            rc = self.exec_in_runner(
+                session.handle, argv,
+                extra_env={"RHODAWK_RECONFTW_PROXYCHAINS_CONF":
+                           f"{container_run_dir}/proxychains.conf"},
+                service="rhodawk-enclave-reconftw")
+            copied = []
+            try:
+                copied = self.sync_runner_outputs(session.handle)
+            except OSError as exc:
+                print(f"[sandbox] WARN: output mapping failed: {exc}",
+                      file=sys.stderr)
+            if not quiet and copied:
+                print(f"[sandbox] outputs mapped back: {len(copied)} path(s)")
+            if verify_audit:
+                res = verify_audit_chain(session.audit_log_path)
+                print(res.summary())
+                if not res.valid:
+                    print("[!] audit chain FAILED verification — treat this "
+                          "run as compromised (fail-closed)", file=sys.stderr)
+                    rc = rc or 1
+            return rc, bundle, session
+        finally:
+            if session is not None:
+                self.down(session.handle)
+                if not quiet:
+                    print("[sandbox] enclave down")
 
     def run_sandboxed(self, manifest_path, command: list,
                       policy_path=None, build: bool = False,
@@ -821,7 +1039,7 @@ class EnclaveOrchestrator:
         """Map runner recon/findings outputs back into $RHODAWK_HOME
         (merge-copy, never deleting host-side data). Returns copied paths."""
         base = self.session_dir(handle)
-        runner_home = base / "runner-home" / ".rhodawk"
+        runner_home = base / "runner-home"
         copied: list = []
         for sub in ("recon", "findings"):
             src_root = runner_home / sub

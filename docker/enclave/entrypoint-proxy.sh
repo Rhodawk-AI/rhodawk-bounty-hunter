@@ -1,9 +1,15 @@
 #!/bin/sh
 # entrypoint-proxy.sh — PEP container entrypoint (non-root `pep`).
 #
-# 1. Boot mitmdump with the scope-enforcement addon (generates the CA into
-#    $RHODAWK_PROXY_CA_DIR on first run, private key 0600).
-# 2. Export ONLY the public CA cert (0644) into $RHODAWK_PROXY_CA_PUB_DIR,
+# 1. Boots the unified 3-plane supervisor (v2.2.0), which itself starts:
+#      Plane 1: mitmdump + the scope-enforcement addon (:8080 — CA is
+#               generated into $RHODAWK_PROXY_CA_DIR, private key 0600)
+#      Plane 2: Scoped DNS forwarder (:${RHODAWK_PROXY_DNS_PORT:-53}, UDP+TCP)
+#      Plane 3: Scoped SOCKS5 forwarder (:${RHODAWK_PROXY_SOCKS_PORT:-1080})
+#    All three planes share ONE SHA-256 audit ledger via fcntl.flock, and
+#    the supervisor verifies the scope manifest BEFORE binding any socket
+#    (fail-closed exit 3) and exits non-zero the moment any plane dies.
+# 2. Exports ONLY the public CA cert (0644) into $RHODAWK_PROXY_CA_PUB_DIR,
 #    which the runner mounts read-only. The private key NEVER leaves
 #    $RHODAWK_PROXY_CA_DIR (never mounted into rhodawk-runner).
 set -eu
@@ -14,6 +20,9 @@ LISTEN_HOST="${RHODAWK_PROXY_BIND_HOST:-0.0.0.0}"
 LISTEN_PORT="${RHODAWK_PROXY_PORT:-8080}"
 export RHODAWK_PROXY_BIND_HOST="${LISTEN_HOST}"
 export RHODAWK_PROXY_PORT="${LISTEN_PORT}"
+export RHODAWK_PROXY_DNS_PORT="${RHODAWK_PROXY_DNS_PORT:-53}"
+export RHODAWK_PROXY_SOCKS_PORT="${RHODAWK_PROXY_SOCKS_PORT:-1080}"
+export RHODAWK_PROXY_CA_DIR="${CA_DIR}"
 
 mkdir -p "${CA_DIR}" "${CA_PUB_DIR}"
 
@@ -62,10 +71,8 @@ fi
     done
 ) &
 
-exec mitmdump \
-    -s "${ADDON_PATH}" \
-    --listen-host "${LISTEN_HOST}" \
-    --listen-port "${LISTEN_PORT}" \
-    --set "confdir=${CA_DIR}" \
-    --set command_history=false \
-    --set block_global=false
+# The 3-plane supervisor owns every plane's lifecycle: it verifies the
+# manifest (exit 3), starts mitmdump with the addon above, runs the Scoped
+# DNS + SOCKS5 planes, shares the ONE hash-chained audit ledger across all
+# of them (fcntl.flock) and exits non-zero the moment any plane dies.
+exec python3 -m rhodawk.proxy.supervisor

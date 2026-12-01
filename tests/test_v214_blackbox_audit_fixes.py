@@ -553,8 +553,8 @@ class TestBug16FixtureWarningSuppressed:
         assert proc.returncode == 0
         out = proc.stdout + proc.stderr
         assert "carries a :port or /path constraint" not in out
-        assert "vectors: 100" in out
-        assert "blocked: 100" in out
+        assert "vectors: 120" in out
+        assert "blocked: 120" in out
 
     def test_suppression_context_manager_scoped(self):
         # The suppression must be opt-in: direct construction still warns.

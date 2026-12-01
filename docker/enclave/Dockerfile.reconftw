@@ -1,0 +1,198 @@
+# Dockerfile.reconftw — air-gapped FULL reconFTW runner (v2.2.0).
+#
+# Wraps an upstream reconFTW image with the Rhodawk enclave runner
+# contract: non-root UID 10002, cap_drop ALL (compose), NO direct internet
+# — every byte crosses the 3-plane PEP (HTTP :8080, Scoped DNS :53,
+# Scoped SOCKS5 :1080). The upstream image is 100% parameterizable and
+# contains ZERO hardcoded private registries:
+#   docker build -f docker/enclave/Dockerfile.reconftw \
+#     --build-arg RECONFTW_IMAGE=six2dez/reconftw:main .
+#
+# The thin rhodawk-reconftw-entrypoint.sh shim verifies the proxy env +
+# public CA cert before executing reconftw.sh with the LOCKED compiled
+# config (rhodawk/tools/reconftw_compiler.py bundle).
+#
+# Non-root hardening: upstream reconFTW images install tools as ROOT
+# (/root/go/bin, ~/Tools, wordlists under /root; the checkout itself under
+# /opt/reconftw or /root/reconftw depending on the ref). This build:
+#   1. auto-detects the reconftw.sh checkout wherever upstream put it and
+#      normalizes it to $RECONFTW_HOME (/opt/reconftw) — the build FAILS
+#      immediately when reconftw.sh is missing;
+#   2. mirrors every Go tool binary onto /usr/local/bin (never reachable
+#      through /root by a non-root UID);
+#   3. grants a+rX (read+traverse, never write) on the tool and wordlist
+#      trees plus traverse-only (g+x,o+x) on /root, and CHOWNS THE
+#      CHECKOUT ITSELF to the runner UID — reconftw.sh writes its own
+#      state (reconftw.db, logs/, per-run dirs) in its startdir even when
+#      -o redirects outputs, so a read-only checkout dies with
+#      "Permission denied" on the first runtime action (Live-Docker
+#      Fix 3, v2.2.0) — with a build-time run-as-10002 verification of
+#      the exact shim preconditions (executable reconftw.sh + WRITABLE
+#      checkout + readable shim).
+ARG RECONFTW_IMAGE=six2dez/reconftw:main
+FROM ${RECONFTW_IMAGE}
+
+ARG RECONFTW_UID=10002
+ARG RECONFTW_GROUP=reconftw-runner
+ARG RECONFTW_HOME=/opt/reconftw
+
+USER root
+
+# proxychains4 (Plane 3 SOCKS5 for non-HTTP tools), python3 (the shim's
+# env self-check), CA certificates. The upstream reconFTW image ships
+# git/bash; the apt layer is tolerant of already-present packages.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        proxychains4 ca-certificates python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# ── 1. Normalize the reconFTW checkout to $RECONFTW_HOME ────────────────────
+# Upstream placements vary by image/ref: /opt/reconftw, /reconftw,
+# /root/reconftw, /home/*/reconftw, /usr/local/reconftw, /srv/reconftw.
+# Detect once at BUILD time (fast + fail-closed), then symlink — never a
+# copy, so the upstream image's pinned checkout stays byte-identical.
+RUN set -eux; \
+    FOUND=""; \
+    for d in "${RECONFTW_HOME}" /opt/reconftw /reconftw /root/reconftw \
+             /usr/local/reconftw /srv/reconftw /home/*/reconftw; do \
+        [ -x "${d}/reconftw.sh" ] && FOUND="${d}" && break; \
+    done; \
+    if [ -z "${FOUND}" ]; then \
+        FOUND="$(find / -maxdepth 4 -name reconftw.sh -type f -executable \
+                 2>/dev/null | head -n 1 | xargs -r dirname)"; \
+    fi; \
+    if [ -z "${FOUND}" ] || [ ! -x "${FOUND}/reconftw.sh" ]; then \
+        echo "FATAL: reconftw.sh not found in the upstream image" >&2; \
+        echo "       set RECONFTW_IMAGE to an image that ships reconftw.sh" \
+             " (e.g. six2dez/reconftw:main) or pre-install the checkout" \
+             " under ${RECONFTW_HOME}" >&2; \
+        exit 1; \
+    fi; \
+    mkdir -p "$(dirname "${RECONFTW_HOME}")"; \
+    if [ "$(readlink -f "${FOUND}")" != "$(readlink -f "${RECONFTW_HOME}")" ]; then \
+        ln -sfn "${FOUND}" "${RECONFTW_HOME}"; \
+    fi; \
+    ln -sfn "${RECONFTW_HOME}/reconftw.sh" /usr/local/bin/reconftw.sh
+
+# ── 2. Make the toolchain readable/executable for the non-root runner ───────
+# reconFTW installs its Go tools under /root/go/bin (or $GOPATH/bin) and
+# keeps ~/Tools + wordlists under /root. UID 10002 can neither traverse
+# /root nor read root-owned tool trees: mirror the binaries onto
+# /usr/local/bin and grant a+rX (read+traverse, NEVER write) on the tool /
+# wordlist trees. /root itself gets traverse-only (g+x,o+x — NOT
+# readable-listable). The CHECKOUT ITSELF is chowned to the runner UID
+# (Live-Docker Fix 3, v2.2.0): reconftw.sh writes reconftw.db, logs/ and
+# per-run state in its startdir even when -o redirects outputs — a
+# read-only checkout made every run die with "Permission denied".
+# Best-effort per path: an upstream image that ships a different layout
+# still builds.
+RUN set -eux; \
+    GOPATH_BIN=""; \
+    if command -v go >/dev/null 2>&1; then \
+        GOPATH_BIN="$(go env GOPATH 2>/dev/null)/bin"; \
+    fi; \
+    for bindir in /root/go/bin "${GOPATH_BIN}" \
+                  /root/.cargo/bin /usr/local/go/bin; do \
+        if [ -d "${bindir}" ]; then \
+            find "${bindir}" -maxdepth 1 -type f -executable \
+                 -exec cp -a {} /usr/local/bin/ \; 2>/dev/null || true; \
+        fi; \
+    done; \
+    chmod 0755 /usr/local/bin 2>/dev/null || true; \
+    for d in /root/Tools /root/Wordlists /root/wordlists /root/seclists \
+             /usr/share/wordlists /usr/local/share/wordlists \
+             /usr/local/share/seclists /srv/wordlists; do \
+        if [ -d "${d}" ]; then \
+            chmod -R a+rX "${d}" 2>/dev/null || true; \
+        fi; \
+    done; \
+    RTW_REAL="$(readlink -f "${RECONFTW_HOME}")"; \
+    chmod -R a+rX "${RTW_REAL}" 2>/dev/null || true; \
+    chown -R "${RECONFTW_UID}:${RECONFTW_UID}" "${RTW_REAL}" \
+        2>/dev/null || true; \
+    chmod g+x,o+x /root 2>/dev/null || true
+
+# ── 3. Non-root runner identity (matches the rhodawk-runner UID contract) ──
+RUN (getent group "${RECONFTW_GROUP}" >/dev/null 2>&1 \
+        || groupadd -g "${RECONFTW_UID}" "${RECONFTW_GROUP}") \
+    && (getent passwd "${RECONFTW_UID}" >/dev/null 2>&1 \
+        || useradd -m -u "${RECONFTW_UID}" -g "${RECONFTW_GROUP}" \
+                   -s /bin/bash "${RECONFTW_GROUP}") \
+    && mkdir -p /tmp/rhodawk-reconftw-home/.rhodawk \
+    && chown -R "${RECONFTW_UID}:${RECONFTW_UID}" \
+                /tmp/rhodawk-reconftw-home 2>/dev/null || true
+
+# ── 3b. $HOME/Tools + nuclei-templates discovery for the non-root runner ────
+# Live container inspection: upstream six2dez/reconftw:main stores ~45
+# tools in /root/Tools (LeakSearch, SwaggerSpy, testssl.sh, trufflehog,
+# sqlmap, CMSeeK, ...), nuclei templates in /root/nuclei-templates and gf
+# patterns in /root/.gf, while reconftw.cfg references them as $HOME/Tools
+# etc. HOME here is /tmp/rhodawk-reconftw-home (the non-root runner home),
+# so every one of those tools resolved to ".../Tools: No such file or
+# directory" and surfaced as "WARN Pending tools". Publish the root-owned
+# trees into $HOME via symlinks (read-only — NEVER chowned) and make them
+# readable+traversable for UID 10002 (Live-Docker Fix 2, v2.2.0). The
+# writable .config/.cache dirs let subfinder/httpx/dnsx/nuclei/katana
+# persist caches under UID 10002; .rhodawk is NOT touched here (it is the
+# bind-mounted runner data dir). Best-effort per path: an upstream image
+# with a different layout still builds.
+RUN set -eux; \
+    for d in /root/Tools /root/nuclei-templates /root/.gf /root/.config; do \
+        if [ -d "${d}" ]; then \
+            chmod -R a+rX "${d}" 2>/dev/null || true; \
+        fi; \
+    done; \
+    chmod a+x /root 2>/dev/null || true; \
+    if [ -d /root/Tools ]; then \
+        ln -sfn /root/Tools /tmp/rhodawk-reconftw-home/Tools; \
+    fi; \
+    if [ -d /root/nuclei-templates ]; then \
+        ln -sfn /root/nuclei-templates /tmp/rhodawk-reconftw-home/nuclei-templates; \
+    fi; \
+    if [ -d /root/.gf ]; then \
+        ln -sfn /root/.gf /tmp/rhodawk-reconftw-home/.gf; \
+    fi; \
+    install -d -m 0755 -o "${RECONFTW_UID}" -g "${RECONFTW_UID}" \
+        /tmp/rhodawk-reconftw-home/.config \
+        /tmp/rhodawk-reconftw-home/.cache
+
+COPY docker/enclave/entrypoint-reconftw.sh /usr/local/bin/rhodawk-reconftw-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/rhodawk-reconftw-entrypoint.sh
+
+# ── 4. Build-time verification: run the shim's PRECONDITIONS as UID 10002 ──
+# The exact checks entrypoint-reconftw.sh performs — reconftw.sh reachable
+# AND executable by the runner, the shim itself readable — plus the
+# Live-Docker Fix 3 writability contract (reconftw.sh writes reconftw.db /
+# logs in its startdir) must hold BEFORE the image is tagged. setpriv
+# ships with util-linux (present on the Debian/Ubuntu bases reconFTW
+# uses); when a base image lacks it, the root-layer chmods/chowns above
+# remain the guarantee.
+RUN set -eux; \
+    RTW_REAL="$(readlink -f "${RECONFTW_HOME}")"; \
+    if command -v setpriv >/dev/null 2>&1; then \
+        setpriv --reuid="${RECONFTW_UID}" --regid="${RECONFTW_UID}" \
+                --clear-groups \
+            /bin/sh -c "test -x '${RTW_REAL}/reconftw.sh'"; \
+        setpriv --reuid="${RECONFTW_UID}" --regid="${RECONFTW_UID}" \
+                --clear-groups \
+            /bin/sh -c "test -w '${RTW_REAL}'"; \
+        setpriv --reuid="${RECONFTW_UID}" --regid="${RECONFTW_UID}" \
+                --clear-groups \
+            /bin/sh -c "test -r /usr/local/bin/rhodawk-reconftw-entrypoint.sh"; \
+    fi
+
+# reconFTW upstream layout (overridable): reconftw.sh lives under
+# $RHODAWK_RECONFTW_HOME — normalized to the auto-detected checkout above.
+ENV RHODAWK_RECONFTW_HOME=${RECONFTW_HOME} \
+    RHODAWK_PROXY_CA_PUB_DIR=/etc/rhodawk/ca \
+    HOME=/tmp/rhodawk-reconftw-home
+
+# OCI image metadata (standardized vendor/author labels).
+LABEL org.opencontainers.image.vendor="RhodawkAI" \
+      org.opencontainers.image.authors="RhodawkAI <no-reply@rhodawkai.com>" \
+      org.opencontainers.image.url="https://rhodawkai.com" \
+      org.opencontainers.image.source="https://github.com/Rhodawk-AI/rhodawk-bounty-hunter"
+
+USER "${RECONFTW_UID}"
+ENTRYPOINT ["/usr/local/bin/rhodawk-reconftw-entrypoint.sh"]
+# Idle keep-alive so `docker compose exec` can enter the runner any time.
+CMD ["sleep", "infinity"]

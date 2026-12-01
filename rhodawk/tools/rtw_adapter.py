@@ -692,6 +692,29 @@ def _remove_path(p: Path) -> None:
         pass
 
 
+def _kill_process_group(pid: int) -> None:
+    """v2.2.0 orphan containment: SIGKILL the delegation's ENTIRE process
+    group (reconftw.sh was started with start_new_session=True, so its
+    pgid == its pid and every tool grandchild belongs to that group).
+    Best-effort and narrowly scoped: the group may already be gone, and a
+    failure here must never mask the timeout result. Never raises.
+
+    Guard: pid <= 0 is NEVER passed to killpg — killpg(0) would signal the
+    CALLER's own process group (self-kill), which is exactly the disaster
+    this helper exists to prevent."""
+    try:
+        import os as _os
+        import signal as _signal
+        pid = int(pid)
+        if pid <= 0:
+            return
+        _os.killpg(pid, _signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    except Exception:  # noqa: BLE001 — containment is best-effort here
+        pass
+
+
 def _ensure_rtw_bookkeeping_dir(path: Path) -> None:
     """reconftw.sh -c appends into .log/_.txt and .called_fn/.status_<fn>:
     BOTH bookkeeping paths are DIRECTORIES upstream. A plain file at either
@@ -918,13 +941,35 @@ def run_capability(capability_id: str, target: str,
     _ensure_rtw_bookkeeping_dir(workdir / ".called_fn")
     recon_link, recon_backup = _bridge_recon_dir(target, workdir)
     try:
-        proc = subprocess.run(
+        # v2.2.0: start_new_session=True puts reconftw.sh + its whole tool
+        # tree in their OWN process group, so the timeout path below can
+        # killpg the ENTIRE group — a timed-out delegation never leaks
+        # orphaned grandchildren (subfinder/httpx/ffuf...) that keep
+        # running (and egressing) after the adapter gave up. Popen (not
+        # subprocess.run) because only a live Popen handle exposes the pid
+        # needed for the group kill.
+        proc = subprocess.Popen(
             argv, shell=False, cwd=str(workdir), env=child_env,
-            capture_output=True, text=True, timeout=timeout_secs,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True,
         )
-        rc = proc.returncode
-        stdout_text = proc.stdout or ""
-        stderr_tail = (proc.stderr or "")[-2000:]
+        try:
+            stdout_text, stderr_text = proc.communicate(
+                timeout=timeout_secs)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc.pid)
+            try:
+                stdout_text, stderr_text = proc.communicate(timeout=10)
+            except (subprocess.TimeoutExpired, ValueError):
+                stdout_text, stderr_text = "", ""
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            raise
+        stderr_tail = (stderr_text or "")[-2000:]
     except subprocess.TimeoutExpired:
         entry = _entry(spec, target_host, digest, RESULT_TIMEOUT, started_iso,
                        argv=argv, workdir=str(workdir), seeded=seeded,

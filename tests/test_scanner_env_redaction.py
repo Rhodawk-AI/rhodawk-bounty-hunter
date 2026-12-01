@@ -188,6 +188,37 @@ def _capture_subprocess_run(monkeypatch, module, *, exc):
     return captured
 
 
+def _capture_subprocess_popen(monkeypatch, module, *, exc):
+    """v2.2.0: rtw_adapter spawns the delegation with subprocess.Popen
+    (start_new_session=True) so the timeout path can killpg the whole
+    process group. Same env-capturing contract, on the Popen seam."""
+    captured = {}
+
+    class _FakeProc:
+        # a pid that can never exist — and NEVER 0/negative, which would
+        # signal the caller's own process group (adapter guards pid<=0)
+        pid = 2_000_000_000
+
+        def __init__(self, cmd, kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env")
+
+        def communicate(self, timeout=None):
+            raise exc
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _fake_popen(cmd, **kwargs):
+        return _FakeProc(cmd, kwargs)
+
+    monkeypatch.setattr(module.subprocess, "Popen", _fake_popen)
+    return captured
+
+
 def test_mcp_adapters_run_recon_child_env_redacted(monkeypatch, tmp_path):
     """B-1: adapters.run_recon used os.environ.copy() unredacted."""
     import importlib.util
@@ -262,7 +293,7 @@ def test_rtw_adapter_delegation_env_redacted(monkeypatch, tmp_path):
                         lambda workdir, seeded: [])
     monkeypatch.setattr(rtw_adapter, "_bridge_recon_dir",
                         lambda target, workdir: (None, None))
-    captured = _capture_subprocess_run(
+    captured = _capture_subprocess_popen(
         monkeypatch, rtw_adapter,
         exc=subprocess.TimeoutExpired(cmd=[], timeout=1))
     cap_id = next(iter(rtw_adapter.CAPABILITIES))
@@ -275,7 +306,7 @@ def test_rtw_adapter_delegation_env_redacted(monkeypatch, tmp_path):
     _assert_no_secrets(captured["env"], "rtw_adapter delegation")
     # an explicit caller-supplied env is still honored verbatim (contract)
     explicit_env = {"PATH": "/bin", "CUSTOM": "1"}
-    captured2 = _capture_subprocess_run(
+    captured2 = _capture_subprocess_popen(
         monkeypatch, rtw_adapter,
         exc=subprocess.TimeoutExpired(cmd=[], timeout=1))
     rtw_adapter.run_capability(

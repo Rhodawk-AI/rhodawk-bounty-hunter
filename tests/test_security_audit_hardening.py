@@ -86,6 +86,34 @@ def _capture_run(monkeypatch, module, exc=subprocess.TimeoutExpired(cmd=[], time
     return captured
 
 
+def _capture_popen(monkeypatch, module, exc=subprocess.TimeoutExpired(cmd=[], timeout=1)):
+    """v2.2.0: the rtw delegation spawns via subprocess.Popen
+    (start_new_session=True) — same env-capture contract on that seam."""
+    captured = {}
+
+    class _FakeProc:
+        pid = 2_000_000_000   # never exists; NEVER 0 (own process group)
+
+        def __init__(self, cmd, kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env")
+
+        def communicate(self, timeout=None):
+            raise exc
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _fake_popen(cmd, **kwargs):
+        return _FakeProc(cmd, kwargs)
+
+    monkeypatch.setattr(module.subprocess, "Popen", _fake_popen)
+    return captured
+
+
 def test_b1_mcp_run_recon_child_env_zero_secrets(monkeypatch, tmp_path):
     spec = importlib.util.spec_from_file_location(
         "b1_adapters", MCP_DIR / "adapters.py")
@@ -145,7 +173,7 @@ def test_b1_rtw_delegation_child_env_zero_secrets(monkeypatch, tmp_path):
                         lambda workdir, seeded: [])
     monkeypatch.setattr(rtw_adapter, "_bridge_recon_dir",
                         lambda target, workdir: (None, None))
-    captured = _capture_run(monkeypatch, rtw_adapter)
+    captured = _capture_popen(monkeypatch, rtw_adapter)
     cap_id = next(iter(rtw_adapter.CAPABILITIES))
     out = rtw_adapter.run_capability(
         cap_id, "example.com", recon_dir=recon_dir, allow_unscoped=True,
