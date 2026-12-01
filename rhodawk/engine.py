@@ -2371,8 +2371,16 @@ def _run_reconftw_in_sandbox(args, target: str, phase: str) -> None:
     out_dir = bundle.run_dir / "out" if bundle is not None \
         else (recon_dir / "reconftw_run" / "out")
     try:
-        from tools.recon_fusion import fuse_reconftw_outputs
-        fuse_reconftw_outputs(out_dir, target, scope_checker=checker)
+        # Live-Docker Fix 3 (v2.2.0): reconFTW v4.1's -o layout nests the
+        # tree at <out>/<domain>/ — resolve the REAL root before fusing so
+        # the canonical truth is built from where the data actually is.
+        from tools.recon_fusion import (fuse_reconftw_outputs,
+                                        resolve_rtw_output_root)
+        resolved_out = resolve_rtw_output_root(Path(out_dir), target)
+        if resolved_out != Path(out_dir):
+            info(f"reconftw nested -o output detected: {out_dir} -> "
+                 f"{resolved_out}")
+        fuse_reconftw_outputs(resolved_out, target, scope_checker=checker)
     except Exception as exc:
         warn(f"reconftw fusion failed: {exc}")
     info("Running AI surface analysis...")

@@ -104,6 +104,7 @@ class TestBundleCompilation:
         assert "proxy_url='http://10.208.0.2:8080/'" in cfg
         for knob in ("update_resolvers=false", "generate_resolvers=false",
                      "upgrade_tools=false", "upgrade_before_running=false",
+                     "CHECK_UPDATES=false",
                      "NOTIFICATION=false", "AXIOM=false"):
             assert knob in cfg, knob
         assert "resolvers=" in cfg and "resolvers_trusted=" in cfg
@@ -403,3 +404,68 @@ class TestDeterminism:
         for name in EXPECTED_BUNDLE_FILES:
             assert bundle_a.files[name].read_bytes() == \
                 bundle_b.files[name].read_bytes(), name
+
+
+class TestEntrypointShimIdleDispatch:
+    """Live-Docker Fix 1 (v2.2.0) — the PID 1 keep-alive race behind the
+    live rc=128 / rc=137 crash: docker-compose.yml runs the ENTRYPOINT
+    with CMD ["sleep", "infinity"], so $#=2 and the old
+    `[ "$#" -eq 0 ]` idle test fell through to
+    `exec bash ./reconftw.sh sleep infinity` — reconftw.sh printed its
+    usage for ~2s, exited 128, and the container restart SIGKILLed (137)
+    any `docker compose exec` recon run that was in flight. The shim must
+    dispatch on the FIRST argument and exec compose's sleep verbatim."""
+
+    def test_compose_sleep_args_never_reach_reconftw(self, tmp_path):
+        rtw_dir = tmp_path / "opt" / "reconftw"
+        rtw_dir.mkdir(parents=True)
+        reconftw = rtw_dir / "reconftw.sh"
+        reconftw.write_text(
+            "#!/bin/bash\n"
+            "echo 'RECONFTW_MUST_NOT_RUN' >&2\n"
+            "exit 99\n")
+        reconftw.chmod(0o755)
+        ca_pub = tmp_path / "capub"
+        ca_pub.mkdir()
+        (ca_pub / "mitmproxy-ca-cert.pem").write_text(
+            "-----BEGIN CERTIFICATE-----\n")
+        shim = REPO_ROOT / "docker" / "enclave" / "entrypoint-reconftw.sh"
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(tmp_path),
+            "RHODAWK_PROXY_CA_PUB_DIR": str(ca_pub),
+            "RHODAWK_RECONFTW_HOME": str(rtw_dir),
+        }
+        proc = subprocess.run(
+            ["bash", str(shim), "sleep", "0.1"],
+            env=env, capture_output=True, text=True, timeout=30)
+        assert proc.returncode == 0, proc.stderr
+        assert "RECONFTW_MUST_NOT_RUN" not in proc.stderr
+        assert "RECONFTW_MUST_NOT_RUN" not in proc.stdout
+
+    def test_recon_args_still_reach_reconftw(self, tmp_path):
+        """The dispatch must be additive: a REAL run argv (-d ... -p ...)
+        still lands on reconftw.sh."""
+        rtw_dir = tmp_path / "opt" / "reconftw"
+        rtw_dir.mkdir(parents=True)
+        reconftw = rtw_dir / "reconftw.sh"
+        reconftw.write_text(
+            "#!/bin/bash\n"
+            'echo "RTW_ARGS:$@"\n')
+        reconftw.chmod(0o755)
+        ca_pub = tmp_path / "capub"
+        ca_pub.mkdir()
+        (ca_pub / "mitmproxy-ca-cert.pem").write_text(
+            "-----BEGIN CERTIFICATE-----\n")
+        shim = REPO_ROOT / "docker" / "enclave" / "entrypoint-reconftw.sh"
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(tmp_path),
+            "RHODAWK_PROXY_CA_PUB_DIR": str(ca_pub),
+            "RHODAWK_RECONFTW_HOME": str(rtw_dir),
+        }
+        proc = subprocess.run(
+            ["bash", str(shim), "-d", "example.com", "-p"],
+            env=env, capture_output=True, text=True, timeout=30)
+        assert proc.returncode == 0, proc.stderr
+        assert "RTW_ARGS:-d example.com -p" in proc.stdout

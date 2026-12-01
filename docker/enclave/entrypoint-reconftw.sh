@@ -76,10 +76,25 @@ fi
 echo "[reconftw-runner] egress locked to 3-plane PEP ${PROXY_IP} " \
      "(http:${HTTP_PORT} dns:${DNS_PORT} socks5:${SOCKS_PORT})" >&2
 
-if [ "$#" -eq 0 ]; then
-    # Idle keep-alive (compose runs `sleep infinity`; exec sessions pass args).
-    exec sleep infinity
-fi
-
+# Tail dispatch (Live-Docker Fix 1, v2.2.0 — the rc=128→rc=137 race):
+# compose runs the ENTRYPOINT with CMD ["sleep", "infinity"], so $#=2 and a
+# bare `[ "$#" -eq 0 ]` test fell through to `reconftw.sh sleep infinity` —
+# reconftw.sh printed its usage for ~2s, exited 128, Docker restarted the
+# container and SIGKILLed (137) any `docker compose exec` recon run that was
+# in flight. Dispatch on the FIRST argument instead:
+#   ""     → idle keep-alive (exec sessions never pass zero args);
+#   sleep  → compose idle keep-alive — exec it verbatim, NEVER forward to
+#            reconftw.sh;
+#   *      → a real reconFTW run: exec reconftw.sh with the given argv.
+case "${1:-}" in
+    "")
+        exec sleep infinity
+        ;;
+    sleep)
+        # Compose idle keep-alive (`command: ["sleep", "infinity"]`) —
+        # NEVER pass "sleep infinity" to reconftw.sh.
+        exec "$@"
+        ;;
+esac
 cd "${RTW_HOME}"
 exec bash ./reconftw.sh "$@"

@@ -441,3 +441,103 @@ class TestDockerfileRunnerOwnedCheckout:
         assert "reconftw.db" in text, \
             "the Dockerfile must document WHY the checkout is chowned"
         assert "Live-Docker" in text or "Fix 3" in text
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  Live-Docker Fix 1/2/3 (final round): PID 1 keep-alive dispatch, $HOME/Tools
+#  discovery, profile-aware teardown.
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestDockerfileHomeToolDiscovery:
+    """Upstream six2dez/reconftw:main keeps ~45 tools in /root/Tools,
+    nuclei templates in /root/nuclei-templates and gf patterns in
+    /root/.gf, while reconftw.cfg references $HOME/Tools etc. HOME is
+    /tmp/rhodawk-reconftw-home — the Dockerfile must publish those trees
+    into $HOME (symlinks, read-only) and provide writable caches."""
+
+    def test_home_symlinks_publish_root_tool_trees(self):
+        text = DOCKERFILE_PATH.read_text(encoding="utf-8")
+        assert "ln -sfn /root/Tools /tmp/rhodawk-reconftw-home/Tools" in text, \
+            "reconftw.cfg resolves tools=$HOME/Tools — the ~45 /root/Tools " \
+            "must be visible at $HOME/Tools (Live-Docker Fix 2)"
+        assert ("ln -sfn /root/nuclei-templates "
+                "/tmp/rhodawk-reconftw-home/nuclei-templates") in text
+        assert "ln -sfn /root/.gf /tmp/rhodawk-reconftw-home/.gf" in text
+
+    def test_root_trees_readable_and_root_traversable(self):
+        text = DOCKERFILE_PATH.read_text(encoding="utf-8")
+        assert "chmod a+x /root" in text, \
+            "/root must be traversable for UID 10002"
+        # the a+rX loop covers Tools / nuclei-templates / .gf / .config
+        assert "/root/Tools" in text and "/root/nuclei-templates" in text
+        assert "/root/.gf" in text and "/root/.config" in text
+
+    def test_writable_caches_for_the_runner(self):
+        text = DOCKERFILE_PATH.read_text(encoding="utf-8")
+        assert ('install -d -m 0755 -o "${RECONFTW_UID}" '
+                '-g "${RECONFTW_UID}"') in text
+        assert "/tmp/rhodawk-reconftw-home/.config" in text, \
+            "subfinder/httpx/dnsx/nuclei/katana write configs under $HOME"
+        assert "/tmp/rhodawk-reconftw-home/.cache" in text
+
+    def test_non_root_user_contract_untouched(self):
+        text = DOCKERFILE_PATH.read_text(encoding="utf-8")
+        assert 'USER "${RECONFTW_UID}"' in text
+        assert text.index("USER \"${RECONFTW_UID}\"") > \
+            text.index("ln -sfn /root/Tools "
+                       "/tmp/rhodawk-reconftw-home/Tools"), \
+            "the symlink layer runs as root BEFORE the non-root USER switch"
+
+
+class TestDownTeardownProfile:
+    """Live-Docker Fix 3 (v2.2.0): compose profiles are NOT persisted
+    state — `docker compose up --profile reconftw` starts the reconftw
+    runner, and a default-profile `docker compose down --remove-orphans`
+    would leave it RUNNING, orphaned on the deleted pentest_net. down()
+    must mirror the up-time profile stored in enclave_state.json."""
+
+    @staticmethod
+    def _write_state(base: Path, profile: str) -> None:
+        state = {
+            "handle": "prof1", "project": "proj",
+            "compose_file": str(base / "compose.yml"),
+            "manifest_path": str(base / "staging" / "m.json"),
+            "subnet": "10.208.0.0/24", "proxy_ip": "10.208.0.2",
+            "proxy_port": 8080, "dns_port": 53, "socks_port": 1080,
+            "profile": profile,
+            "audit_log_path": str(base / "audit" / "audit_chain.jsonl"),
+            "proxy_user": "10001:10001", "runner_user": "10002:10002",
+        }
+        (base / "enclave_state.json").write_text(json.dumps(state))
+
+    def test_down_passes_up_time_profile(self, tmp_path, monkeypatch):
+        base = tmp_path / "proxy" / "prof1"
+        base.mkdir(parents=True)
+        self._write_state(base, "reconftw")
+        captured = {}
+
+        def fake_compose(_self, session, *args, **kwargs):
+            captured["args"] = list(args)
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(EnclaveOrchestrator, "_compose", fake_compose)
+        orch = EnclaveOrchestrator(home=tmp_path)
+        assert orch.down("prof1") == 0
+        assert captured["args"][:3] == ["--profile", "reconftw", "down"]
+        assert "--remove-orphans" in captured["args"]
+
+    def test_down_without_profile_stays_default(self, tmp_path,
+                                                monkeypatch):
+        base = tmp_path / "proxy" / "prof1"
+        base.mkdir(parents=True)
+        self._write_state(base, "")
+        captured = {}
+
+        def fake_compose(_self, session, *args, **kwargs):
+            captured["args"] = list(args)
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(EnclaveOrchestrator, "_compose", fake_compose)
+        orch = EnclaveOrchestrator(home=tmp_path)
+        assert orch.down("prof1") == 0
+        assert captured["args"] == ["down", "--remove-orphans"]

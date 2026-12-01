@@ -823,13 +823,23 @@ class EnclaveOrchestrator:
                 manifest_path=Path(state["manifest_path"]),
                 subnet=state["subnet"], proxy_ip=state["proxy_ip"],
                 proxy_port=int(state["proxy_port"]),
+                dns_port=int(state.get("dns_port") or 53),
+                socks_port=int(state.get("socks_port") or 1080),
                 audit_log_path=Path(state["audit_log_path"]),
+                profile=str(state.get("profile") or ""),
                 proxy_user=state.get("proxy_user", ""),
                 runner_user=state.get("runner_user", ""),
             )
             session.env = self._compose_env(session)
-            proc = self._compose(session, "down", "--remove-orphans",
-                                 capture=True, timeout=300)
+            down_args = ["down", "--remove-orphans"]
+            # Live-Docker Fix 3 (v2.2.0): compose profiles are NOT persisted
+            # state — `docker compose up --profile reconftw` starts services
+            # that a default-profile `down` would leave RUNNING, orphaned on
+            # the deleted pentest_net. Mirror the up-time profile on teardown.
+            if state.get("profile"):
+                down_args = ["--profile", str(state["profile"]), *down_args]
+            proc = self._compose(session, *down_args, capture=True,
+                                 timeout=300)
             if proc.returncode != 0:
                 rc = rc or proc.returncode
                 print((proc.stderr or proc.stdout or "").strip()[-400:],

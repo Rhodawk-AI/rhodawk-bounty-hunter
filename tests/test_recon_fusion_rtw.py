@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -39,6 +40,7 @@ from tools.recon_fusion import (  # noqa: E402
     ingest_reconftw_dir,
     fuse_reconftw_outputs,
     redact_osint_text,
+    resolve_rtw_output_root,
 )
 
 
@@ -348,3 +350,80 @@ class TestMcpConsumers:
             "fusiontest.example", "api.fusiontest.example")
         serialized = json.dumps(payload, separators=(",", ":"))
         assert len(serialized.encode()) <= 4096
+
+
+class TestNestedV41OutputLayout:
+    """Live-Docker Fix 3b: reconFTW v4.1 (modules/core.sh) `-o <out>` runs
+    `mkdir -p "$dir_output"` + `cp -r "/reconftw/Recon/$domain"
+    "$dir_output"`, placing the tree at `<out>/<domain>/subdomains/...` —
+    one level DEEPER than the flat layout. Ingestion/fusion must resolve
+    the nested root transparently before building recon_truth.json."""
+
+    @staticmethod
+    def _nested(tmp_path, rtw_tree, domain="fusiontest.example") -> Path:
+        nested = tmp_path / "out" / domain
+        shutil.copytree(rtw_tree, nested)
+        return nested
+
+    def test_resolve_prefers_target_dir(self, tmp_path, rtw_tree):
+        nested = self._nested(tmp_path, rtw_tree)
+        assert resolve_rtw_output_root(tmp_path / "out",
+                                       "fusiontest.example") == nested
+
+    def test_resolve_single_domain_candidate_without_target(
+            self, tmp_path, rtw_tree):
+        nested = self._nested(tmp_path, rtw_tree, "some.other.example")
+        assert resolve_rtw_output_root(tmp_path / "out") == nested
+
+    def test_flat_layout_unchanged(self, rtw_tree):
+        assert resolve_rtw_output_root(rtw_tree) == Path(rtw_tree)
+
+    def test_ambiguous_multi_domain_falls_back_safe(self, tmp_path,
+                                                    rtw_tree):
+        out = tmp_path / "out"
+        shutil.copytree(rtw_tree, out / "a.one.example")
+        shutil.copytree(rtw_tree, out / "b.two.example")
+        # no <target>/ dir match and TWO bucket-holding candidates — the
+        # resolver must NOT guess; fail safe to the legacy behavior.
+        assert resolve_rtw_output_root(out, "missing.example") == out
+
+    def test_ingest_resolves_nested_tree(self, tmp_path, rtw_tree,
+                                         scope_checker):
+        self._nested(tmp_path, rtw_tree)
+        ingested = ingest_reconftw_dir(tmp_path / "out", scope_checker,
+                                       target="fusiontest.example")
+        assert "api.fusiontest.example" in ingested["subdomains"]
+        assert ingested["stats"]["files_seen"] > 0
+
+    def test_fuse_resolves_nested_tree(self, tmp_path, rtw_tree,
+                                       scope_checker):
+        self._nested(tmp_path, rtw_tree)
+        home = tmp_path / "home"
+        truth, delta = fuse_reconftw_outputs(
+            tmp_path / "out", "fusiontest.example", scope_checker,
+            scope_domains=["*.fusiontest.example"], home=home)
+        base = home / "recon" / "fusiontest.example"
+        assert (base / "recon_truth.json").is_file()
+        assert (base / "delta.json").is_file()
+        assert "api.fusiontest.example" in truth["subdomains"]
+        # OOS quarantine still applies to the nested layout
+        assert truth["counts"]["scope_dropped"] == \
+            len(truth["scope_dropped"])
+        assert truth["counts"]["scope_dropped"] >= 1
+
+    def test_nested_and_flat_layouts_fuse_identically(self, tmp_path,
+                                                      rtw_tree,
+                                                      scope_checker):
+        self._nested(tmp_path, rtw_tree)
+        home_flat, home_nested = tmp_path / "hf", tmp_path / "hn"
+        truth_flat, _ = fuse_reconftw_outputs(
+            rtw_tree, "fusiontest.example", scope_checker,
+            scope_domains=["*.fusiontest.example"], home=home_flat,
+            quiet=True)
+        truth_nested, _ = fuse_reconftw_outputs(
+            tmp_path / "out", "fusiontest.example", scope_checker,
+            scope_domains=["*.fusiontest.example"], home=home_nested,
+            quiet=True)
+        assert truth_nested["subdomains"] == truth_flat["subdomains"]
+        assert truth_nested["counts"] == truth_flat["counts"]
+        assert truth_nested["hosts"] == truth_flat["hosts"]

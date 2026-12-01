@@ -1014,6 +1014,53 @@ def _rtw_glob(rtw_out_dir: Path, rel_pattern: str) -> List[Path]:
         return []
 
 
+# reconFTW bucket directories that identify a REAL output tree (the v4.1
+# modules/core.sh `-o` layout: subdomains/, hosts/, webs/, osint/, vulns/,
+# http/ — plus any rtw_* artifacts). Used by resolve_rtw_output_root().
+_RTW_BUCKET_DIRS: Tuple[str, ...] = (
+    "subdomains", "hosts", "webs", "osint", "vulns", "http",
+)
+
+
+def resolve_rtw_output_root(rtw_out_dir, target: Optional[str] = None) -> Path:
+    """Resolve reconFTW v4.1's NESTED -o output layout (Live-Docker Fix 3b).
+
+    reconFTW v4.1 (modules/core.sh) runs `mkdir -p "$dir_output"` and
+    `cp -r "/reconftw/Recon/$domain" "$dir_output"`, so `-o <out>` places
+    the tree at ``<out>/<domain>/subdomains/...`` — one level DEEPER than
+    the flat layout the fusion was built against. Resolution order:
+
+      1. ``<out>`` itself holds bucket dirs          → already the root;
+      2. ``<out>/<host_key(target)>`` exists and
+         holds bucket dirs                            → the v4.1 nested root;
+      3. ``<out>`` contains exactly ONE immediate subdirectory that
+         holds bucket dirs (domain-named)             → that directory;
+      4. otherwise the input path is returned unchanged (fail-safe to the
+         legacy flat behavior).
+
+    Never raises; never mutates the tree."""
+    out = Path(rtw_out_dir)
+
+    def _has_buckets(d: Path) -> bool:
+        return any((d / bucket).is_dir() for bucket in _RTW_BUCKET_DIRS)
+
+    try:
+        if _has_buckets(out):
+            return out
+        if target:
+            nested = out / _host_key(target)
+            if _has_buckets(nested):
+                return nested
+        candidates = sorted(
+            child for child in out.iterdir()
+            if child.is_dir() and _has_buckets(child)) if out.is_dir() else []
+        if len(candidates) == 1:
+            return candidates[0]
+    except OSError:
+        pass
+    return out
+
+
 def _check_scope_line(value: str, checker) -> tuple:
     """(in_scope, host) for a raw line. ``checker=None`` trusts the
     engine-side enforcement (legacy native path)."""
@@ -1027,7 +1074,8 @@ def _check_scope_line(value: str, checker) -> tuple:
         return (False, host)          # fail closed on unparseable records
 
 
-def ingest_reconftw_dir(rtw_out_dir, scope_checker=None) -> dict:
+def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
+                        target: Optional[str] = None) -> dict:
     """Parse reconFTW's full output tree into fusion-ready records.
 
     Defense in depth: EVERY host/URL record is re-checked against
@@ -1036,8 +1084,11 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None) -> dict:
     Osint/js-secret text is redacted before persistence. Returns a dict:
       subdomains, hosts, ports, urls, js_endpoints, js_secrets, vulns,
       osint, cdn_providers, waf, quarantined, stats.
-    """
-    rtw_out_dir = Path(rtw_out_dir)
+
+    reconFTW v4.1 nests the tree at ``<out>/<domain>/`` (-o layout, see
+    resolve_rtw_output_root) — the root is resolved transparently when
+    ``target`` is given (or the layout is unambiguous)."""
+    rtw_out_dir = resolve_rtw_output_root(Path(rtw_out_dir), target)
     out: Dict[str, list] = {k: [] for k in
                             ("subdomains", "hosts", "ports", "urls",
                              "js_endpoints", "js_secrets", "vulns",
@@ -1300,11 +1351,14 @@ def fuse_reconftw_outputs(rtw_out_dir, target: str, scope_checker=None,
     delta.json under ``$RHODAWK_HOME/recon/<target>/`` (mirror copy
     included) so brain.py and the MCP tools serve the full 80-tool data.
 
+    reconFTW v4.1's nested ``-o`` layout (``<out>/<domain>/...``) is
+    resolved transparently via resolve_rtw_output_root before ingestion.
+
     Quarantined out-of-scope records are written to
     ``<target>/scope/rtw_dropped_oos.txt`` next to the truth. Hosts with
     live-probe evidence cluster via the shared SimHash64 logic."""
-    rtw_out_dir = Path(rtw_out_dir)
-    ingested = ingest_reconftw_dir(rtw_out_dir, scope_checker)
+    rtw_out_dir = resolve_rtw_output_root(Path(rtw_out_dir), target)
+    ingested = ingest_reconftw_dir(rtw_out_dir, scope_checker, target)
     target_key = _host_key(target)
     base = (Path(home).expanduser() if home is not None else data_home()) \
         / "recon" / target_key

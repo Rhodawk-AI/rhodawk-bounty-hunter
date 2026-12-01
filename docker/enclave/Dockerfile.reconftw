@@ -121,6 +121,40 @@ RUN (getent group "${RECONFTW_GROUP}" >/dev/null 2>&1 \
     && chown -R "${RECONFTW_UID}:${RECONFTW_UID}" \
                 /tmp/rhodawk-reconftw-home 2>/dev/null || true
 
+# ── 3b. $HOME/Tools + nuclei-templates discovery for the non-root runner ────
+# Live container inspection: upstream six2dez/reconftw:main stores ~45
+# tools in /root/Tools (LeakSearch, SwaggerSpy, testssl.sh, trufflehog,
+# sqlmap, CMSeeK, ...), nuclei templates in /root/nuclei-templates and gf
+# patterns in /root/.gf, while reconftw.cfg references them as $HOME/Tools
+# etc. HOME here is /tmp/rhodawk-reconftw-home (the non-root runner home),
+# so every one of those tools resolved to ".../Tools: No such file or
+# directory" and surfaced as "WARN Pending tools". Publish the root-owned
+# trees into $HOME via symlinks (read-only — NEVER chowned) and make them
+# readable+traversable for UID 10002 (Live-Docker Fix 2, v2.2.0). The
+# writable .config/.cache dirs let subfinder/httpx/dnsx/nuclei/katana
+# persist caches under UID 10002; .rhodawk is NOT touched here (it is the
+# bind-mounted runner data dir). Best-effort per path: an upstream image
+# with a different layout still builds.
+RUN set -eux; \
+    for d in /root/Tools /root/nuclei-templates /root/.gf /root/.config; do \
+        if [ -d "${d}" ]; then \
+            chmod -R a+rX "${d}" 2>/dev/null || true; \
+        fi; \
+    done; \
+    chmod a+x /root 2>/dev/null || true; \
+    if [ -d /root/Tools ]; then \
+        ln -sfn /root/Tools /tmp/rhodawk-reconftw-home/Tools; \
+    fi; \
+    if [ -d /root/nuclei-templates ]; then \
+        ln -sfn /root/nuclei-templates /tmp/rhodawk-reconftw-home/nuclei-templates; \
+    fi; \
+    if [ -d /root/.gf ]; then \
+        ln -sfn /root/.gf /tmp/rhodawk-reconftw-home/.gf; \
+    fi; \
+    install -d -m 0755 -o "${RECONFTW_UID}" -g "${RECONFTW_UID}" \
+        /tmp/rhodawk-reconftw-home/.config \
+        /tmp/rhodawk-reconftw-home/.cache
+
 COPY docker/enclave/entrypoint-reconftw.sh /usr/local/bin/rhodawk-reconftw-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/rhodawk-reconftw-entrypoint.sh
 

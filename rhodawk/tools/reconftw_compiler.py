@@ -225,6 +225,7 @@ def _render_cfg(bundle_meta: dict) -> str:
         "generate_resolvers=false",
         "upgrade_tools=false",
         "upgrade_before_running=false",
+        "CHECK_UPDATES=false",
         "NOTIFICATION=false",
         "AXIOM=false",
         "",
