@@ -841,14 +841,27 @@ class EnclaveOrchestrator:
     # Inside the reconftw runner container the shared runner data dir is
     # mounted at this exact path (docker-compose.yml: rhodawk-enclave-
     # reconftw environment RHODAWK_HOME). Host-side the SAME directory is
-    # <session>/runner-home/.rhodawk — the bundle is compiled there, the
-    # container writes outputs next to it, and sync_runner_outputs() maps
-    # everything back into the canonical $RHODAWK_HOME/recon/ tree.
+    # the runner data MOUNT ROOT <session>/runner-home — the compose volume
+    # mounts $RHODAWK_RUNNER_DATA_DIR (staged as <session>/runner-home)
+    # directly AT the container's $RHODAWK_HOME, so a bundle compiled under
+    # runner_home()/... exists at RECONFTW_CONTAINER_HOME/<same-relative-
+    # path> in the container. The bundle is compiled there, the container
+    # writes outputs next to it, and sync_runner_outputs() maps everything
+    # back into the canonical $RHODAWK_HOME/recon tree.
+    # (Live-Docker Fix 1, v2.2.0: runner_home() previously returned
+    # <session>/runner-home/.rhodawk — one level DEEPER than the mount
+    # root — so the exec argv pointed -f/-i/-x/-o at paths that did not
+    # exist inside the container and sync_runner_outputs() read a
+    # directory the containers never wrote.)
     RECONFTW_CONTAINER_HOME = "/tmp/rhodawk-reconftw-home/.rhodawk"
     RECONFTW_SHIM = "/usr/local/bin/rhodawk-reconftw-entrypoint.sh"
 
     def runner_home(self, handle: str) -> Path:
-        return self.session_dir(handle) / "runner-home" / ".rhodawk"
+        """The runner data dir EXACTLY as compose mounts it into the
+        containers ($RHODAWK_RUNNER_DATA_DIR ↔ container $RHODAWK_HOME —
+        /home/hunter/.rhodawk for rhodawk-runner,
+        /tmp/rhodawk-reconftw-home/.rhodawk for rhodawk-enclave-reconftw)."""
+        return self.session_dir(handle) / "runner-home"
 
     def run_reconftw(self, manifest_path, target: str, mode: str = "r",
                      policy_path=None, build: bool = False,
@@ -883,19 +896,35 @@ class EnclaveOrchestrator:
                               build=build, subnet=subnet, proxy_ip=proxy_ip,
                               port=port, quiet=True, profile="reconftw")
             # The bundle lives in the runner's mounted data dir so the
-            # container reads the SAME bytes the host compiled.
+            # container reads the SAME bytes the host compiled. The mount
+            # root IS the container's $RHODAWK_HOME, so the in-container
+            # path of any bundle file is RECONFTW_CONTAINER_HOME/<rel>
+            # (rel relative to runner_home()) — computed BEFORE the compile
+            # so the cfg can render in-container resolvers paths.
             bundle_out = self.runner_home(session.handle) / "recon" / \
                 target.replace(".", "_").strip("._-") / "reconftw_run"
+            rel = bundle_out.relative_to(self.runner_home(session.handle))
+            container_run_dir = f"{self.RECONFTW_CONTAINER_HOME}/{rel}"
             try:
                 bundle = compile_bundle(
                     manifest, target, proxy_ip=session.proxy_ip,
                     http_port=session.proxy_port, dns_port=session.dns_port,
                     socks_port=session.socks_port,
                     out_dir=bundle_out, mode=mode,
-                    overlay_path=policy_path)
+                    overlay_path=policy_path,
+                    container_base=container_run_dir)
             except ReconftwCompilerError as exc:
                 print(f"[-] RECONFTW BLOCKED: {exc}", file=sys.stderr)
                 return int(exc.code), bundle, session
+            if bundle.run_dir != bundle_out:
+                # Fail-closed: the exec argv below is derived from
+                # container_run_dir — a compiler that landed anywhere else
+                # would point reconftw.sh at files that do not exist inside
+                # the container.
+                raise EnclaveError(
+                    f"reconftw bundle compiled at {bundle.run_dir} but the "
+                    f"exec paths expect {bundle_out} — refusing to run "
+                    "(fail-closed path mismatch)")
             # The (deliberately non-root) container UID must be able to
             # read the compiled bundle: align ownership with runner-home.
             runner_uid, _, runner_gid = session.runner_user.partition(":")
@@ -909,22 +938,27 @@ class EnclaveOrchestrator:
                       f"(mode -{bundle.mode}, modules off: "
                       f"{','.join(bundle.disabled_modules) or 'none'})")
             # Host-side bundle path -> in-container path under the runner
-            # data mount.
-            rel = bundle.run_dir.relative_to(
-                self.runner_home(session.handle))
-            container_run_dir = f"{self.RECONFTW_CONTAINER_HOME}/{rel}"
-            out_rel = bundle_out / "out"
+            # data mount (mount root == container $RHODAWK_HOME).
             argv = [self.RECONFTW_SHIM,
                     "-d", bundle.target, f"-{bundle.mode}",
                     "-f", f"{container_run_dir}/rhodawk_reconftw.cfg",
                     "-i", f"{container_run_dir}/in_scope.txt",
                     "-x", f"{container_run_dir}/out_of_scope.txt",
-                    "-o", f"{self.RECONFTW_CONTAINER_HOME}/{rel}/out"]
-            del out_rel
+                    "-o", f"{container_run_dir}/out"]
             print(f"[sandbox] running FULL reconFTW inside the enclave "
                   f"(profile=reconftw, mode -{bundle.mode}) ...")
-            rc = self.exec_in_runner(session.handle, argv,
-                                     service="rhodawk-enclave-reconftw")
+            # Live-Docker Fix 2 (v2.2.0): deliver the LOCKED proxychains
+            # conf into the container at its IN-CONTAINER path — the
+            # compiled bundle.env points at host-side paths that do not
+            # exist there. The shim exports it as PROXYCHAINS_CONF_FILE
+            # (proxychains-ng's own lookup) so every proxychains-wrapped
+            # tool chains through Plane 3 Scoped SOCKS5, never an upstream
+            # default conf.
+            rc = self.exec_in_runner(
+                session.handle, argv,
+                extra_env={"RHODAWK_RECONFTW_PROXYCHAINS_CONF":
+                           f"{container_run_dir}/proxychains.conf"},
+                service="rhodawk-enclave-reconftw")
             copied = []
             try:
                 copied = self.sync_runner_outputs(session.handle)
@@ -995,7 +1029,7 @@ class EnclaveOrchestrator:
         """Map runner recon/findings outputs back into $RHODAWK_HOME
         (merge-copy, never deleting host-side data). Returns copied paths."""
         base = self.session_dir(handle)
-        runner_home = base / "runner-home" / ".rhodawk"
+        runner_home = base / "runner-home"
         copied: list = []
         for sub in ("recon", "findings"):
             src_root = runner_home / sub

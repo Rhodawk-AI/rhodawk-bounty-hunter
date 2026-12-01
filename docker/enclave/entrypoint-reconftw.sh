@@ -46,7 +46,32 @@ export NO_PROXY="localhost,127.0.0.1,${PROXY_IP}"
 export no_proxy="${NO_PROXY}"
 export SSL_CERT_FILE="${CA_CERT}" REQUESTS_CA_BUNDLE="${CA_CERT}" CURL_CA_BUNDLE="${CA_CERT}"
 export RHODAWK_PROXY_SOCKS_URL="${SOCKS_URL}"
-export RHODAWK_RECONFTW_PROXYCHAINS="${RHODAWK_RECONFTW_PROXYCHAINS:-}"
+
+# Locked proxychains conf (Live-Docker Fix 2, v2.2.0): the bundle's
+# strict_chain + proxy_dns + socks5 <PEP> :1080 conf arrives via the exec
+# env (run_reconftw passes RHODAWK_RECONFTW_PROXYCHAINS_CONF at the
+# IN-CONTAINER path). proxychains4 honors PROXYCHAINS_CONF_FILE; the
+# Rhodawk-facing name is kept exported too. Fail-closed: when the conf is
+# requested but missing, the SOCKS plane would silently degrade to an
+# upstream default — refuse to run instead.
+if [ -n "${RHODAWK_RECONFTW_PROXYCHAINS_CONF:-}" ]; then
+    if [ ! -f "${RHODAWK_RECONFTW_PROXYCHAINS_CONF}" ]; then
+        echo "[-] reconftw-runner: locked proxychains.conf missing at " \
+             "${RHODAWK_RECONFTW_PROXYCHAINS_CONF} — the bundle is not " \
+             "mounted correctly; refusing to run with a non-Rhodawk " \
+             "proxychains config (fail-closed)" >&2
+        exit 4
+    fi
+    export PROXYCHAINS_CONF_FILE="${RHODAWK_RECONFTW_PROXYCHAINS_CONF}"
+    export RHODAWK_RECONFTW_PROXYCHAINS="${RHODAWK_RECONFTW_PROXYCHAINS_CONF}"
+    echo "[reconftw-runner] proxychains locked to bundle conf " \
+         "${RHODAWK_RECONFTW_PROXYCHAINS_CONF} (strict_chain → " \
+         "socks5 ${PROXY_IP}:${SOCKS_PORT})" >&2
+else
+    # No bundle conf requested (idle keep-alive / manual exec): keep the
+    # legacy knob pass-through so nothing silently changes.
+    export RHODAWK_RECONFTW_PROXYCHAINS="${RHODAWK_RECONFTW_PROXYCHAINS:-}"
+fi
 
 echo "[reconftw-runner] egress locked to 3-plane PEP ${PROXY_IP} " \
      "(http:${HTTP_PORT} dns:${DNS_PORT} socks5:${SOCKS_PORT})" >&2

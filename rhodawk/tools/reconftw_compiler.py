@@ -277,12 +277,24 @@ def compile_bundle(manifest_path, target: str,
                    home: Path | None = None,
                    out_dir: Path | None = None,
                    mode: str = "r",
-                   overlay_path=None) -> ReconftwBundle:
+                   overlay_path=None,
+                   container_base: str | Path | None = None) -> ReconftwBundle:
     """Verify the scope authority + target, then emit the locked bundle.
 
     Raises :class:`ReconftwCompilerError` (code 3) on every fail-closed
     path: missing/tampered manifest, metadata target, out-of-scope target,
-    missing policy overlay."""
+    missing policy overlay.
+
+    ``container_base`` (Live-Docker Fix 2, v2.2.0): when the bundle is
+    compiled FOR a container run, the run dir is bind-mounted at a
+    DIFFERENT absolute path inside the container (the runner data mount
+    root is the container's $RHODAWK_HOME). Pass that in-container run-dir
+    path and the cfg renders bundle-internal references (resolvers,
+    resolvers_trusted) at paths that EXIST in the container; the bundle
+    files themselves still land on the host-side ``out_dir``. Omit it (or
+    pass None) for host-side runs — the cfg then references the host-side
+    paths exactly as before (bytes stay deterministic given the same
+    inputs + container_base)."""
     mode = str(mode or "r").strip().lower()
     if mode not in RECON_MODES + WEB_MODES:
         raise ReconftwCompilerError(
@@ -388,13 +400,23 @@ def compile_bundle(manifest_path, target: str,
     rate_cap = max(1, int(math.floor(max_rps))) if max_rps > 0 else 1
     headers = "; ".join(f"{k}: {v}" for k, v in
                         (manifest.mandatory_headers or {}).items())
+    # Bundle-internal cfg references must resolve WHERE THE CFG IS READ.
+    # For a container run that is the in-container mount path
+    # (container_base); for a host-side run the host path (unchanged).
+    container_base = str(container_base or "").rstrip("/")
+    if container_base:
+        resolvers_ref = f"{container_base}/resolvers.txt"
+        resolvers_trusted_ref = f"{container_base}/resolvers_trusted.txt"
+    else:
+        resolvers_ref = str(files["resolvers.txt"])
+        resolvers_trusted_ref = str(files["resolvers_trusted.txt"])
     bundle_meta = {
         "manifest_sha256": manifest.manifest_sha256,
         "target": raw_target,
         "mode": mode,
         "proxy_url": f"http://{pep_ip}:{http_port}/",
-        "resolvers_path": str(files["resolvers.txt"]),
-        "resolvers_trusted_path": str(files["resolvers_trusted.txt"]),
+        "resolvers_path": resolvers_ref,
+        "resolvers_trusted_path": resolvers_trusted_ref,
         "rates": {key: rate_cap for key in _RATE_KEYS},
         "nmap_opts": f"-sT -Pn --proxies socks5://{pep_ip}:{socks_port}",
         "mandatory_headers": headers,
@@ -466,6 +488,10 @@ def main(argv=None) -> int:
     parser.add_argument("--policy", default="",
                         help="Optional ProxyPolicyOverlay JSON (validated "
                              "strictly)")
+    parser.add_argument("--container-base", default="",
+                        help="In-container run-dir path (container runs "
+                             "only): cfg bundle-internal paths render under "
+                             "it; default keeps host-side paths")
     parser.add_argument("--print", action="store_true", dest="print_json",
                         help="Print the bundle summary as JSON")
     args = parser.parse_args(argv)
@@ -476,7 +502,8 @@ def main(argv=None) -> int:
             socks_port=args.socks_port,
             home=Path(args.home) if args.home else None,
             out_dir=Path(args.out_dir) if args.out_dir else None,
-            mode=args.mode, overlay_path=args.policy or None)
+            mode=args.mode, overlay_path=args.policy or None,
+            container_base=args.container_base or None)
     except ReconftwCompilerError as exc:
         print(f"[-] reconftw compile BLOCKED: {exc}", file=sys.stderr)
         return exc.code

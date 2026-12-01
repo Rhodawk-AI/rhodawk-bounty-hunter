@@ -20,10 +20,15 @@
 #      immediately when reconftw.sh is missing;
 #   2. mirrors every Go tool binary onto /usr/local/bin (never reachable
 #      through /root by a non-root UID);
-#   3. grants a+rX (read+traverse, never write) on the checkout, tool and
-#      wordlist trees, plus traverse-only (g+x,o+x) on /root, so UID 10002
-#      never hits "Permission denied" — with a build-time run-as-10002
-#      verification of the exact shim preconditions.
+#   3. grants a+rX (read+traverse, never write) on the tool and wordlist
+#      trees plus traverse-only (g+x,o+x) on /root, and CHOWNS THE
+#      CHECKOUT ITSELF to the runner UID — reconftw.sh writes its own
+#      state (reconftw.db, logs/, per-run dirs) in its startdir even when
+#      -o redirects outputs, so a read-only checkout dies with
+#      "Permission denied" on the first runtime action (Live-Docker
+#      Fix 3, v2.2.0) — with a build-time run-as-10002 verification of
+#      the exact shim preconditions (executable reconftw.sh + WRITABLE
+#      checkout + readable shim).
 ARG RECONFTW_IMAGE=six2dez/reconftw:main
 FROM ${RECONFTW_IMAGE}
 
@@ -73,9 +78,13 @@ RUN set -eux; \
 # keeps ~/Tools + wordlists under /root. UID 10002 can neither traverse
 # /root nor read root-owned tool trees: mirror the binaries onto
 # /usr/local/bin and grant a+rX (read+traverse, NEVER write) on the tool /
-# wordlist / checkout trees. /root itself gets traverse-only (g+x,o+x —
-# NOT readable-listable). Best-effort per path: an upstream image that
-# ships a different layout still builds.
+# wordlist trees. /root itself gets traverse-only (g+x,o+x — NOT
+# readable-listable). The CHECKOUT ITSELF is chowned to the runner UID
+# (Live-Docker Fix 3, v2.2.0): reconftw.sh writes reconftw.db, logs/ and
+# per-run state in its startdir even when -o redirects outputs — a
+# read-only checkout made every run die with "Permission denied".
+# Best-effort per path: an upstream image that ships a different layout
+# still builds.
 RUN set -eux; \
     GOPATH_BIN=""; \
     if command -v go >/dev/null 2>&1; then \
@@ -98,6 +107,8 @@ RUN set -eux; \
     done; \
     RTW_REAL="$(readlink -f "${RECONFTW_HOME}")"; \
     chmod -R a+rX "${RTW_REAL}" 2>/dev/null || true; \
+    chown -R "${RECONFTW_UID}:${RECONFTW_UID}" "${RTW_REAL}" \
+        2>/dev/null || true; \
     chmod g+x,o+x /root 2>/dev/null || true
 
 # ── 3. Non-root runner identity (matches the rhodawk-runner UID contract) ──
@@ -115,16 +126,21 @@ RUN chmod 0755 /usr/local/bin/rhodawk-reconftw-entrypoint.sh
 
 # ── 4. Build-time verification: run the shim's PRECONDITIONS as UID 10002 ──
 # The exact checks entrypoint-reconftw.sh performs — reconftw.sh reachable
-# AND executable by the runner, the shim itself readable — must hold BEFORE
-# the image is tagged. setpriv ships with util-linux (present on the
-# Debian/Ubuntu bases reconFTW uses); when a base image lacks it, the
-# root-layer chmods above remain the guarantee.
+# AND executable by the runner, the shim itself readable — plus the
+# Live-Docker Fix 3 writability contract (reconftw.sh writes reconftw.db /
+# logs in its startdir) must hold BEFORE the image is tagged. setpriv
+# ships with util-linux (present on the Debian/Ubuntu bases reconFTW
+# uses); when a base image lacks it, the root-layer chmods/chowns above
+# remain the guarantee.
 RUN set -eux; \
     RTW_REAL="$(readlink -f "${RECONFTW_HOME}")"; \
     if command -v setpriv >/dev/null 2>&1; then \
         setpriv --reuid="${RECONFTW_UID}" --regid="${RECONFTW_UID}" \
                 --clear-groups \
             /bin/sh -c "test -x '${RTW_REAL}/reconftw.sh'"; \
+        setpriv --reuid="${RECONFTW_UID}" --regid="${RECONFTW_UID}" \
+                --clear-groups \
+            /bin/sh -c "test -w '${RTW_REAL}'"; \
         setpriv --reuid="${RECONFTW_UID}" --regid="${RECONFTW_UID}" \
                 --clear-groups \
             /bin/sh -c "test -r /usr/local/bin/rhodawk-reconftw-entrypoint.sh"; \
