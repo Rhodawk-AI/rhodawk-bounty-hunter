@@ -399,6 +399,30 @@ def _host_key(target: str) -> str:
     return s or "unknown"
 
 
+def _is_ip_literal(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+        return True
+    except ValueError:
+        return False
+
+
+def _build_scope_checker(domains, excluded):
+    """Local ScopeChecker builder for the fuse-rtw CLI (lazy import keeps
+    the module import-standalone; tools/scope_checker is the ONE canonical
+    parser — no duplicated matching logic)."""
+    try:
+        from tools.scope_checker import ScopeChecker
+    except ImportError:
+        try:
+            from scope_checker import ScopeChecker
+        except ImportError:
+            return None
+    return ScopeChecker(domains=[str(d) for d in (domains or []) if str(d).strip()],
+                        excluded_domains=[str(e) for e in (excluded or [])
+                                          if str(e).strip()])
+
+
 def record_fusion_status(target: str, status: str, reason: str = "") -> None:
     """Write (or clear) the FUSION row of rtw_manifest.json — the same manifest
     the rtw_adapter uses, so tool_health in recon_truth.json and the
@@ -920,6 +944,525 @@ def format_delta_line(delta: dict) -> str:
             f"+{len(delta.get('new_open_ports', []))} open ports")
 
 
+# ── reconFTW full-tree ingestion (v2.2.0, Component 3) ───────────────────────
+
+# reconFTW's output tree (relative to the run output dir) that the fusion
+# ingests. Files absent from a given run are simply skipped (best-effort,
+# never raises).
+_RTW_FILE_MAP: Dict[str, Tuple[str, ...]] = {
+    "subdomains": ("subdomains/subdomains.txt",
+                   "subdomains/subdomains_takeover.txt",
+                   "subdomains/cloud_assets.txt"),
+    "ips": ("hosts/ips.txt",),
+    "ports_active": ("hosts/portscan_active.txt",),
+    "ports_passive": ("hosts/portscan_passive.txt",),
+    "cdn_providers": ("hosts/cdn_providers.txt",),
+    "waf": ("hosts/waf_checking.txt",),
+    "vhosts": ("hosts/vhosts.txt",),
+    "favirecon": ("hosts/favirecon*.txt",),
+    "webs": ("webs/webs.txt", "webs/webs_uncommon_ports.txt"),
+    "urls": ("webs/url_extract.txt",),
+    "js_livelinks": ("webs/js_livelinks.txt",),
+    "js_endpoints": ("webs/js_endpoints.txt",),
+    "js_secrets": ("webs/js_secrets.txt",),
+    "fuzzing": ("webs/fuzzing_full.txt",),
+    "gf": ("webs/gf_*.txt",),
+    "osint_emails": ("osint/emails.txt", "osint/emails*.txt"),
+    "osint_meta": ("osint/metadata.txt", "osint/metainfo.txt",
+                   "osint/dorks.txt"),
+    "vulns_nuclei": ("vulns/nuclei_*.json",),
+    "vulns_txt": ("vulns/xss.txt", "vulns/sqli.txt", "vulns/cors.txt",
+                  "vulns/ssrf.txt", "vulns/lfi.txt", "vulns/redirect.txt",
+                  "vulns/4xxbypass.txt"),
+    "httpx_probed": ("http/httpx_probed.txt", "webs/webs_run.txt"),
+}
+
+# Quarantine file (defense in depth): every out-of-scope record found in
+# the reconFTW tree lands here ("<relpath>\t<line>"), never into the truth.
+RTW_QUARANTINE_REL = "scope/rtw_dropped_oos.txt"
+
+# Secret-shaped strings scrubbed from osint/js_secrets content before any
+# persistence (best-effort defense: reconFTW osint/js secrets must not
+# re-enter the truth verbatim).
+_SECRET_SHAPE_RES = (
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),  # JWT
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"(?i)\b(authorization:\s*\S+|cookie:\s*\S+)"),
+)
+_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@"
+                       r"([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+
+
+def redact_osint_text(text: str) -> str:
+    """Best-effort redaction for osint/js-secrets content: email local
+    parts are masked (j***@domain) and secret-shaped strings are replaced
+    with [REDACTED]. Never raises."""
+    out = str(text or "")
+    out = _EMAIL_RE.sub(lambda m: f"{m.group(1)}***@{m.group(2)}", out)
+    for pattern in _SECRET_SHAPE_RES:
+        out = pattern.sub("[REDACTED]", out)
+    return out
+
+
+def _rtw_glob(rtw_out_dir: Path, rel_pattern: str) -> List[Path]:
+    try:
+        return sorted(rtw_out_dir.glob(rel_pattern))
+    except OSError:
+        return []
+
+
+def _check_scope_line(value: str, checker) -> tuple:
+    """(in_scope, host) for a raw line. ``checker=None`` trusts the
+    engine-side enforcement (legacy native path)."""
+    host = _strip_host(value.split()[0] if value.split() else "")
+    if checker is None:
+        return (True, host)
+    try:
+        probe = value if "://" in value else f"https://{host}/"
+        return (bool(checker.explain(probe).get("in_scope")), host)
+    except Exception:
+        return (False, host)          # fail closed on unparseable records
+
+
+def ingest_reconftw_dir(rtw_out_dir, scope_checker=None) -> dict:
+    """Parse reconFTW's full output tree into fusion-ready records.
+
+    Defense in depth: EVERY host/URL record is re-checked against
+    ``scope_checker`` (ScopeChecker) BEFORE it can reach the truth —
+    out-of-scope records are QUARANTINED (returned in ``quarantined``).
+    Osint/js-secret text is redacted before persistence. Returns a dict:
+      subdomains, hosts, ports, urls, js_endpoints, js_secrets, vulns,
+      osint, cdn_providers, waf, quarantined, stats.
+    """
+    rtw_out_dir = Path(rtw_out_dir)
+    out: Dict[str, list] = {k: [] for k in
+                            ("subdomains", "hosts", "ports", "urls",
+                             "js_endpoints", "js_secrets", "vulns",
+                             "osint", "cdn_providers", "waf",
+                             "quarantined")}
+    host_evidence: Dict[str, dict] = {}
+    stats = {"files_seen": 0, "lines_in": 0, "lines_kept": 0,
+             "lines_quarantined": 0, "scope_checker": bool(scope_checker)}
+
+    def _host_row(host: str) -> dict:
+        host = _strip_host(host)
+        return host_evidence.setdefault(host, {
+            "host": host, "ips": set(), "status_code": None, "title": "",
+            "tech": [], "providers": set(), "sources": set()})
+
+    def _record(rel: str, value: str) -> tuple:
+        """Scope-gate one HOST/URL record. Returns ``(ok, host)``; a
+        quarantined record NEVER reaches the truth and is written
+        REDACTED to the quarantine receipt (a leaked secret must not be
+        re-persisted by the quarantine path itself)."""
+        stats["lines_in"] += 1
+        ok, host = _check_scope_line(value, scope_checker)
+        if not ok:
+            stats["lines_quarantined"] += 1
+            out["quarantined"].append(
+                {"source": rel, "value": redact_osint_text(value[:200])})
+            return (False, host)
+        stats["lines_kept"] += 1
+        if host:
+            _host_row(host)["sources"].add(rel)
+        return (True, host)
+
+    def _content(rel: str, value: str) -> None:
+        """Non-target content (JS paths, secret findings, osint lines):
+        never scope-checked (paths/emails are not hosts) and always
+        redacted before persistence."""
+        stats["lines_in"] += 1
+        stats["lines_kept"] += 1
+
+    for group, rels in _RTW_FILE_MAP.items():
+        for rel in rels:
+            paths = _rtw_glob(rtw_out_dir, rel)
+            for path in paths:
+                rel_label = f"rtw/{path.relative_to(rtw_out_dir)}"
+                stats["files_seen"] += 1
+                if group == "subdomains":
+                    for line in _read_lines(path):
+                        host = _strip_host(line.split()[0] if line.split() else "")
+                        if not host or host.startswith("#"):
+                            continue
+                        ok, _ = _record(rel_label, host)
+                        if ok:
+                            out["subdomains"].append(host)
+                elif group in ("ips",):
+                    for line in _read_lines(path):
+                        parts = line.split()
+                        if not parts:
+                            continue
+                        host = _strip_host(parts[0])
+                        ip = parts[1] if len(parts) > 1 else parts[0]
+                        if host and not _is_ip_literal(host):
+                            ok, _ = _record(rel_label, host)
+                            if ok:
+                                _host_row(host)["ips"].add(ip)
+                        elif _is_ip_literal(ip):
+                            # Bare-IP resolution artifact (no host side):
+                            # no scope semantics at fusion layer — the PEP
+                            # still gates any probe against it.
+                            _host_row(ip)["ips"].add(ip)
+                elif group in ("ports_active", "ports_passive"):
+                    for line in _read_lines(path):
+                        rows = parse_nmap_greppable([line])
+                        if rows:
+                            for row in rows:
+                                ok, _ = _record(rel_label, row["host"])
+                                if ok:
+                                    out["ports"].append(row)
+                            continue
+                        # reconFTW compact form: host:port/proto or host port
+                        for token in line.split():
+                            m = re.match(r"^(\S+?)[:/](\d+)(?:/(\w+))?$",
+                                         token)
+                            if m and m.group(2).isdigit():
+                                host = _strip_host(m.group(1))
+                                ok, _ = _record(rel_label, host)
+                                if ok:
+                                    out["ports"].append({
+                                        "host": host,
+                                        "port": int(m.group(2)),
+                                        "protocol": m.group(3) or "tcp",
+                                        "service": ""})
+                elif group == "cdn_providers":
+                    for line in _read_lines(path):
+                        parts = re.split(r"[\t: ]+", line.strip(), maxsplit=1)
+                        if not parts or not parts[0].strip():
+                            continue
+                        host = _strip_host(parts[0])
+                        provider = parts[1].strip() if len(parts) > 1 \
+                            else line.strip()
+                        ok, _ = _record(rel_label, host)
+                        if ok:
+                            _host_row(host)["providers"].add(provider)
+                            out["cdn_providers"].append(
+                                {"host": host, "provider": provider})
+                elif group == "waf":
+                    for line in _read_lines(path):
+                        _content(rel_label, line)
+                        out["waf"].append(line[:200])
+                elif group == "vhosts":
+                    for line in _read_lines(path):
+                        host = _strip_host(line.split()[0] if line.split() else "")
+                        if not host or host.startswith("#"):
+                            continue
+                        ok, _ = _record(rel_label, host)
+                        if ok:
+                            out["subdomains"].append(host)
+                elif group in ("webs", "js_livelinks", "favirecon",
+                               "httpx_probed"):
+                    for line in _read_lines(path):
+                        rec = parse_httpx_line(line)
+                        url = rec["url"] if rec else (
+                            line.split()[0] if line.split() else "")
+                        if not url or url.startswith("#"):
+                            continue
+                        ok, host = _record(rel_label, url)
+                        if not ok or not host:
+                            continue
+                        row = _host_row(host)
+                        if rec and row["status_code"] is None:
+                            row.update(status_code=rec["status_code"],
+                                       title=rec["title"], tech=rec["tech"],
+                                       content_length=rec.get("content_length"))
+                elif group in ("urls", "fuzzing", "gf"):
+                    for line in _read_lines(path):
+                        url = line.split()[0] if line.split() else ""
+                        if "://" not in url or url.startswith("#"):
+                            continue
+                        ok, _ = _record(rel_label, url)
+                        if ok:
+                            out["urls"].append(url)
+                elif group == "js_endpoints":
+                    for line in _read_lines(path):
+                        if not line or line.startswith("#"):
+                            continue
+                        _content(rel_label, line)
+                        out["js_endpoints"].append(line[:200])
+                elif group == "js_secrets":
+                    for line in _read_lines(path):
+                        if not line or line.startswith("#"):
+                            continue
+                        _content(rel_label, line)
+                        out["js_secrets"].append(redact_osint_text(line)[:200])
+                elif group == "osint_emails":
+                    for line in _read_lines(path):
+                        if not line or line.startswith("#"):
+                            continue
+                        _content(rel_label, line)
+                        out["osint"].append({"kind": "email",
+                                             "value": redact_osint_text(line)})
+                elif group == "osint_meta":
+                    for line in _read_lines(path):
+                        if not line or line.startswith("#"):
+                            continue
+                        _content(rel_label, line)
+                        out["osint"].append({"kind": "metadata",
+                                             "value": redact_osint_text(line)[:200]})
+                elif group == "vulns_nuclei":
+                    for line in _read_lines(path):
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            payload = json.loads(line)
+                        except ValueError:
+                            payload = None
+                        if isinstance(payload, dict):
+                            host = _strip_host(str(payload.get("host")
+                                                   or payload.get("url")
+                                                   or ""))
+                            ok, _ = _record(rel_label, host) if host \
+                                else (True, "")
+                            if ok:
+                                out["vulns"].append({
+                                    "host": host,
+                                    "type": str(payload.get("name")
+                                                or payload.get("template-id")
+                                                or "")[:120],
+                                    "severity": str(payload.get("severity")
+                                                    or "")[:20],
+                                    "source": rel_label,
+                                })
+                        else:   # plain-text nuclei line
+                            host = _strip_host(line.split()[0] if line.split() else "")
+                            ok, _ = _record(rel_label, host) if host \
+                                else (True, "")
+                            if ok:
+                                out["vulns"].append({"host": host,
+                                                     "type": line[:120],
+                                                     "severity": "",
+                                                     "source": rel_label})
+                elif group == "vulns_txt":
+                    for line in _read_lines(path):
+                        host = _strip_host(line.split()[0] if line.split() else "")
+                        ok, _ = _record(rel_label, host or line)
+                        if ok:
+                            out["vulns"].append({"host": host,
+                                                 "type": Path(path).stem.upper(),
+                                                 "severity": "",
+                                                 "source": rel_label})
+
+    # Host records: classification + dedupe-ready rows.
+    providers_by_host: Dict[str, set] = {}
+    for row in out["cdn_providers"]:
+        providers_by_host.setdefault(row["host"], set()).add(row["provider"])
+    hosts = []
+    for host in sorted(host_evidence):
+        rec = host_evidence[host]
+        provider_text = ",".join(sorted(rec["providers"]
+                                        | providers_by_host.get(host, set())))
+        asset_class, provider = classify_host(
+            host, "", " ".join(sorted(rec["sources"])) + " " + provider_text)
+        hosts.append({
+            "host": host,
+            "ips": sorted(rec["ips"]),
+            "asset_class": asset_class,
+            "cdn_provider": provider or provider_text,
+            "status_code": rec["status_code"],
+            "title": rec["title"],
+            "content_length": rec.get("content_length"),
+            "tech": rec["tech"],
+            "sources": sorted(rec["sources"]),
+        })
+    out["hosts"] = hosts
+    out["subdomains"] = sorted(set(out["subdomains"]))
+    out["urls"] = sorted(set(out["urls"]))
+    out["js_endpoints"] = sorted(set(out["js_endpoints"]))
+    out["ports"] = dedupe_ports(out["ports"])
+    out["stats"] = stats
+    return out
+
+
+def dedupe_ports(ports: List[dict]) -> List[dict]:
+    seen: Set[Tuple] = set()
+    out: List[dict] = []
+    for row in ports:
+        key = (row.get("host") or "", row.get("port"),
+               row.get("protocol", "tcp"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(row)
+    out.sort(key=lambda r: (r.get("host") or "", r.get("port") or 0))
+    return out
+
+
+def fuse_reconftw_outputs(rtw_out_dir, target: str, scope_checker=None,
+                          scope_domains=None, scope_excluded=None,
+                          home=None, quiet: bool = False) -> Tuple[dict, dict]:
+    """Ingest a FULL reconFTW tree and emit canonical recon_truth.json +
+    delta.json under ``$RHODAWK_HOME/recon/<target>/`` (mirror copy
+    included) so brain.py and the MCP tools serve the full 80-tool data.
+
+    Quarantined out-of-scope records are written to
+    ``<target>/scope/rtw_dropped_oos.txt`` next to the truth. Hosts with
+    live-probe evidence cluster via the shared SimHash64 logic."""
+    rtw_out_dir = Path(rtw_out_dir)
+    ingested = ingest_reconftw_dir(rtw_out_dir, scope_checker)
+    target_key = _host_key(target)
+    base = (Path(home).expanduser() if home is not None else data_home()) \
+        / "recon" / target_key
+    base.mkdir(parents=True, exist_ok=True)
+
+    # Quarantine receipt (the fused dir is the audit trail).
+    quarantine_rows = [f"{q['source']}\t{q['value']}"
+                       for q in ingested["quarantined"]]
+    scope_dir = base / "scope"
+    scope_dir.mkdir(parents=True, exist_ok=True)
+    (scope_dir / "rtw_dropped_oos.txt").write_text(
+        "".join(f"{row}\n" for row in quarantine_rows), encoding="utf-8")
+
+    # httpx bridge: MCP rhodawk_inspect_endpoint_slice reads
+    # live/httpx_full.txt — mirror the parsed live-probe lines so the full
+    # reconFTW tree is served by the SAME consumers as native runs.
+    live_dir = base / "live"
+    live_dir.mkdir(parents=True, exist_ok=True)
+    httpx_rows: List[str] = []
+    for rel in _RTW_FILE_MAP["httpx_probed"]:
+        for path in _rtw_glob(rtw_out_dir, rel):
+            httpx_rows.extend(_read_lines(path))
+    (live_dir / "httpx_full.txt").write_text(
+        "".join(f"{ln}\n" for ln in httpx_rows), encoding="utf-8")
+
+    # Truth-shaped document (same schema consumers already parse).
+    hosts = []
+    for rec in ingested["hosts"]:
+        hosts.append({
+            "host": rec["host"],
+            "ips": rec["ips"],
+            "asset_class": rec["asset_class"],
+            "cdn_provider": rec["cdn_provider"],
+            "status_code": rec["status_code"],
+            "title": rec["title"],
+            "content_length": rec.get("content_length"),
+            "tech": rec["tech"],
+            "simhash": None,
+            "cluster_id": "",
+            "is_cluster_rep": False,
+            "discovered_by": rec["sources"],
+        })
+    for rec in hosts:
+        if rec["status_code"] is not None or rec["title"] or rec["tech"]:
+            rec["simhash"] = simhash64(host_features(
+                rec["status_code"], rec["title"], rec["tech"],
+                rec.get("content_length")))
+    cluster_hosts(hosts)
+    for rec in hosts:
+        rec["simhash"] = (f"{rec['simhash']:016x}"
+                          if isinstance(rec["simhash"], int) else rec["simhash"])
+
+    urls: Dict[Tuple, dict] = {}
+    for url in ingested["urls"]:
+        canon = canonical_url(url)
+        if "://" not in canon:
+            continue
+        sig = param_signature(canon)
+        row = urls.setdefault(sig, {"url": canon, "discovered_by": set()})
+        row["discovered_by"].add("rtw/webs")
+    url_rows = [{"url": row["url"], "discovered_by": sorted(row["discovered_by"])}
+                for row in urls.values()]
+    url_rows.sort(key=lambda r: r["url"])
+
+    js_rows = [{"endpoint": ep, "discovered_by": ["rtw/js_endpoints"]}
+               for ep in ingested["js_endpoints"]]
+    port_rows = [{"host": p["host"], "port": p["port"],
+                  "protocol": p.get("protocol", "tcp"),
+                  "service": p.get("service", ""),
+                  "discovered_by": ["rtw/portscan"]}
+                 for p in ingested["ports"]]
+
+    counts = {
+        "subdomains": len(ingested["subdomains"]),
+        "live_hosts": len(hosts),
+        "unique_host_clusters": len({h["cluster_id"] for h in hosts
+                                     if h["cluster_id"]}),
+        "origin_ips": len({ip for h in hosts
+                           if h["asset_class"] == CLASS_ORIGIN
+                           for ip in h["ips"] if ip}),
+        "cdn_edges": sum(1 for h in hosts
+                         if h["asset_class"] == CLASS_CDN_EDGE),
+        "open_ports": len(port_rows),
+        "unique_urls": len(url_rows),
+        "js_endpoints": len(js_rows),
+        "scope_dropped": len(quarantine_rows),
+        "vulns": len(ingested["vulns"]),
+        "osint_records": len(ingested["osint"]),
+        "js_secrets_redacted": len(ingested["js_secrets"]),
+    }
+    truth = {
+        "schema_version": SCHEMA_VERSION,
+        "target": target_key,
+        "generated_at": datetime.now(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"),
+        "scope_patterns": {"domains": list(scope_domains or []),
+                           "excluded": list(scope_excluded or [])},
+        "status": STATUS_OK,
+        "engine": "reconftw",
+        "input_integrity": {},
+        "counts": counts,
+        "tool_health": [],
+        "subdomains": ingested["subdomains"],
+        "hosts": hosts,
+        "urls": url_rows,
+        "js_endpoints": js_rows,
+        "ports": port_rows,
+        "open_ports": port_rows,           # MCP prioritized_surface alias
+        "unattributed_ports": [],
+        "vulns": ingested["vulns"],
+        "osint": ingested["osint"],
+        "js_secrets": ingested["js_secrets"],
+        "waf": ingested["waf"],
+        "cdn_providers": ingested["cdn_providers"],
+        "scope_dropped": quarantine_rows,
+    }
+
+    # Delta vs the previous truth (same contract as native fuse()).
+    previous = None
+    truth_path = base / "recon_truth.json"
+    try:
+        previous = json.loads(truth_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        previous = None
+    if isinstance(previous, dict) and previous.get("schema_version"):
+        try:
+            (base / "recon_truth.prev.json").write_text(
+                json.dumps(previous, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8")
+        except OSError:
+            pass
+    else:
+        previous = None
+    truth_path.write_text(json.dumps(truth, indent=2, sort_keys=True) + "\n",
+                          encoding="utf-8")
+    if previous is not None:
+        delta = compute_delta(previous, truth)
+        delta["is_initial_baseline"] = False
+        # net-new hosts surface in MCP prioritized_surface scoring
+        truth["new_subdomains"] = delta.get("new_subdomains", [])
+        truth_path.write_text(json.dumps(truth, indent=2, sort_keys=True)
+                              + "\n", encoding="utf-8")
+    else:
+        delta = {"has_previous_run": False, "is_initial_baseline": True,
+                 "new_subdomains": [], "removed_subdomains": [],
+                 "status_code_flips": [], "new_js_endpoints": [],
+                 "new_open_ports": []}
+    (base / "delta.json").write_text(json.dumps(delta, indent=2,
+                                                sort_keys=True) + "\n",
+                                     encoding="utf-8")
+    if not quiet:
+        print(f"[+] reconFTW fusion -> {truth_path} "
+              f"(hosts={counts['live_hosts']}, urls={counts['unique_urls']}, "
+              f"ports={counts['open_ports']}, vulns={counts['vulns']}, "
+              f"quarantined_oos={counts['scope_dropped']})")
+    return truth, delta
+
+
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -957,6 +1500,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                                   "(used by the recon_engine.sh Recon Summary)")
     p_delta.add_argument("--recon-dir", required=True)
 
+    p_rtw = sub.add_parser(
+        "fuse-rtw",
+        help="ingest a FULL reconFTW output tree -> canonical recon_truth.json "
+             "+ delta.json (OOS records quarantined via ScopeChecker)")
+    p_rtw.add_argument("--rtw-out-dir", required=True,
+                       help="reconFTW run output directory")
+    p_rtw.add_argument("--target", required=True)
+    p_rtw.add_argument("--scope-domain", action="append", default=[])
+    p_rtw.add_argument("--scope-exclude", action="append", default=[])
+    p_rtw.add_argument("--home", default="",
+                       help="RHODAWK_HOME override (default $RHODAWK_HOME)")
+    p_rtw.add_argument("--no-scope-check", action="store_true",
+                       help="trust the engine-side enforcement only (local "
+                            "lab runs); the fusion still redacts secrets")
+    p_rtw.add_argument("--quiet", action="store_true")
+
     args = parser.parse_args(argv)
     if args.cmd == "classify":
         counts = classify_recon_dir(Path(args.recon_dir), limit=args.limit)
@@ -978,6 +1537,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
         if delta.get("has_previous_run"):
             print(format_delta_line(delta))
+        return 0
+
+    if args.cmd == "fuse-rtw":
+        checker = None
+        if not args.no_scope_check:
+            checker = _build_scope_checker(args.scope_domain,
+                                           args.scope_exclude)
+        fuse_reconftw_outputs(
+            Path(args.rtw_out_dir), args.target, scope_checker=checker,
+            scope_domains=args.scope_domain,
+            scope_excluded=args.scope_exclude,
+            home=Path(args.home) if args.home else None,
+            quiet=args.quiet)
         return 0
 
     truth, delta = fuse(Path(args.recon_dir), args.target,

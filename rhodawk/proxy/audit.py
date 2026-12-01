@@ -15,6 +15,16 @@ reset or continue a poisoned ledger).
 Durability: writes are guarded by a threading.Lock, flushed, and
 ``os.fsync``-ed when ``fsync=True``. The ledger file is created ``0600``
 inside a ``0700`` directory under ``$RHODAWK_HOME/proxy/<handle>/audit/``.
+
+Multi-plane ledger (v2.2.0): every entry carries a ``plane`` field
+(``"http"`` Plane 1, ``"dns"`` Plane 2, ``"l4"`` Plane 3) and an optional
+``action`` code (e.g. ``DNS_BLOCK`` / ``L4_ALLOW``). The SHA-256 chain
+spans ALL planes. Since the mitmdump process (Plane 1) and the asyncio
+DNS/SOCKS5 supervisor process (Planes 2+3) append to the SAME ledger
+concurrently, each append takes an exclusive ``fcntl.flock`` spanning the
+tail re-read + write: the writer re-reads the file tail under the lock and
+adopts whatever another process appended, so the hash chain NEVER forks or
+corrupts under concurrent multi-process writes.
 """
 
 from __future__ import annotations
@@ -28,9 +38,17 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+try:  # POSIX: cross-process ledger safety (Linux/macOS/Docker PEP)
+    import fcntl
+    _FCNTL_OK = True
+except ImportError:  # pragma: no cover — non-POSIX fallback (single-process)
+    fcntl = None
+    _FCNTL_OK = False
+
 __all__ = [
     "AUDIT_GENESIS_HASH",
     "AUDIT_DECISIONS",
+    "AUDIT_PLANES",
     "AUDIT_PATH_MAX",
     "AuditChainWriter",
     "AuditChainTamperedError",
@@ -42,6 +60,9 @@ __all__ = [
 AUDIT_GENESIS_HASH = "0" * 64
 AUDIT_DECISIONS = ("BOOT", "ALLOW", "BLOCK", "BLOCK_REDIRECT",
                    "RATE_LIMITED", "SHUTDOWN")
+# v2.2.0 unified 3-plane ledger. An entry WITHOUT a plane field (pre-2.2.0
+# chains) is treated as plane="http" — 100% backward compatible.
+AUDIT_PLANES = ("http", "dns", "l4")
 AUDIT_PATH_MAX = 512   # request paths are truncated to this many chars
 
 
@@ -121,6 +142,12 @@ def verify_audit_chain(path) -> AuditVerificationResult:
             return AuditVerificationResult(
                 False, total, counts, tip, manifests,
                 f"line {line_no}: entry is not a JSON object", line_no)
+        plane = str(entry.get("plane") or "http")
+        if plane not in AUDIT_PLANES:
+            return AuditVerificationResult(
+                False, total, counts, tip, manifests,
+                f"line {line_no}: unknown plane {plane!r} "
+                f"(expected one of {AUDIT_PLANES})", line_no)
         seq = entry.get("seq")
         if seq != expected_seq:
             return AuditVerificationResult(
@@ -155,7 +182,17 @@ def verify_audit_chain(path) -> AuditVerificationResult:
 
 
 class AuditChainWriter:
-    """Append-only, thread-safe, fsync-durable hash-chain writer."""
+    """Append-only, thread-safe AND cross-process-safe, fsync-durable
+    hash-chain writer.
+
+    Cross-process safety (v2.2.0): when the ``flock`` module is available,
+    every append takes an exclusive ``fcntl.flock`` spanning the tail
+    re-read + write. The writer re-reads the file tail under the lock and
+    adopts whatever ANOTHER process (e.g. the mitmdump Plane-1 child while
+    the supervisor owns Planes 2+3) appended since its last write, so the
+    SHA-256 hash chain never forks under concurrent multi-plane writes.
+    Without ``fcntl`` (non-POSIX) it degrades to the historical
+    single-writer thread lock."""
 
     def __init__(self, path, manifest_sha256: str = "",
                  program_handle: str = "", fsync: bool = True):
@@ -166,6 +203,7 @@ class AuditChainWriter:
         self._lock = threading.Lock()
         self._seq = 0
         self._prev_hash = AUDIT_GENESIS_HASH
+        self._tail_size = 0          # last-known ledger byte size
 
         parent = self.path.parent
         parent.mkdir(parents=True, exist_ok=True)
@@ -182,6 +220,7 @@ class AuditChainWriter:
                     f"{result.error} — refusing to append (fail-closed)")
             self._seq = result.total_entries
             self._prev_hash = result.tip_hash
+            self._tail_size = self.path.stat().st_size
 
         # Create 0600 from the start (no world-readable window).
         if not self.path.exists():
@@ -194,7 +233,8 @@ class AuditChainWriter:
     def _entry(self, decision: str, reason: str, client_ip: str = "",
                method: str = "", scheme: str = "", host: str = "",
                port: int | None = None, path: str = "",
-               pinned_ip: str | None = None, extra: dict | None = None) -> dict:
+               pinned_ip: str | None = None, plane: str = "http",
+               action: str = "", extra: dict | None = None) -> dict:
         entry = {
             "seq": self._seq + 1,
             "ts": time.time(),
@@ -209,9 +249,38 @@ class AuditChainWriter:
             "port": int(port) if port is not None else None,
             "path": str(path or "")[:AUDIT_PATH_MAX],
             "pinned_ip": pinned_ip if pinned_ip is None else str(pinned_ip),
+            "plane": str(plane or "http"),
+            "action": str(action or ""),
             "extra": dict(extra or {}),
         }
         return entry
+
+    # ── cross-process tail reconciliation ────────────────────────────────
+
+    def _read_tail_state(self, fh) -> tuple:
+        """Re-read the ledger's last committed entry (seq + curr_hash) while
+        holding the flock, so an append by ANOTHER process is adopted before
+        this write chains onto it. Raises AuditChainTamperedError on a
+        malformed tail (a partially-written last line is corruption — fail
+        closed)."""
+        fh.seek(0)
+        content = fh.read()          # read() (not line iteration) so the
+        last_line = ""               # same handle stays writable afterwards
+        for raw in content.splitlines():
+            if raw.strip():
+                last_line = raw.strip()
+        size = os.fstat(fh.fileno()).st_size
+        if not last_line:
+            return (0, AUDIT_GENESIS_HASH, size)
+        try:
+            entry = json.loads(last_line)
+        except json.JSONDecodeError as exc:
+            raise AuditChainTamperedError(
+                f"audit ledger tail at {self.path} is malformed: {exc} — "
+                "refusing to append (fail-closed)") from exc
+        return (int(entry.get("seq") or 0),
+                str(entry.get("curr_hash") or ""),
+                size)
 
     # ── public API ───────────────────────────────────────────────────────
 
@@ -221,26 +290,50 @@ class AuditChainWriter:
             raise ValueError(
                 f"unknown audit decision {decision!r} — expected one of "
                 f"{AUDIT_DECISIONS}")
+        entry = None
         with self._lock:
-            entry = self._entry(decision, reason, **kwargs)
-            entry["prev_hash"] = self._prev_hash
-            entry["curr_hash"] = compute_entry_hash(entry)
-            line = json.dumps(entry, sort_keys=True, separators=(",", ":"),
-                              ensure_ascii=False)
-            with open(self.path, "a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
-                fh.flush()
-                if self.fsync:
-                    os.fsync(fh.fileno())
+            # "a+": O_APPEND writes always land at EOF; reads allow the
+            # tail reconcile below on the same handle.
+            with open(self.path, "a+", encoding="utf-8") as fh:
+                locked = False
+                if _FCNTL_OK:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                    locked = True
+                try:
+                    size = os.fstat(fh.fileno()).st_size
+                    if size != self._tail_size:
+                        # Another process appended (or the file changed):
+                        # adopt the file's true tip before chaining onto it.
+                        seq, tip_hash, size = self._read_tail_state(fh)
+                        self._seq = seq
+                        self._prev_hash = tip_hash or AUDIT_GENESIS_HASH
+                    entry = self._entry(decision, reason, **kwargs)
+                    entry["prev_hash"] = self._prev_hash
+                    entry["curr_hash"] = compute_entry_hash(entry)
+                    line = json.dumps(entry, sort_keys=True,
+                                      separators=(",", ":"),
+                                      ensure_ascii=False)
+                    fh.write(line + "\n")
+                    fh.flush()
+                    if self.fsync:
+                        os.fsync(fh.fileno())
+                    self._tail_size = os.fstat(fh.fileno()).st_size
+                finally:
+                    if locked:
+                        try:
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                        except OSError:
+                            pass
             self._seq += 1
             self._prev_hash = entry["curr_hash"]
-            return entry
+        return entry
 
-    def boot(self, extra: dict | None = None) -> dict:
-        return self.write("BOOT", "PROXY_BOOT", extra=extra or {})
+    def boot(self, extra: dict | None = None, **kwargs) -> dict:
+        return self.write("BOOT", "PROXY_BOOT", extra=extra or {}, **kwargs)
 
-    def shutdown(self, extra: dict | None = None) -> dict:
-        return self.write("SHUTDOWN", "PROXY_SHUTDOWN", extra=extra or {})
+    def shutdown(self, extra: dict | None = None, **kwargs) -> dict:
+        return self.write("SHUTDOWN", "PROXY_SHUTDOWN", extra=extra or {},
+                          **kwargs)
 
     @property
     def seq(self) -> int:

@@ -1,0 +1,58 @@
+# Dockerfile.reconftw — air-gapped FULL reconFTW runner (v2.2.0).
+#
+# Wraps an upstream reconFTW image with the Rhodawk enclave runner
+# contract: non-root UID, cap_drop ALL (compose), NO direct internet —
+# every byte crosses the 3-plane PEP (HTTP :8080, Scoped DNS :53,
+# Scoped SOCKS5 :1080). The upstream image is 100% parameterizable and
+# contains ZERO hardcoded private registries:
+#   docker build -f docker/enclave/Dockerfile.reconftw \
+#     --build-arg RECONFTW_IMAGE=six2dez/reconftw:main .
+#
+# The thin rhodawk-reconftw-entrypoint.sh shim verifies the proxy env +
+# public CA cert before executing reconftw.sh with the LOCKED compiled
+# config (rhodawk/tools/reconftw_compiler.py bundle).
+ARG RECONFTW_IMAGE=six2dez/reconftw:main
+FROM ${RECONFTW_IMAGE}
+
+ARG RECONFTW_UID=10002
+ARG RECONFTW_GROUP=reconftw-runner
+
+USER root
+
+# proxychains4 (Plane 3 SOCKS5 for non-HTTP tools), python3 (the shim's
+# env self-check), CA certificates. The upstream reconFTW image ships
+# git/bash; the apt layer is tolerant of already-present packages.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        proxychains4 ca-certificates python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Non-root runner identity (matches the rhodawk-runner UID contract).
+RUN (getent group "${RECONFTW_GROUP}" >/dev/null 2>&1 \
+        || groupadd -g "${RECONFTW_UID}" "${RECONFTW_GROUP}") \
+    && (getent passwd "${RECONFTW_UID}" >/dev/null 2>&1 \
+        || useradd -m -u "${RECONFTW_UID}" -g "${RECONFTW_GROUP}" \
+                   -s /bin/bash "${RECONFTW_GROUP}") \
+    && mkdir -p /tmp/rhodawk-reconftw-home/.rhodawk \
+    && chown -R "${RECONFTW_UID}:${RECONFTW_UID}" \
+                /tmp/rhodawk-reconftw-home 2>/dev/null || true
+
+COPY docker/enclave/entrypoint-reconftw.sh /usr/local/bin/rhodawk-reconftw-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/rhodawk-reconftw-entrypoint.sh
+
+# reconFTW upstream layout (overridable): reconftw.sh lives under
+# $RHODAWK_RECONFTW_HOME. The upstream six2dez/reconftw image checks out
+# the toolkit at /opt/reconftw; keep the path in one knob.
+ENV RHODAWK_RECONFTW_HOME=/opt/reconftw \
+    RHODAWK_PROXY_CA_PUB_DIR=/etc/rhodawk/ca \
+    HOME=/tmp/rhodawk-reconftw-home
+
+# OCI image metadata (standardized vendor/author labels).
+LABEL org.opencontainers.image.vendor="RhodawkAI" \
+      org.opencontainers.image.authors="RhodawkAI <no-reply@rhodawkai.com>" \
+      org.opencontainers.image.url="https://rhodawkai.com" \
+      org.opencontainers.image.source="https://github.com/Rhodawk-AI/rhodawk-bounty-hunter"
+
+USER "${RECONFTW_UID}"
+ENTRYPOINT ["/usr/local/bin/rhodawk-reconftw-entrypoint.sh"]
+# Idle keep-alive so `docker compose exec` can enter the runner any time.
+CMD ["sleep", "infinity"]

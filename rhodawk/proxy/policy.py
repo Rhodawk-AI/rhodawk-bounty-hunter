@@ -30,13 +30,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 try:  # package import (repo root / installed package on sys.path)
-    from rhodawk.proxy.config import ProxyConfig, ProxyPolicyOverlay
-    from rhodawk.proxy.dns_guard import DnsGuard
+    from rhodawk.proxy.config import (ProxyConfig, ProxyPolicyOverlay,
+                                      DEFAULT_PASSIVE_INTEL_HOSTS)
+    from rhodawk.proxy.dns_guard import DnsGuard, METADATA_HOSTNAMES
     from rhodawk.tools.scope_checker import ScopeChecker
     from rhodawk.contracts.scope import CompiledScopeManifest
 except ImportError:  # flat layout (pythonpath=rhodawk)
-    from config import ProxyConfig, ProxyPolicyOverlay
-    from dns_guard import DnsGuard
+    from config import ProxyConfig, ProxyPolicyOverlay, \
+        DEFAULT_PASSIVE_INTEL_HOSTS
+    from dns_guard import DnsGuard, METADATA_HOSTNAMES
     from tools.scope_checker import ScopeChecker
     from contracts.scope import CompiledScopeManifest
 
@@ -55,7 +57,11 @@ ALLOWED_SCHEMES = {"http", "https", "ws", "wss"}
 REDIRECT_SCHEMES = {"http", "https"}
 REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 _PASSIVE_READ_METHODS = {"GET", "HEAD", "OPTIONS"}
+# Plane 1b (v2.2.0): passive-intel OSINT APIs are strictly GET/HEAD — even
+# OPTIONS is refused (it is never needed for read-only recon feeds).
+_PASSIVE_INTEL_READ_METHODS = {"GET", "HEAD"}
 _DEFAULT_PORT = {"https": 443, "wss": 443, "http": 80, "ws": 80}
+_L4_WEB_PORTS = (80, 443)
 
 
 def normalize_request_path(raw_path: str) -> str:
@@ -291,6 +297,23 @@ class ProxyPolicyEngine:
         self._buckets: dict = {}
         self._bucket_lock = threading.Lock()
 
+        # ── v2.2.0 3-Plane sets (Plane 1b / 2 / 3) ──────────────────────
+        # Effective passive-intel allowlist: the curated preset (or the
+        # operator's explicit replacement) plus overlay additions. Never
+        # widened by an environment variable — the manifest/overlay only.
+        if self.overlay.allow_passive_intel:
+            preset = (self.overlay.replace_passive_intel_hosts
+                      if self.overlay.replace_passive_intel_hosts is not None
+                      else list(DEFAULT_PASSIVE_INTEL_HOSTS))
+            self.passive_intel_hosts_all: tuple = tuple(
+                dict.fromkeys([*(h.strip().lower() for h in preset if h.strip()),
+                               *self.overlay.passive_intel_hosts]))
+        else:
+            self.passive_intel_hosts_all = ()
+        self.collab_hosts_all: tuple = tuple(
+            dict.fromkeys(self.overlay.collab_hosts))
+        self._cdn_edge_cidrs = _extract_cidrs(self.overlay.cdn_edge_cidrs)
+
     # ── rate limiting ────────────────────────────────────────────────────
 
     def _bucket_for(self, host: str) -> TokenBucket:
@@ -412,6 +435,166 @@ class ProxyPolicyEngine:
                 cname_chain=list(dns_res.cname_chain))
         return PolicyDecision.allow("IN_SCOPE_VERIFIED")
 
+    # ── v2.2.0 Plane 1b / 2 / 3 shared matchers & gates ──────────────────
+
+    @staticmethod
+    def _host_matches(host: str, entries) -> str | None:
+        """Anchored host match: exact or subdomain-of. Returns the matched
+        entry (else None). Never a substring match."""
+        host_n = str(host or "").strip().strip("[]").lower().rstrip(".")
+        if not host_n:
+            return None
+        for entry in entries or ():
+            base = str(entry).strip().strip("[]").lower().rstrip(".")
+            if base and (host_n == base or host_n.endswith("." + base)):
+                return str(entry)
+        return None
+
+    def _passive_intel_match(self, host: str) -> str | None:
+        if not self.overlay.allow_passive_intel:
+            return None
+        return self._host_matches(host, self.passive_intel_hosts_all)
+
+    def _collab_match(self, host: str) -> str | None:
+        return self._host_matches(host, self.collab_hosts_all)
+
+    def _cdn_edge_match(self, host: str, pinned_ip: str | None) -> bool:
+        """True when host/pinned IP is a shared CDN edge (overlay suffixes,
+        CIDRs, or the read-only passive-CDN host list)."""
+        if not self.overlay.cdn_block_non_web_ports:
+            return False
+        host_n = str(host or "").strip().strip("[]").lower().rstrip(".")
+        if host_n and host_n in self.passive_cdn_hosts:
+            return True
+        if host_n:
+            for suffix in self.overlay.cdn_host_suffixes:
+                base = str(suffix).strip().lower().lstrip(".")
+                if base and (host_n == base or host_n.endswith("." + base)):
+                    return True
+        if pinned_ip:
+            try:
+                ip = ipaddress.ip_address(str(pinned_ip).strip("[]"))
+            except ValueError:
+                ip = None
+            if ip is not None:
+                for net in self._cdn_edge_cidrs:
+                    try:
+                        if ip in net:
+                            return True
+                    except TypeError:
+                        continue
+        return False
+
+    def is_dns_query_allowed(self, qname: str) -> tuple:
+        """Plane 2 (v2.2.0) query-time gate — runs BEFORE any upstream DNS
+        packet leaves the proxy.
+
+        Returns ``(allowed, block_reason)``. Manifest exclusions ALWAYS win
+        (REFUSED even when the name also appears in passive intel or collab
+        hosts); allowed sets are: manifest allow_patterns, the enabled
+        passive-intel allowlist, passive CDN hosts, and explicitly
+        configured collab hosts. Anything else (including DNS-exfil domains)
+        is REFUSED with reason ``OUT_OF_SCOPE_DNS:<qname>``."""
+        qname = str(qname or "").strip().strip("[]").lower().rstrip(".")
+        if not qname:
+            return (False, "OUT_OF_SCOPE_DNS:empty")
+        if qname in METADATA_HOSTNAMES:
+            return (False, f"BLOCKED_METADATA_HOST:{qname}")
+        # Exclusions ALWAYS win.
+        excl = self._gate1_excluded(qname)
+        if excl:
+            return (False, f"EXPLICIT_SCOPE_EXCLUSION:{qname}")
+        # Structured allowlist (manifest allow_patterns, wildcard-aware).
+        try:
+            if self.host_checker.is_in_scope(f"https://{qname}/"):
+                return (True, "")
+        except Exception:
+            pass
+        if self._passive_intel_match(qname):
+            return (True, "")
+        if qname in self.passive_cdn_hosts:
+            return (True, "")
+        if self.collab_hosts_all and self._collab_match(qname):
+            return (True, "")
+        return (False, f"OUT_OF_SCOPE_DNS:{qname}")
+
+    def evaluate_l4_connect(self, host: str, port,
+                            client_ip: str = "") -> PolicyDecision:
+        """Plane 3 (v2.2.0) pre-connect gate for SOCKS5 CONNECT — runs
+        BEFORE any outbound TCP socket is opened.
+
+        Gate order: exclusions ALWAYS win → allowlist (manifest patterns /
+        allow CIDRs, or passive-intel/collab hosts on their allowed ports)
+        → DNSGuard verification + IP pinning (the caller connects to
+        ``(pinned_ip, port)`` so L4 DNS rebinding is impossible) →
+        origin-only CDN non-web-port protection → per-host token bucket."""
+        host = str(host or "").strip().strip("[]").lower().rstrip(".")
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            return PolicyDecision.block(f"INVALID_PORT:{port}", extra={"plane": "l4"})
+        if not (1 <= port <= 65535):
+            return PolicyDecision.block(f"INVALID_PORT:{port}", extra={"plane": "l4"})
+        if not host:
+            return PolicyDecision.block("EMPTY_L4_AUTHORITY", extra={"plane": "l4"})
+        plane_extra = {"plane": "l4"}
+        # Exclusions ALWAYS win (handles literal IPs via excluded CIDRs).
+        excl = self._gate1_excluded(host)
+        if excl:
+            return PolicyDecision.block(
+                f"EXPLICIT_SCOPE_EXCLUSION:{host}",
+                extra={**plane_extra, "matched_rule": excl})
+        # Cheap allowlist-class checks BEFORE any DNS resolution.
+        pi_rule = self._passive_intel_match(host)
+        col_rule = self._collab_match(host)
+        if pi_rule:
+            allowed_ports = set(_L4_WEB_PORTS) | set(
+                self.overlay.passive_intel_l4_extra_ports)
+            if port not in allowed_ports:
+                return PolicyDecision.block(
+                    f"PASSIVE_INTEL_L4_PORT_FORBIDDEN:{port}",
+                    extra={**plane_extra, "category": "passive_intel",
+                           "matched_rule": pi_rule})
+        elif col_rule:
+            if port not in _L4_WEB_PORTS:
+                return PolicyDecision.block(
+                    f"COLLAB_L4_PORT_FORBIDDEN:{port}",
+                    extra={**plane_extra, "category": "collab",
+                           "matched_rule": col_rule})
+        elif not self._gate4_allowlisted("https", host, "/"):
+            return PolicyDecision.block(
+                f"HOST_NOT_IN_ALLOWLIST:{host}", extra=plane_extra)
+        # DNSGuard verification + pinning (literal IPs classify without
+        # DNS; domains resolve through the injectable resolver seam).
+        dns_res = self.dns_guard.verify_host(host)
+        if not dns_res.allowed:
+            return PolicyDecision.block(
+                dns_res.reason,
+                cname_chain=list(dns_res.cname_chain),
+                extra={**plane_extra,
+                       "cname_chain": list(dns_res.cname_chain),
+                       "resolved_ips": list(dns_res.resolved_ips)})
+        pinned_ip = dns_res.pinned_ip
+        # Origin-only port protection: nmap/tlsx/testssl must never scan a
+        # shared CDN edge on a non-web port.
+        if port not in _L4_WEB_PORTS and self._cdn_edge_match(host, pinned_ip):
+            return PolicyDecision.block(
+                "CDN_NON_WEB_PORT_FORBIDDEN",
+                extra={**plane_extra, "pinned_ip": pinned_ip})
+        # Per-host rate cap (same buckets as Plane 1, L4-namespaced).
+        allowed, retry_after = self._bucket_for(f"l4:{host}").try_consume()
+        if not allowed:
+            return PolicyDecision(
+                False, "RATE_LIMITED", 429,
+                f"RATE_LIMIT_EXCEEDED:{self.effective_rps:g}_RPS",
+                pinned_ip=pinned_ip, retry_after=retry_after,
+                extra=plane_extra)
+        return PolicyDecision.allow(
+            "L4_IN_SCOPE_VERIFIED",
+            pinned_ip=pinned_ip,
+            cname_chain=list(dns_res.cname_chain),
+            extra=plane_extra)
+
     # ── CONNECT (pre-TLS) ────────────────────────────────────────────────
 
     def evaluate_connect(self, host: str, port: int,
@@ -451,6 +634,69 @@ class ProxyPolicyEngine:
                 return PolicyDecision.block(
                     f"PASSIVE_CDN_MUTATION_FORBIDDEN:{ctx.method}")
         else:
+            # Gate 3b — passive intel read-only allowlist (v2.2.0 Plane 1b).
+            # Runs AFTER Gates 0/1/2, so an excluded host can NEVER be
+            # allowed even if an operator lists it in passive intel.
+            pi_rule = self._passive_intel_match(ctx.host)
+            if pi_rule:
+                if ctx.method not in _PASSIVE_INTEL_READ_METHODS:
+                    return PolicyDecision.block(
+                        f"PASSIVE_INTEL_MUTATION_FORBIDDEN:{ctx.method}",
+                        extra={"category": "passive_intel",
+                               "matched_rule": pi_rule})
+                # DNSGuard STILL runs — a passive-intel host must never
+                # become an SSRF/rebinding primitive (fail closed).
+                dns_res = self.dns_guard.verify_host(ctx.host)
+                if not dns_res.allowed:
+                    return PolicyDecision.block(
+                        dns_res.reason,
+                        cname_chain=list(dns_res.cname_chain),
+                        extra={"category": "passive_intel",
+                               "matched_rule": pi_rule,
+                               "cname_chain": list(dns_res.cname_chain),
+                               "resolved_ips": list(dns_res.resolved_ips)})
+                allowed, retry_after = self._bucket_for(ctx.host).try_consume()
+                if not allowed:
+                    return PolicyDecision(
+                        False, "RATE_LIMITED", 429,
+                        f"RATE_LIMIT_EXCEEDED:{self.effective_rps:g}_RPS",
+                        pinned_ip=dns_res.pinned_ip,
+                        retry_after=retry_after,
+                        extra={"category": "passive_intel"})
+                # NO mandatory-header stamping: X-Bug-Bounty never leaks to
+                # third-party OSINT APIs (inject_headers stays empty).
+                return PolicyDecision.allow(
+                    "PASSIVE_INTEL_READ_OK",
+                    pinned_ip=dns_res.pinned_ip,
+                    cname_chain=list(dns_res.cname_chain),
+                    extra={"category": "passive_intel",
+                           "matched_rule": pi_rule})
+            # Gate 3c — explicitly-configured OOB collab hosts (default
+            # empty; populated only via overlay/CLI/env).
+            col_rule = self._collab_match(ctx.host)
+            if col_rule:
+                dns_res = self.dns_guard.verify_host(ctx.host)
+                if not dns_res.allowed:
+                    return PolicyDecision.block(
+                        dns_res.reason,
+                        cname_chain=list(dns_res.cname_chain),
+                        extra={"category": "collab",
+                               "matched_rule": col_rule,
+                               "cname_chain": list(dns_res.cname_chain),
+                               "resolved_ips": list(dns_res.resolved_ips)})
+                allowed, retry_after = self._bucket_for(ctx.host).try_consume()
+                if not allowed:
+                    return PolicyDecision(
+                        False, "RATE_LIMITED", 429,
+                        f"RATE_LIMIT_EXCEEDED:{self.effective_rps:g}_RPS",
+                        pinned_ip=dns_res.pinned_ip,
+                        retry_after=retry_after,
+                        extra={"category": "collab"})
+                return PolicyDecision.allow(
+                    "COLLAB_HOST_OK",
+                    pinned_ip=dns_res.pinned_ip,
+                    cname_chain=list(dns_res.cname_chain),
+                    extra={"category": "collab", "matched_rule": col_rule})
             # Gate 4 — structured allowlist
             if not self._gate4_allowlisted(ctx.scheme, ctx.host, ctx.path):
                 return PolicyDecision.block(f"HOST_NOT_IN_ALLOWLIST:{ctx.host}")

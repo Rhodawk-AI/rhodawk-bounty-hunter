@@ -37,6 +37,8 @@ except ImportError:  # flat layout (pythonpath=rhodawk)
 
 __all__ = [
     "DEFAULT_THIRD_PARTY_CNAME_DENYLIST",
+    "DEFAULT_PASSIVE_INTEL_HOSTS",
+    "DEFAULT_DNS_UPSTREAM_POOL",
     "ProxyPolicyOverlay",
     "ProxyConfig",
     "PolicyOverlayError",
@@ -73,6 +75,45 @@ PROXY_TRANSPORT_ENV_VARS: tuple = (
     "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
     "NODE_EXTRA_CA_CERTS",
 )
+
+# v2.2.0 Plane 1b: curated read-only passive-intel / OSINT API preset. These
+# hosts are reachable ONLY for GET/HEAD (mutations -> 403
+# PASSIVE_INTEL_MUTATION_FORBIDDEN), never receive the mandatory X-Bug-Bounty
+# header stamping, and always pass DNSGuard (fail-closed). Operators override
+# the whole preset via ``replace_passive_intel_hosts`` or append via
+# ``passive_intel_hosts``; ``allow_passive_intel=False`` disables the plane
+# entirely. Hosts match anchored (exact or subdomain-of), like the CNAME
+# denylist.
+DEFAULT_PASSIVE_INTEL_HOSTS: tuple = (
+    "crt.sh",
+    "web.archive.org",
+    "api.github.com",
+    "raw.githubusercontent.com",
+    "internetdb.shodan.io",
+    "api.shodan.io",
+    "urlscan.io",
+    "otx.alienvault.com",
+    "chaos-data.projectdiscovery.io",
+    "dns.projectdiscovery.io",
+    "index.commoncrawl.org",
+    "api.hackertarget.com",
+    "rapiddns.io",
+    "anubisdb.com",
+    "jldc.me",
+    "sonar.omnisint.io",
+    "ipinfo.io",
+    "rdap.arin.net",
+    "rdap.ripe.net",
+    "rdap.apnic.net",
+    "rdap.lacnic.net",
+    "rdap.afrinic.net",
+)
+
+# v2.2.0 Plane 2 fallback upstream resolver pool, used ONLY when no
+# non-loopback upstream can be derived from /etc/resolv.conf (e.g. the
+# dual-homed PEP container whose resolv.conf points at a Docker bridge).
+# Configurable via $RHODAWK_PROXY_DNS_UPSTREAMS (comma-separated).
+DEFAULT_DNS_UPSTREAM_POOL: tuple = ("1.1.1.1", "8.8.8.8", "9.9.9.9")
 
 _ALLOWED_SCHEMES = {"http", "https", "ws", "wss"}
 _READ_ONLY_METHODS = {"GET", "HEAD", "OPTIONS"}
@@ -163,6 +204,32 @@ class ProxyPolicyOverlay:
     # fixtures) may enable it.
     allow_loopback_targets: bool = False
 
+    # ── v2.2.0 Plane 1b: read-only passive-intel allowlist ──────────────
+    # Extra passive-intel hosts APPENDED to the curated default preset
+    # (DEFAULT_PASSIVE_INTEL_HOSTS). GET/HEAD only; mutations -> 403.
+    passive_intel_hosts: list[str] = field(default_factory=list)
+    # Operator override replacing the default passive-intel preset entirely
+    # (None = keep the curated default). Never widened by env vars.
+    replace_passive_intel_hosts: list = None
+    # Master switch for the whole Plane 1b passive-intel allowlist.
+    allow_passive_intel: bool = True
+    # ── v2.2.0 Plane 1b/3c: explicit OOB collaboration hosts ────────────
+    # DEFAULT EMPTY. Populated ONLY via policy overlay / CLI --collab-host /
+    # $RHODAWK_COLLAB_HOST (interactsh-style OOB polling). Never a default.
+    collab_hosts: list[str] = field(default_factory=list)
+    # Extra non-web ports passive-intel hosts may be reached on for L4
+    # (Plane 3), e.g. [43] for RDAP/WHOIS. Empty = HTTP ports only.
+    passive_intel_l4_extra_ports: list[int] = field(default_factory=list)
+    # ── v2.2.0 Plane 3: origin-only non-web-port protection ─────────────
+    # Block non-web ports (anything outside 80/443) toward CDN edges.
+    cdn_block_non_web_ports: bool = True
+    # Extra IPv4/IPv6 CIDRs classified as shared CDN edges (beyond
+    # passive_cdn_hosts hosts) for the Plane 3 origin-only port check.
+    cdn_edge_cidrs: list[str] = field(default_factory=list)
+    # Anchored host suffixes classified as CDN edges, e.g.
+    # ["cdn.example.net"] matches x.cdn.example.net.
+    cdn_host_suffixes: list[str] = field(default_factory=list)
+
     def __post_init__(self):
         self.passive_cdn_hosts = _coerce_str_list(
             self.passive_cdn_hosts, "passive_cdn_hosts")
@@ -203,6 +270,37 @@ class ProxyPolicyOverlay:
             raise PolicyOverlayError(
                 "policy overlay burst_multiplier must be > 0")
         self.allow_loopback_targets = bool(self.allow_loopback_targets)
+        # ── v2.2.0 field normalization (fail-closed coercion) ───────────
+        self.passive_intel_hosts = [h.strip().lower() for h in _coerce_str_list(
+            self.passive_intel_hosts, "passive_intel_hosts") if h.strip()]
+        if self.replace_passive_intel_hosts is not None:
+            self.replace_passive_intel_hosts = [h.strip().lower() for h in
+                                                _coerce_str_list(
+                                                    self.replace_passive_intel_hosts,
+                                                    "replace_passive_intel_hosts")
+                                                if h.strip()]
+        self.allow_passive_intel = bool(self.allow_passive_intel)
+        self.collab_hosts = [h.strip().lower() for h in _coerce_str_list(
+            self.collab_hosts, "collab_hosts") if h.strip()]
+        extra_l4 = []
+        for port in (self.passive_intel_l4_extra_ports or []):
+            try:
+                port = int(port)
+            except (TypeError, ValueError) as exc:
+                raise PolicyOverlayError(
+                    "policy overlay passive_intel_l4_extra_ports must be a "
+                    "list of integers") from exc
+            if not 1 <= port <= 65535:
+                raise PolicyOverlayError(
+                    f"policy overlay passive_intel_l4_extra_ports entry "
+                    f"{port} is not a valid port")
+            extra_l4.append(port)
+        self.passive_intel_l4_extra_ports = sorted(set(extra_l4))
+        self.cdn_block_non_web_ports = bool(self.cdn_block_non_web_ports)
+        self.cdn_edge_cidrs = _coerce_str_list(
+            self.cdn_edge_cidrs, "cdn_edge_cidrs")
+        self.cdn_host_suffixes = [h.strip().lower() for h in _coerce_str_list(
+            self.cdn_host_suffixes, "cdn_host_suffixes") if h.strip()]
 
     @property
     def effective_cname_denylist(self) -> tuple:
@@ -258,6 +356,12 @@ class ProxyConfig:
     dns_timeout: float = 2.0
     max_cname_hops: int = 8
     fsync_audit: bool = True
+    # ── v2.2.0 3-Plane supervisor knobs ─────────────────────────────────
+    # Plane 2 upstream resolvers (empty = derive from /etc/resolv.conf
+    # non-loopback nameservers, else DEFAULT_DNS_UPSTREAM_POOL).
+    dns_upstreams: tuple = ()
+    dns_listen_port: int = 53
+    socks_listen_port: int = 1080
 
     def __post_init__(self):
         self.manifest_path = Path(str(self.manifest_path)).expanduser()
@@ -275,6 +379,10 @@ class ProxyConfig:
         self.dns_timeout = float(self.dns_timeout)
         self.max_cname_hops = int(self.max_cname_hops)
         self.fsync_audit = bool(self.fsync_audit)
+        self.dns_upstreams = tuple(
+            str(u).strip() for u in (self.dns_upstreams or ()) if str(u).strip())
+        self.dns_listen_port = int(self.dns_listen_port)
+        self.socks_listen_port = int(self.socks_listen_port)
 
     def program_handle(self) -> str:
         """Program handle inferred from the manifest filename conventions:
@@ -312,6 +420,9 @@ class ProxyConfig:
                 "boot without a verified manifest)")
         policy = policy_path or env("RHODAWK_PROXY_POLICY_FILE") or None
         audit = audit_log_path or env("RHODAWK_PROXY_AUDIT_LOG") or None
+        upstreams_raw = (env("RHODAWK_PROXY_DNS_UPSTREAMS") or "").strip()
+        upstreams = tuple(u.strip() for u in upstreams_raw.split(",")
+                          if u.strip()) if upstreams_raw else ()
         return cls(
             manifest_path=Path(str(manifest).strip()),
             policy_path=Path(str(policy).strip()) if policy else None,
@@ -322,6 +433,11 @@ class ProxyConfig:
             max_cname_hops=int((env("RHODAWK_PROXY_MAX_CNAME_HOPS") or "8").strip()),
             fsync_audit=(env("RHODAWK_PROXY_FSYNC_AUDIT") or "1").strip()
                         not in ("0", "false", "FALSE", "no"),
+            dns_upstreams=upstreams,
+            dns_listen_port=int(
+                (env("RHODAWK_PROXY_DNS_PORT") or "53").strip()),
+            socks_listen_port=int(
+                (env("RHODAWK_PROXY_SOCKS_PORT") or "1080").strip()),
         )
 
     def load_overlay(self) -> ProxyPolicyOverlay:

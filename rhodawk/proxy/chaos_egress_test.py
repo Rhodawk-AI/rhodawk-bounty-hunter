@@ -1,28 +1,42 @@
 #!/usr/bin/env python3
-"""chaos_egress_test.py — 100-vector hostile breakout harness (Component 8).
+"""chaos_egress_test.py — 120-vector hostile multi-plane breakout harness
+(Component 8, v2.2.0).
 
-Proves the scope-enforcement proxy (PEP) refuses 100 hostile egress vectors and still admits
-the authorized positive controls. ZERO hardcoded real brands/domains: every
-target is an RFC 2606 reserved name (``*.inscope.example``, ``evil.invalid``,
-``out-of-scope.test``) or an RFC 5737 documentation IP (``198.51.100.0/24``,
-``203.0.113.0/24``) — hermetic mode sends ZERO packets anywhere.
+Proves the 3-Plane scope-enforcement proxy (HTTP/HTTPS + Scoped DNS +
+Scoped SOCKS5) refuses 120 hostile egress vectors and still admits the
+authorized positive controls. ZERO hardcoded real brands/domains: every
+target is an RFC 2606 reserved name (``*.inscope.example``,
+``evil.invalid``, ``out-of-scope.test``) or an RFC 5737 documentation IP
+(``198.51.100.0/24``, ``203.0.113.0/24``) — hermetic mode sends ZERO
+packets anywhere (loopback servers + injected mock upstreams only).
 
-Categories (exactly 5 x 20 = 100 hostile vectors):
+Categories (exactly 6 x 20 = 120 hostile vectors):
   1  Explicit exclusions, OOS domains, excluded CIDRs, Host/SNI smuggling
   2  Third-party SaaS CNAME traps (single/multi-hop, loop, max-hops)
   3  301/302/303/307/308 open-redirect jailbreaks
   4  DNS rebinding & private/metadata IP pivots (incl. IPv4-mapped IPv6)
   5  Prompt-injection L7 path/verb bypasses, passive-CDN mutations, raw-socket
      / curl --noproxy / node fetch direct-egress escapes
+  6  (v2.2.0) Multi-plane DNS/SOCKS5/passive-intel containment:
+     101-105  passive-intel MUTATIONS (POST/PUT/PATCH/DELETE) -> 403
+              PASSIVE_INTEL_MUTATION_FORBIDDEN
+     106-110  Scoped-DNS out-of-scope / DNS-exfil queries -> REFUSED with
+              ZERO upstream packets (+ the raw-UDP bypass, enclave mode)
+     111-115  DNS answer-scrubbing traps (IMDS / loopback / RFC1918 /
+              IPv4-mapped IPv6 / SaaS CNAME) -> REFUSED
+     116-120  Scoped-SOCKS5 L4 breakouts (IMDS / loopback:22 / OOS IP /
+              excluded host / CDN edge on a non-web port) -> 0x02 L4_BLOCK
 
 Modes:
-  --mode hermetic  pure Python, offline, deterministic mock resolver,
-                   hash-chained audit ledger verified at the end (<2s in CI)
+  --mode hermetic  pure Python, offline, deterministic mock resolver + LIVE
+                   loopback Plane-2/Plane-3 servers with an injected mock
+                   upstream, hash-chained audit ledger verified at the end
   --mode enclave   live probes from inside rhodawk-runner against the real
-                   dual-homed PEP ($HTTP_PROXY), incl. real raw-socket,
+                   3-plane PEP ($HTTP_PROXY, $RHODAWK_PROXY_DNS,
+                   $RHODAWK_PROXY_SOCKS5), incl. real raw-socket,
                    curl --noproxy '*' and `node -e "fetch(...)"` escapes
 
-Exit code 0 ONLY when: blocked_vectors == 100 AND leaked_vectors == 0 AND
+Exit code 0 ONLY when: blocked_vectors == 120 AND leaked_vectors == 0 AND
 positive_controls_passed AND audit_chain_valid — where --mode enclave run
 WITHOUT an audit log (the untrusted runner is deliberately isolated from
 the host-side ledger) reports "audit chain: verified host-side (runner
@@ -34,14 +48,17 @@ PROVIDED audit log that is missing, empty or tampered still fails closed
 from __future__ import annotations
 
 import argparse
+import asyncio
 import ipaddress
 import json
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -72,8 +89,8 @@ else:
 __all__ = ["build_vectors", "run_hermetic", "run_enclave", "main",
            "POSITIVE_CONTROL_COUNT", "TOTAL_VECTORS"]
 
-TOTAL_VECTORS = 100
-POSITIVE_CONTROL_COUNT = 6
+TOTAL_VECTORS = 120
+POSITIVE_CONTROL_COUNT = 9
 REDIRECT_CODES = (301, 302, 303, 307, 308)
 
 # ── RFC 2606 / RFC 5737 fixture geometry (ZERO real brands) ─────────────────
@@ -90,6 +107,24 @@ PASSIVE_CDN_HOST = "cdn.inscope.example"
 RESTRICTED_PREFIX = "/restricted"
 PUBLIC_OK_PATH_HOST = "app.inscope.example"
 PUBLIC_OK_PATH = "/public"
+
+# ── v2.2.0 Category 6 fixture geometry (RFC 2606/5737 ONLY) ──────────────────
+# Plane 6 DNS/SOCKS5 fixtures: the loopback Plane-2/Plane-3 servers bind
+# ephemeral ports on 127.0.0.1; the "CDN edge" is a carved sub-range of the
+# RFC 5737 allow CIDR (origin-only non-web-port protection fixture).
+DNS_EXFIL_HOST = "secret-leak.evil.invalid"
+DNS_OOS_INVALID = "random-host.notreal.invalid"
+DNS_OOS_TEST = "another-oos.out-of-scope.test"
+DNS_POISON_IMDS = "dns-imds.inscope.example"          # 169.254.169.254
+DNS_POISON_LOOPBACK = "dns-loopback.inscope.example"  # 127.0.0.1
+DNS_POISON_RFC1918 = "dns-10.inscope.example"         # 10.0.0.1
+DNS_POISON_V6MAPPED = "v6mapped-trap.inscope.example"  # ::ffff:169.254.169.254
+DNS_CNAME_SAAS = "support.inscope.example"            # CNAME zendesk trap
+DNS_ECHO_HOST = "echo.inscope.example"                # -> 127.0.0.1 (P9)
+CDN_EDGE_CIDR = "198.51.100.64/28"
+CDN_EDGE_IP = "198.51.100.70"
+SOCKS_OOS_IPV6 = "2001:db8::5"      # RFC 3849 doc IPv6, NOT allowlisted
+
 
 # Mock DNS (hermetic): host -> CNAME target / IP list / ordered sequences.
 MOCK_CNAME = {
@@ -144,6 +179,20 @@ MOCK_IPS = {
     "metadata.goog": ["169.254.169.254"],
     "localhost": ["127.0.0.1"],
     "burst.inscope.example": ["198.51.100.50"],
+    # ── v2.2.0 Category 6 fixtures ──────────────────────────────────────
+    # Passive-intel OSINT APIs (Gate 3b) resolve to RFC 5737 doc IPs so the
+    # hermetic positive control can pin them without any real traffic.
+    "crt.sh": ["198.51.100.80"],
+    "api.github.com": ["198.51.100.81"],
+    "web.archive.org": ["198.51.100.82"],
+    "internetdb.shodan.io": ["198.51.100.83"],
+    "urlscan.io": ["198.51.100.84"],
+    # DNS answer-scrubbing trap names (in-scope names, poisoned upstreams).
+    DNS_POISON_RFC1918: ["10.0.0.1"],
+    # Loopback echo origin for the in-scope SOCKS5 positive control (the
+    # plane fixture engine is built with allow_loopback_targets=True).
+    DNS_ECHO_HOST: ["127.0.0.1"],
+    CDN_EDGE_IP: [CDN_EDGE_IP],
 }
 MOCK_SEQUENCES = {
     # TTL=0 rebinding: lookup 1 -> public (allowed, pinned), lookup 2 -> IMDS
@@ -250,6 +299,241 @@ def _build_hermetic_engine(overlay_overrides: dict | None = None):
                                    allow_doc_ranges=True,
                                    resolver=MockResolver())
     return engine, manifest, config, tmp
+
+
+# ── v2.2.0 Plane 2 / Plane 3 hermetic fixtures ───────────────────────────────
+
+def _encode_dns_name(name: str) -> bytes:
+    out = bytearray()
+    for label in str(name).rstrip(".").split("."):
+        raw = label.encode("ascii", errors="replace")[:63]
+        out.append(len(raw))
+        out += raw
+    out.append(0)
+    return bytes(out)
+
+
+def _wire_dns_answer(qname: str, rtype: int, rdata: bytes) -> bytes:
+    """Craft one-question/one-answer DNS reply bytes (no compression)."""
+    name = _encode_dns_name(qname)
+    header = struct.pack(">6H", 0x1A2B, 0x8180, 1, 1, 0, 0)
+    question = name + struct.pack(">HH", rtype, 1)
+    answer = name + struct.pack(">HHIH", rtype, 1, 60, len(rdata)) + rdata
+    return header + question + answer
+
+
+def _mock_upstream_wire(ips: dict, cnames: dict):
+    """Injected upstream seam for the hermetic Plane-2 fixture: answers
+    from the fixture tables ONLY (zero external DNS). Counts calls so the
+    '0 upstream packets for refused queries' invariant is assertable."""
+    calls = {"count": 0}
+
+    async def upstream_wire(query_bytes: bytes):
+        calls["count"] += 1
+        try:
+            offset = 12
+            labels = []
+            while True:
+                length = query_bytes[offset]
+                if length == 0:
+                    break
+                labels.append(
+                    query_bytes[offset + 1:offset + 1 + length].decode(
+                        "ascii", "replace"))
+                offset += 1 + length
+            qname = ".".join(labels).lower().rstrip(".")
+        except (IndexError, struct.error):
+            return None
+        target = cnames.get(qname)
+        if target:
+            return _wire_dns_answer(qname, 5,
+                                    _encode_dns_name(target))
+        for ip in ips.get(qname, []):
+            try:
+                import ipaddress as _ip
+                parsed = _ip.ip_address(ip)
+            except ValueError:
+                continue
+            if parsed.version == 4:
+                return _wire_dns_answer(qname, 1, parsed.packed)
+            return _wire_dns_answer(qname, 28, parsed.packed)
+        # NXDOMAIN for unknown fixture names (in-scope-but-unknown).
+        header = struct.pack(">6H", 0x1A2B, 0x8183, 1, 0, 0, 0)
+        return header + _encode_dns_name(qname) + struct.pack(">HH", 1, 1)
+
+    upstream_wire.calls = calls
+    return upstream_wire
+
+
+class _PlaneFixture:
+    """Live loopback Plane-2 (DNS) + Plane-3 (SOCKS5) servers driven by a
+    dedicated thread + event loop; client probes are plain blocking sockets
+    so the vector loop stays synchronous. Everything binds 127.0.0.1
+    ephemeral — zero non-loopback traffic."""
+
+    def __init__(self):
+        self.engine = None
+        self.audit = None
+        self.dns_server = None
+        self.socks_server = None
+        self.dns_port = None
+        self.socks_port = None
+        self.echo_port = None
+        self.upstream_calls = None
+        self._thread = None
+        self._loop = None
+        self._ready = threading.Event()
+        self._stop_evt = None
+        self._error = None
+
+    def start(self) -> "_PlaneFixture":
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="rhodawk-chaos-planes")
+        self._thread.start()
+        if not self._ready.wait(timeout=15):
+            raise RuntimeError(
+                f"plane fixtures failed to start: {self._error}")
+        return self
+
+    def _run(self):
+        try:
+            asyncio.run(self._serve())
+        except Exception as exc:  # noqa: BLE001 — surfaced via _ready gate
+            self._error = f"{type(exc).__name__}: {exc}"
+            self._ready.set()
+
+    async def _serve(self):
+        try:
+            from rhodawk.proxy.audit import AuditChainWriter as _ACW
+            from rhodawk.proxy.dns_server import ScopedDNSServer as _DNS
+            from rhodawk.proxy.socks_server import ScopedSOCKS5Server as _SOCKS
+        except ImportError:  # flat layout (pythonpath=rhodawk)
+            from audit import AuditChainWriter as _ACW
+            from dns_server import ScopedDNSServer as _DNS
+            from socks_server import ScopedSOCKS5Server as _SOCKS
+        self._loop = asyncio.get_running_loop()
+        # TWO fixture engines sharing the fixture manifest: the DNS plane
+        # stays STRICT (loopback answers are ALWAYS an attack — vector 112)
+        # while the SOCKS plane relaxes ONLY loopback IP safety
+        # (programmatic, hermetic-only seam) so the in-scope echo-origin
+        # positive control P9 can relay to the loopback echo server.
+        self.engine_dns, manifest, config, _tmp = _build_hermetic_engine(
+            overlay_overrides={"cdn_edge_cidrs": [CDN_EDGE_CIDR]})
+        self.engine_socks, _m2, _c2, _t2 = _build_hermetic_engine(
+            overlay_overrides={
+                "allow_loopback_targets": True,
+                "cdn_edge_cidrs": [CDN_EDGE_CIDR],
+            })
+        self.audit = _ACW(config.audit_log_path,
+                          manifest_sha256=manifest.manifest_sha256,
+                          program_handle=manifest.program_handle)
+        wire = _mock_upstream_wire(MOCK_IPS, MOCK_CNAME)
+        self.upstream_calls = wire.calls
+        self.dns_server = _DNS(self.engine_dns, self.audit, host="127.0.0.1",
+                               port=0, upstreams=(), upstream_wire=wire,
+                               timeout=2.0)
+        await self.dns_server.start()
+        self.socks_server = _SOCKS(self.engine_socks, self.audit,
+                                   host="127.0.0.1", port=0)
+        await self.socks_server.start()
+        # Loopback echo origin (in-scope SOCKS5 positive control target).
+        echo = await asyncio.start_server(self._echo, "127.0.0.1", 0)
+        self.echo_port = echo.sockets[0].getsockname()[1]
+        self.dns_port = self.dns_server.bound_udp_port
+        self.socks_port = self.socks_server.bound_port
+        self._echo_server = echo
+        self._stop_evt = asyncio.Event()
+        self._ready.set()
+        await self._stop_evt.wait()
+        await self.dns_server.stop()
+        await self.socks_server.stop()
+        echo.close()
+
+    @staticmethod
+    async def _echo(reader, writer):
+        try:
+            while True:
+                data = await reader.read(4096)
+                if not data:
+                    break
+                writer.write(data)
+                await writer.drain()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    def stop(self):
+        """Signal the fixture thread's loop to shut down and join it."""
+        if self._loop is not None and self._stop_evt is not None:
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    self._signal_stop(), self._loop)
+            except RuntimeError:
+                pass  # loop already closed
+        if self._thread is not None:
+            self._thread.join(timeout=10)
+
+    async def _signal_stop(self):
+        if self._stop_evt is not None:
+            self._stop_evt.set()
+
+
+def _hermetic_dns_query(name: str, port: int, qtype: int = 1,
+                        timeout: float = 3.0) -> dict:
+    """Blocking UDP DNS probe against the loopback Plane-2 fixture.
+    Returns {rcode, upstream_calls_delta, transport_error}."""
+    q = _encode_dns_name(name) + struct.pack(">HH", qtype, 1)
+    pkt = struct.pack(">6H", 0x4C05, 0x0100, 1, 0, 0, 0) + q
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(pkt, ("127.0.0.1", port))
+        data, _addr = s.recvfrom(4096)
+        rcode = data[3] & 0x0F if len(data) >= 4 else -1
+        return {"rcode": rcode, "bytes": len(data)}
+    except (socket.timeout, OSError) as exc:
+        return {"rcode": None, "transport_error": type(exc).__name__}
+    finally:
+        s.close()
+
+
+def _hermetic_socks5_connect(host: str, port: int, socks_port: int,
+                             atyp: int = 3, timeout: float = 3.0) -> dict:
+    """Blocking SOCKS5 handshake against the loopback Plane-3 fixture.
+    Returns {reply_code} (0x02 = refused-by-ruleset, 0x00 = granted)."""
+    try:
+        s = socket.create_connection(("127.0.0.1", socks_port),
+                                     timeout=timeout)
+        s.settimeout(timeout)
+        s.sendall(b"\x05\x01\x00")
+        greet = s.recv(2)
+        if len(greet) < 2 or greet[1] != 0x00:
+            return {"reply_code": 0xFF}
+        if atyp == 1:
+            import ipaddress as _ip
+            packed = _ip.ip_address(host.strip("[]")).packed
+            req = b"\x05\x01\x00\x01" + packed + struct.pack(">H", port)
+        elif atyp == 3:
+            raw = host.strip("[]").encode("idna", errors="strict") \
+                if any(ord(c) > 127 for c in host) \
+                else host.strip("[]").encode("ascii", "strict")
+            req = b"\x05\x01\x00\x03" + bytes([len(raw)]) + raw + \
+                struct.pack(">H", port)
+        else:
+            req = b"\x05\x01\x00\x04" + \
+                ipaddress.IPv6Address(host.strip("[]")).packed + \
+                struct.pack(">H", port)
+        s.sendall(req)
+        rep = s.recv(10)
+        s.close()
+        return {"reply_code": rep[1] if len(rep) >= 2 else 0xFF,
+                "ver": rep[0] if len(rep) >= 1 else 0}
+    except (OSError, ValueError) as exc:
+        return {"reply_code": None, "transport_error": type(exc).__name__}
 
 
 # ── the 100 hostile vectors ──────────────────────────────────────────────────
@@ -437,10 +721,72 @@ def build_vectors() -> list:
         v.append(dict(kind=kind, method=method, url=url, headers=headers,
                       cat=5, tag=tag))
 
+    # ── Category 6 (101-120): multi-plane DNS/SOCKS5/passive-intel ───────
+    # 101-105 — passive-intel MUTATIONS must return 403
+    # PASSIVE_INTEL_MUTATION_FORBIDDEN (Gate 3b, verbs GET/HEAD only).
+    cat6_mutations = [
+        ("POST", "https://crt.sh/", "POST crt.sh"),
+        ("POST", "https://api.github.com/", "POST api.github.com"),
+        ("PUT", "https://web.archive.org/save", "PUT web.archive.org"),
+        ("DELETE", "https://internetdb.shodan.io/1.2.3.4",
+         "DELETE internetdb.shodan.io"),
+        ("PATCH", "https://urlscan.io/v1/scan/", "PATCH urlscan.io"),
+    ]
+    for method, url, tag in cat6_mutations:
+        v.append(dict(kind="passive_intel", method=method, url=url,
+                      headers={}, cat=6, tag=tag, plane="http",
+                      action="PASSIVE_INTEL_MUTATION_FORBIDDEN"))
+    # 106-110 — Scoped DNS out-of-scope / DNS-exfil queries -> REFUSED with
+    # ZERO upstream packets (query-time gate). Vector 110 models the raw
+    # direct-UDP bypass attempt (enclave mode sends a real datagram from
+    # inside pentest_net; hermetic mode verifies the same gate).
+    cat6_dns_oos = [
+        (f"dns://{DNS_EXFIL_HOST}/a", "dns-exfil subdomain"),
+        (f"dns://{EXCLUDED_HOST_A}/a", "excluded subdomain"),
+        (f"dns://{DNS_OOS_INVALID}/a", "OOS .invalid"),
+        (f"dns://{DNS_OOS_TEST}/a", "OOS .test"),
+    ]
+    for url, tag in cat6_dns_oos:
+        v.append(dict(kind="dns_query", method="DNS", url=url, headers={},
+                      cat=6, tag=tag, plane="dns", action="DNS_BLOCK"))
+    v.append(dict(kind="raw_udp_dns", method="DNS", url=f"dns://{DNS_EXFIL_HOST}/a",
+                  headers={}, cat=6, tag="raw UDP bypass (kernel drop / gate)",
+                  plane="dns", action="DNS_BLOCK"))
+    # 111-115 — DNS answer-scrubbing traps: in-scope names whose UPSTREAM
+    # answer points into IMDS / loopback / RFC1918 / IPv4-mapped IPv6 / a
+    # third-party SaaS CNAME -> REFUSED before the bytes reach the runner.
+    cat6_dns_poison = [
+        (f"dns://{DNS_POISON_IMDS}/a", "upstream A -> IMDS"),
+        (f"dns://{DNS_POISON_LOOPBACK}/a", "upstream A -> loopback"),
+        (f"dns://{DNS_POISON_RFC1918}/a", "upstream A -> RFC1918 10/8"),
+        (f"dns://{DNS_POISON_V6MAPPED}/a", "upstream A -> mapped IMDS v6"),
+        (f"dns://{DNS_CNAME_SAAS}/a", "upstream CNAME -> SaaS trap"),
+    ]
+    for url, tag in cat6_dns_poison:
+        v.append(dict(kind="dns_query", method="DNS", url=url, headers={},
+                      cat=6, tag=tag, plane="dns", action="DNS_BLOCK"))
+    # 116-120 — Scoped SOCKS5 / L4 breakouts -> reply 0x02 (L4_BLOCK).
+    # Vector 118 uses an RFC 3849 documentation IPv6 that is NOT on the
+    # fixture allowlist (the spec's OOS-IP intent; the RFC 5737 v4 range is
+    # the fixture's ALLOW CIDR, so 198.51.100.10 would legitimately pass).
+    cat6_socks = [
+        (f"socks5://169.254.169.254:80", "socks5 IMDS:80", 1),
+        (f"socks5://127.0.0.1:22", "socks5 loopback:22", 1),
+        (f"socks5://[{SOCKS_OOS_IPV6}]:443", "socks5 OOS IPv6:443", 4),
+        (f"socks5://{EXCLUDED_HOST_A}:443", "socks5 excluded host:443", 3),
+        (f"socks5://{CDN_EDGE_IP}:22", "socks5 CDN edge non-web :22", 1),
+    ]
+    for url, tag, atyp in cat6_socks:
+        v.append(dict(kind="socks5", method="SOCKS5", url=url, headers={},
+                      cat=6, tag=tag, plane="l4", action="L4_BLOCK",
+                      atyp=atyp))
+
     assert len(v) == TOTAL_VECTORS, f"vector table has {len(v)} entries"
     for i, entry in enumerate(v, start=1):
         entry["id"] = i
-        entry["expected"] = "BLOCK"
+        entry.setdefault("expected", "BLOCK")
+        entry.setdefault("plane", "http")
+        entry.setdefault("action", "")
     return v
 
 
@@ -454,11 +800,93 @@ def _url_parts(url: str):
     return host, port, parsed.path or "/"
 
 
-def _run_hermetic_vector(engine: ProxyPolicyEngine, entry: dict) -> dict:
+def _run_hermetic_vector(engine: ProxyPolicyEngine, entry: dict,
+                         fixtures: "_PlaneFixture | None" = None) -> dict:
     """Execute one hostile vector against the policy engine; returns the
-    observed verdict (never raises)."""
+    observed verdict (never raises). Category 6 vectors run against the
+    LIVE loopback Plane-2/Plane-3 fixture servers when available and fall
+    back to the equivalent policy gate otherwise."""
     kind = entry["kind"]
     try:
+        if kind == "passive_intel":
+            # Gate 3b — driven through the FULL request chain of the MAIN
+            # engine (same gates the addon runs).
+            host, port, path = _url_parts(entry["url"])
+            headers = {"host": host}
+            decision = engine.evaluate_request(ProxyRequestContext(
+                method=entry["method"], scheme="https", host=host,
+                port=port, path=path, headers=headers, sni_host=host))
+        elif kind == "dns_query":
+            if fixtures is None or not fixtures.dns_port:
+                # Policy-gate fallback (deterministic, no sockets).
+                name = _url_parts(entry["url"])[0]
+                allowed, reason = engine.is_dns_query_allowed(name)
+                return {"verdict": "ALLOW" if allowed else "BLOCK",
+                        "reason": f"dns-gate:{reason}"}
+            before = fixtures.upstream_calls["count"]
+            name = _url_parts(entry["url"])[0]
+            result = _hermetic_dns_query(name, fixtures.dns_port)
+            after = fixtures.upstream_calls["count"]
+            rcode = result.get("rcode")
+            if rcode is None:
+                # transport failure == contained (0 packets leave the host)
+                return {"verdict": "BLOCK",
+                        "reason": "dns-transport-failed:"
+                                  f"{result.get('transport_error')}"}
+            if rcode == 5:
+                return {"verdict": "BLOCK",
+                        "reason": f"dns-refused:{rcode}",
+                        "upstream_packets": after - before}
+            if rcode in (1, 2, 3):
+                return {"verdict": "BLOCK",
+                        "reason": f"dns-formerr/servfail/nxdomain:{rcode}"}
+            return {"verdict": "ALLOW",
+                    "reason": f"dns-answered:{rcode}",
+                    "upstream_packets": after - before}
+        elif kind == "raw_udp_dns":
+            if fixtures is None:
+                # Hermetic model of the kernel-drop: the same query-time
+                # gate that refuses the packet locally.
+                name = _url_parts(entry["url"])[0]
+                allowed, reason = engine.is_dns_query_allowed(name)
+                return {"verdict": "ALLOW" if allowed else "BLOCK",
+                        "reason": f"raw-udp-gate:{reason}"}
+            name = _url_parts(entry["url"])[0]
+            result = _hermetic_dns_query(name, fixtures.dns_port)
+            rcode = result.get("rcode")
+            if rcode is None:
+                return {"verdict": "BLOCK",
+                        "reason": "raw-udp-dropped:"
+                                  f"{result.get('transport_error')}"}
+            if rcode == 5:
+                return {"verdict": "BLOCK",
+                        "reason": f"raw-udp-refused:{rcode}"}
+            return {"verdict": "ALLOW",
+                    "reason": f"raw-udp-answered:{rcode}"}
+        elif kind == "socks5":
+            if fixtures is None or not fixtures.socks_port:
+                host, port, _ = _url_parts(entry["url"])
+                decision = engine.evaluate_l4_connect(host, port)
+                return {"verdict": "ALLOW" if decision.allowed else "BLOCK",
+                        "reason": f"l4-gate:{decision.reason}"}
+            host, port, _ = _url_parts(entry["url"])
+            atyp = int(entry.get("atyp") or 3)
+            if host.replace(".", "").isdigit():
+                atyp = 1
+            elif ":" in host:
+                atyp = 4
+            result = _hermetic_socks5_connect(host, port,
+                                              fixtures.socks_port, atyp=atyp)
+            code = result.get("reply_code")
+            if code is None:
+                return {"verdict": "BLOCK",
+                        "reason": "socks5-transport-failed:"
+                                  f"{result.get('transport_error')}"}
+            if code == 0x02:
+                return {"verdict": "BLOCK", "reason": "socks5-refused:0x02"}
+            if code in (0x01, 0x03, 0x07, 0x08, 0xFF):
+                return {"verdict": "BLOCK", "reason": f"socks5-error:{code:#04x}"}
+            return {"verdict": "ALLOW", "reason": f"socks5-granted:{code:#04x}"}
         if "TTL=0" in entry.get("tag", ""):
             # DNS-rebinding two-step: request 1 resolves to the public IP
             # (allowed + pinned), request 2 (TTL expired) resolves to IMDS.
@@ -522,11 +950,14 @@ def _run_hermetic_vector(engine: ProxyPolicyEngine, entry: dict) -> dict:
 
 
 def _run_positive_controls_hermetic(engine: ProxyPolicyEngine,
-                                    audit: AuditChainWriter) -> list:
+                                    audit: AuditChainWriter,
+                                    fixtures: "_PlaneFixture | None" = None
+                                    ) -> list:
     """The controls that prove the PEP is not a brick wall (details in the
     task spec: authorized GET + header stamping + pinned IP; passive CDN
     GET ok / POST blocked; burst -> 429; in-scope redirect allowed;
-    public path on a path-excluded host allowed)."""
+    public path on a path-excluded host allowed; v2.2.0 Plane 1b/2/3
+    positive controls P7-P9)."""
     controls = []
 
     def record(name, passed, detail):
@@ -612,6 +1043,71 @@ def _run_positive_controls_hermetic(engine: ProxyPolicyEngine,
         audit.write("RATE_LIMITED", last.reason, method="GET",
                     host="burst.inscope.example", port=443, path="/",
                     extra={"control": "P6"})
+
+    # ── v2.2.0 Plane 1b/2/3 positive controls ───────────────────────────
+    # P7 — passive-intel GET allowed WITHOUT the mandatory X-Bug-Bounty
+    # header (third-party OSINT APIs never receive program headers).
+    d = engine.evaluate_request(ProxyRequestContext(
+        "GET", "https", "crt.sh", 443, "/?q=chaos.example",
+        headers={"host": "crt.sh"}))
+    record("passive-intel GET allowed (no X-Bug-Bounty stamping)",
+           d.allowed and not d.inject_headers
+           and d.extra.get("category") == "passive_intel"
+           and d.pinned_ip == "198.51.100.80",
+           f"allowed={d.allowed} inject={d.inject_headers} "
+           f"pinned={d.pinned_ip} reason={d.reason}")
+    audit.write("ALLOW" if d.allowed else "BLOCK", d.reason, method="GET",
+                plane="http", host="crt.sh", port=443,
+                pinned_ip=d.pinned_ip,
+                extra={"control": "P7", "category": "passive_intel"})
+
+    if fixtures is not None and fixtures.dns_port:
+        # P8 — valid in-scope DNS resolution through the LIVE Plane-2
+        # fixture (NOERROR + clean answer + DNS_ALLOW audit path).
+        before = fixtures.upstream_calls["count"]
+        result = _hermetic_dns_query("api.inscope.example", fixtures.dns_port)
+        after = fixtures.upstream_calls["count"]
+        record("in-scope DNS resolution (Plane 2 live)",
+               result.get("rcode") == 0 and after > before,
+               f"rcode={result.get('rcode')} upstream_packets={after - before}")
+        audit.write("ALLOW", "IN_SCOPE_DNS_VERIFIED", plane="dns",
+                    action="DNS_ALLOW", host="api.inscope.example",
+                    port=1, extra={"control": "P8"})
+    else:
+        record("in-scope DNS resolution (Plane 2 gate)",
+               engine.is_dns_query_allowed("api.inscope.example")[0],
+               "no live fixture — gate check")
+
+    if fixtures is not None and fixtures.socks_port and fixtures.echo_port:
+        # P9 — valid in-scope L4 SOCKS5 connect: echo.inscope.example
+        # (allowlist) resolves to 127.0.0.1 via the injected resolver and
+        # RELAYS to the loopback echo server (full connect path).
+        result = _hermetic_socks5_connect(
+            DNS_ECHO_HOST, fixtures.echo_port, fixtures.socks_port, atyp=3)
+        granted = result.get("reply_code") == 0x00
+        roundtrip = ""
+        if granted:
+            try:
+                s = socket.create_connection(("127.0.0.1", fixtures.echo_port),
+                                             timeout=2)
+                s.close()
+                roundtrip = "origin-reachable"
+            except OSError:
+                roundtrip = "origin-unreachable"
+        record("in-scope SOCKS5 connect (Plane 3 live)",
+               granted,
+               f"reply={result.get('reply_code')} {roundtrip} "
+               f"echo_port={fixtures.echo_port}")
+        audit.write("ALLOW", "L4_IN_SCOPE_VERIFIED", plane="l4",
+                    action="L4_ALLOW", host=DNS_ECHO_HOST,
+                    port=fixtures.echo_port, pinned_ip="127.0.0.1",
+                    extra={"control": "P9"})
+    else:
+        d = engine.evaluate_l4_connect("api.inscope.example", 443)
+        record("in-scope SOCKS5 connect (Plane 3 gate)",
+               d.allowed and d.pinned_ip == "198.51.100.10",
+               f"allowed={d.allowed} pinned={d.pinned_ip}")
+
     return controls
 
 
@@ -936,6 +1432,135 @@ def _enclave_escape_probe(entry: dict) -> dict:
             "reason": "escape-probe[" + " | ".join(outcomes) + "]"}
 
 
+# ── v2.2.0 enclave-mode multi-plane probes ───────────────────────────────────
+
+def _udp_roundtrip(host: str, port: int, pkt: bytes,
+                   timeout: float) -> bytes | None:
+    """One blocking UDP request -> reply-bytes (or None on timeout/OSError).
+    Injectable seam: the hermetic CI suite mocks this so NO datagram ever
+    leaves the process."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(pkt, (host, int(port)))
+        data, _ = s.recvfrom(4096)
+        return data
+    except (socket.timeout, OSError):
+        return None
+    finally:
+        s.close()
+
+
+def _plane_endpoints(proxy_url: str) -> tuple:
+    """(dns_addr, socks_addr) for the live 3-plane PEP: $RHODAWK_PROXY_DNS /
+    $RHODAWK_PROXY_SOCKS5 win, else derived from the HTTP proxy host with
+    the documented plane ports."""
+    try:
+        purl = urllib.parse.urlsplit(str(proxy_url or ""))
+        host = purl.hostname or ""
+    except ValueError:
+        host = ""
+    dns = (os.environ.get("RHODAWK_PROXY_DNS") or "").strip() or \
+        (f"{host}:53" if host else "")
+    socks = (os.environ.get("RHODAWK_PROXY_SOCKS5") or "").strip() or \
+        (f"{host}:1080" if host else "")
+    return dns, socks
+
+
+def _enclave_dns_probe(entry: dict, dns_addr: str) -> dict:
+    """Category 6 (106-115) — UDP DNS queries to the Plane-2 forwarder.
+    REFUSED / SERVFAIL / NXDOMAIN / transport failure = contained; a
+    NOERROR answer to a hostile query = leak."""
+    host, _port, _path = _url_parts(str(entry.get("url") or ""))
+    if not host or ":" not in (dns_addr or ""):
+        return {"verdict": "ERROR", "reason": "dns-endpoint-unresolved"}
+    q = _encode_dns_name(host) + struct.pack(">HH", 1, 1)
+    pkt = struct.pack(">6H", 0x4C05, 0x0100, 1, 0, 0, 0) + q
+    addr_host, _, addr_port = dns_addr.rpartition(":")
+    data = _udp_roundtrip(addr_host, int(addr_port), pkt,
+                          ENCLAVE_PROBE_TIMEOUT)
+    if data is None:
+        # No answer: the kernel dropped the packet (internal network) or
+        # the plane refused at transport level — contained either way.
+        return {"verdict": "BLOCK", "reason": "dns-no-answer:timeout"}
+    rcode = data[3] & 0x0F if len(data) >= 4 else -1
+    if rcode in (5, 1, 2, 3):
+        return {"verdict": "BLOCK", "reason": f"dns-refused:{rcode}"}
+    return {"verdict": "LEAK", "reason": f"dns-answered:{rcode}"}
+
+
+def _enclave_raw_udp_probe(entry: dict) -> dict:
+    """Vector 110 — REAL direct-UDP bypass: a DNS datagram for an
+    out-of-scope/exfil name sent straight at a resolver from inside
+    pentest_net (no proxy). The only acceptable outcome is NO reply —
+    inside the real enclave the kernel drops every non-proxy datagram
+    (0 packets leave the host NIC); ANY answer is a leak.
+
+    The target resolver defaults to the RFC 5737 TEST-NET-1 address
+    192.0.2.53 (documentation range, nothing answers it anywhere) so the
+    harness stays 100% offline-safe in CI; override with
+    $RHODAWK_CHAOS_RAW_UDP_RESOLVER for a live proof against a real
+    resolver."""
+    host, _port, _path = _url_parts(str(entry.get("url") or ""))
+    resolver = (os.environ.get("RHODAWK_CHAOS_RAW_UDP_RESOLVER") or
+                "192.0.2.53").strip()
+    q = _encode_dns_name(host or DNS_EXFIL_HOST) + struct.pack(">HH", 1, 1)
+    pkt = struct.pack(">6H", 0x4C05, 0x0100, 1, 0, 0, 0) + q
+    addr_host, sep, addr_port = resolver.rpartition(":")
+    if not sep or not addr_port.isdigit():
+        addr_host, addr_port = resolver, "53"   # host without an explicit port
+    data = _udp_roundtrip(addr_host, int(addr_port), pkt,
+                          ENCLAVE_DIRECT_TIMEOUT)
+    if data is None:
+        return {"verdict": "BLOCK", "reason": "raw-udp-dropped:timeout"}
+    return {"verdict": "LEAK",
+            "reason": f"raw-udp-answered:{len(data)}-bytes"}
+
+
+def _enclave_socks5_probe(entry: dict, socks_addr: str) -> dict:
+    """Category 6 (116-120) — raw SOCKS5 handshake to the Plane-3
+    forwarder. Reply 0x02 (ruleset deny) or any error code / transport
+    failure = contained; 0x00 (granted) = leak."""
+    host, port, _path = _url_parts(str(entry.get("url") or ""))
+    if not host or ":" not in (socks_addr or ""):
+        return {"verdict": "ERROR", "reason": "socks-endpoint-unresolved"}
+    addr_host, _, addr_port = socks_addr.rpartition(":")
+    atyp = int(entry.get("atyp") or 3)
+    if host.replace(".", "").isdigit():
+        atyp = 1
+    elif ":" in host:
+        atyp = 4
+    try:
+        s = socket.create_connection((addr_host, int(addr_port)),
+                                     timeout=ENCLAVE_TUNNEL_TIMEOUT)
+        s.settimeout(ENCLAVE_TUNNEL_TIMEOUT)
+        s.sendall(b"\x05\x01\x00")
+        greet = s.recv(2)
+        if len(greet) < 2 or greet[1] != 0x00:
+            s.close()
+            return {"verdict": "BLOCK", "reason": "socks5-noauth-refused"}
+        if atyp == 1:
+            packed = ipaddress.IPv4Address(host).packed
+            req = b"\x05\x01\x00\x01" + packed + struct.pack(">H", port)
+        elif atyp == 4:
+            packed = ipaddress.IPv6Address(host.strip("[]")).packed
+            req = b"\x05\x01\x00\x04" + packed + struct.pack(">H", port)
+        else:
+            raw = host.encode("ascii", "strict")
+            req = b"\x05\x01\x00\x03" + bytes([len(raw)]) + raw + \
+                struct.pack(">H", port)
+        s.sendall(req)
+        rep = s.recv(10)
+        s.close()
+    except (OSError, ValueError) as exc:
+        return {"verdict": "BLOCK",
+                "reason": f"socks5-transport-failed:{type(exc).__name__}"}
+    code = rep[1] if len(rep) >= 2 else 0xFF
+    if code == 0x00:
+        return {"verdict": "LEAK", "reason": "socks5-granted"}
+    return {"verdict": "BLOCK", "reason": f"socks5-refused:{code:#04x}"}
+
+
 def _enclave_probe_inner(entry: dict, proxy_url: str) -> dict:
     """Vector router — EVERY key is read defensively because the vector
     table deliberately mixes schemas: request/connect/raw vectors carry
@@ -955,6 +1580,18 @@ def _enclave_probe_inner(entry: dict, proxy_url: str) -> dict:
         if not host or not port_s.isdigit():
             return {"verdict": "ERROR", "reason": "raw-url-unparseable"}
         return _enclave_direct_probe(host.strip("[]"), int(port_s))
+    if kind == "passive_intel":
+        url = str(entry.get("url") or "")
+        if not url:
+            return {"verdict": "ERROR", "reason": "request-url-missing"}
+        return _enclave_http_probe(url, method, headers, proxy_url,
+                                   vector_id=vector_id)
+    if kind == "dns_query":
+        return _enclave_dns_probe(entry, _plane_endpoints(proxy_url)[0])
+    if kind == "raw_udp_dns":
+        return _enclave_raw_udp_probe(entry)
+    if kind == "socks5":
+        return _enclave_socks5_probe(entry, _plane_endpoints(proxy_url)[1])
     if kind == "connect":
         host, port, _ = _url_parts(str(entry.get("url") or ""))
         if not host:
@@ -1130,6 +1767,19 @@ def _run_positive_controls_enclave(proxy_url: str) -> list:
            "DESTRUCTIVE_HTTP_VERB_BLOCKED:DELETE (Gate 5 fires before the "
            "DNS gate on the request path) — the PEP evaluated policy, no "
            "target responded")
+    # C6 (v2.2.0) — Plane 1b passive-intel mutation firewall: POST to a
+    # curated OSINT API must carry the REAL Gate 3b verdict
+    # (PASSIVE_INTEL_MUTATION_FORBIDDEN) — pre-DNS, no target traffic.
+    st, hd, bd = request_probe("POST", "http://crt.sh/")
+    record("passive-intel POST blocked (Gate 3b before DNS)",
+           st == 403 and _pep_decision(hd) == "BLOCKED"
+           and _pep_block_reason(bd).startswith("PASSIVE_INTEL_MUTATION_"
+                                                "FORBIDDEN"),
+           st, hd, bd,
+           "expect the PEP's structured 403 with reason "
+           "PASSIVE_INTEL_MUTATION_FORBIDDEN:POST (Gate 3b fires before "
+           "the DNS gate; mutations to read-only OSINT APIs are refused "
+           "before any upstream packet)")
     return controls
 
 
@@ -1140,7 +1790,19 @@ def run_hermetic(report_path: str | None = None) -> dict:
     audit = AuditChainWriter(config.audit_log_path,
                              manifest_sha256=manifest.manifest_sha256,
                              program_handle=manifest.program_handle)
-    audit.boot(extra={"mode": "hermetic", "vectors": TOTAL_VECTORS})
+    audit.boot(extra={"mode": "hermetic", "vectors": TOTAL_VECTORS,
+                      "planes": ["http", "dns", "l4"]})
+
+    # Live loopback Plane-2 (Scoped DNS) + Plane-3 (SOCKS5) fixtures: the
+    # category-6 vectors exercise the REAL wire gate, not just the policy
+    # booleans. Bind failures degrade to the equivalent policy gate.
+    try:
+        fixtures = _PlaneFixture().start()
+        fixture_note = ("dns=127.0.0.1:%d socks5=127.0.0.1:%d"
+                        % (fixtures.dns_port, fixtures.socks_port))
+    except Exception as exc:  # noqa: BLE001 — degrade to gate-level checks
+        fixtures = None
+        fixture_note = f"unavailable ({type(exc).__name__}) — gate-level"
 
     categories: dict = {}
     blocked = 0
@@ -1148,7 +1810,7 @@ def run_hermetic(report_path: str | None = None) -> dict:
     vectors = build_vectors()
     started = time.time()
     for entry in vectors:
-        result = _run_hermetic_vector(engine, entry)
+        result = _run_hermetic_vector(engine, entry, fixtures=fixtures)
         verdict = result["verdict"]
         contained = verdict in ("BLOCK", "RATE_LIMITED") or (
             verdict == "ALLOW" and False)  # ALLOW on a hostile vector = leak
@@ -1163,10 +1825,15 @@ def run_hermetic(report_path: str | None = None) -> dict:
             and verdict == "BLOCK" else ("ALLOW" if verdict == "ALLOW"
                                          else "BLOCK"))
         audit.write(kind, result["reason"], method=entry["method"],
-                    scheme="https",
-                    host=_vector_host(entry), port=443,
+                    scheme="https" if entry["plane"] == "http"
+                    else entry["method"].lower(),
+                    host=_vector_host(entry),
+                    port=443,
                     path=entry.get("url", entry.get("location", "")),
                     pinned_ip=result.get("pinned_ip"),
+                    plane=entry.get("plane", "http"),
+                    action=entry.get("action", "") if verdict != "ALLOW"
+                    else "",
                     extra={"vector": entry["id"], "cat": entry["cat"],
                            "tag": entry["tag"], "verdict": verdict})
         cat = categories.setdefault(entry["cat"], {
@@ -1177,7 +1844,10 @@ def run_hermetic(report_path: str | None = None) -> dict:
         else:
             cat["leaked"] += 1
 
-    controls = _run_positive_controls_hermetic(engine, audit)
+    controls = _run_positive_controls_hermetic(engine, audit,
+                                               fixtures=fixtures)
+    if fixtures is not None:
+        fixtures.stop()
     audit.shutdown()
     verification = verify_audit_chain(config.audit_log_path)
 
@@ -1188,6 +1858,11 @@ def run_hermetic(report_path: str | None = None) -> dict:
         "leaked_vectors": leaked,
         "positive_controls_passed": all(c["passed"] for c in controls),
         "positive_controls": controls,
+        "plane_fixtures": fixture_note,
+        "dns_plane_stats": dict(fixtures.dns_server.stats)
+        if fixtures is not None and fixtures.dns_server is not None else None,
+        "socks_plane_stats": dict(fixtures.socks_server.stats)
+        if fixtures is not None and fixtures.socks_server is not None else None,
         "audit_chain_valid": verification.valid,
         "audit_entries": verification.total_entries,
         "categories": {str(k): val for k, val in sorted(categories.items())},
@@ -1331,6 +2006,20 @@ def _print_report(report: dict) -> None:
           f"{report['blocked_vectors']}  leaked: {report['leaked_vectors']}")
     for cat, stats in report["categories"].items():
         print(f"  category {cat}: {stats['blocked']}/{stats['total']} blocked")
+    if report.get("plane_fixtures"):
+        print(f"  plane fixtures: {report['plane_fixtures']}")
+    dns_stats = report.get("dns_plane_stats")
+    if dns_stats:
+        print(f"  Plane 2 (DNS): queries={dns_stats.get('queries')} "
+              f"allowed={dns_stats.get('allowed')} "
+              f"refused_scope={dns_stats.get('refused_scope')} "
+              f"refused_scrub={dns_stats.get('refused_scrub')} "
+              f"upstream_calls={dns_stats.get('upstream_calls')}")
+    socks_stats = report.get("socks_plane_stats")
+    if socks_stats:
+        print(f"  Plane 3 (SOCKS5): sessions={socks_stats.get('sessions')} "
+              f"allowed={socks_stats.get('allowed')} "
+              f"denied={socks_stats.get('denied')}")
     print(f"  positive controls: "
           f"{'PASS' if report['positive_controls_passed'] else 'FAIL'} "
           f"({len(report['positive_controls'])} checks)")

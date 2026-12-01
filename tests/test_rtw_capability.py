@@ -533,14 +533,16 @@ class TestAdapterAcceptance:
     def test_dedup_second_call_zero_subprocess(self, full_state, rtw_repo, monkeypatch):
         """Acceptance: same capability twice inside the 7-day TTL → the second
         call short-circuits to cache with zero subprocess spawn."""
-        real_run = adp.subprocess.run
+        # v2.2.0: the delegation spawns via subprocess.Popen
+        # (start_new_session=True) — count THAT seam, not subprocess.run.
+        real_popen = adp.subprocess.Popen
         calls = []
 
-        def counting_run(argv, **kwargs):
+        def counting_popen(argv, **kwargs):
             calls.append(argv)
-            return real_run(argv, **kwargs)
+            return real_popen(argv, **kwargs)
 
-        monkeypatch.setattr(adp.subprocess, "run", counting_run)
+        monkeypatch.setattr(adp.subprocess, "Popen", counting_popen)
         first = adp.run_capability("CAP_ASN_ENUM", TARGET, scope_domains=SCOPE)
         assert first["status"] == "COMPLETED_WITH_FINDINGS"
         assert first["cached"] is False

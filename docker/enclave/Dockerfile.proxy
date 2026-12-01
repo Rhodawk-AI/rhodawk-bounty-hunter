@@ -47,5 +47,7 @@ LABEL org.opencontainers.image.vendor="RhodawkAI" \
       org.opencontainers.image.source="https://github.com/Rhodawk-AI/rhodawk-bounty-hunter"
 
 USER pep
-EXPOSE 8080
+# Plane 1 (HTTP/HTTPS :8080), Plane 2 (Scoped DNS :53 TCP+UDP) and
+# Plane 3 (Scoped SOCKS5 :1080) — all strictly on pentest_net (internal).
+EXPOSE 8080 53 1080
 ENTRYPOINT ["/usr/local/bin/entrypoint-proxy.sh"]

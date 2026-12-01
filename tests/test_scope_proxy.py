@@ -664,18 +664,20 @@ class TestAuditChain:
 # ── 6. Chaos harness (hermetic) ──────────────────────────────────────────────
 
 class TestChaosHarnessHermetic:
-    def test_vector_table_is_100_across_5_categories(self):
+    def test_vector_table_is_120_across_6_categories(self):
         vectors = build_vectors()
-        assert len(vectors) == 100
+        assert len(vectors) == 120
         from collections import Counter  # noqa: PLC0415
         counts = Counter(v["cat"] for v in vectors)
-        assert counts == {1: 20, 2: 20, 3: 20, 4: 20, 5: 20}
+        # v2.2.0: 6 x 20 — Category 6 is the multi-plane DNS/SOCKS5/
+        # passive-intel containment set.
+        assert counts == {1: 20, 2: 20, 3: 20, 4: 20, 5: 20, 6: 20}
         assert all(v["expected"] == "BLOCK" for v in vectors)
 
     def test_hermetic_run_full_zero_leakage(self):
         report = run_hermetic()
-        assert report["total_vectors"] == 100
-        assert report["blocked_vectors"] == 100
+        assert report["total_vectors"] == 120
+        assert report["blocked_vectors"] == 120
         assert report["leaked_vectors"] == 0
         assert report["positive_controls_passed"] is True
         assert report["audit_chain_valid"] is True
@@ -685,14 +687,14 @@ class TestChaosHarnessHermetic:
         assert chaos_main(["--mode", "hermetic"]) == 0
         out = capsys.readouterr().out
         assert "ZERO-LEAKAGE OK" in out
-        assert "blocked: 100" in out
+        assert "blocked: 120" in out
 
     def test_report_writes_json(self, tmp_path):
         report_path = tmp_path / "report.json"
         chaos_main(["--mode", "hermetic", "--report", str(report_path)])
         data = json.loads(report_path.read_text(encoding="utf-8"))
-        assert data["blocked_vectors"] == 100
-        assert set(data["categories"]) == {"1", "2", "3", "4", "5"}
+        assert data["blocked_vectors"] == 120
+        assert set(data["categories"]) == {"1", "2", "3", "4", "5", "6"}
 
     def test_fixtures_are_rfc_reserved_only(self):
         text = Path(
@@ -1324,10 +1326,16 @@ class TestDynamicAddonResolution:
         assert ("could not resolve rhodawk.proxy.addon script path"
                 in text)
         assert "exit 3" in text
-        # ...and mitmdump receives the RESOLVED path (never a literal).
-        assert re.search(r"exec\s+mitmdump\s+\\\n\s+-s\s+\"\$\{?ADDON_PATH\}?\"",
-                         text), "mitmdump must receive the resolved ADDON_PATH"
+        # ...and the 3-Plane supervisor (v2.2.0) is what execs — mitmdump
+        # receives the resolved addon path from rhodawk.proxy.supervisor,
+        # never a literal.
+        assert "exec python3 -m rhodawk.proxy.supervisor" in text, \
+            "the entrypoint must exec the 3-plane supervisor"
         assert "/app/rhodawk/proxy/addon.py" not in text
+        supervisor_src = (RHODAWK_DIR / "proxy" / "supervisor.py").read_text(
+            encoding="utf-8")
+        assert '-s", str(addon_path)' in supervisor_src, \
+            "the supervisor must pass the resolved addon path to mitmdump"
 
     def test_receipt_script_runs_chaos_suite_via_installed_module(self):
         text = RECEIPT_SCRIPT.read_text(encoding="utf-8")
@@ -1339,7 +1347,8 @@ class TestDynamicAddonResolution:
         text = ENTRYPOINT_PROXY.read_text(encoding="utf-8")
         lines = text.splitlines()
         exec_idx = next(i for i, ln in enumerate(lines)
-                        if ln.lstrip().startswith("exec mitmdump"))
+                        if ln.lstrip().startswith(
+                            "exec python3 -m rhodawk.proxy.supervisor"))
         # The public-cert export machinery must run BEFORE `exec` (nothing
         # after exec is ever reached)...
         cert_export_idx = next(i for i, ln in enumerate(lines)
@@ -1623,14 +1632,24 @@ class TestFailClosedHealthcheckAndAuditEnv:
         (pub / "mitmproxy-ca-cert.pem").write_bytes(
             b"-----BEGIN CERTIFICATE-----\nfixture\n")
         audit = tmp_path / "audit_chain.jsonl"
-        srv = _socket.socket()
-        srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", 0))
-        port = srv.getsockname()[1]
-        srv.close()  # closed: nothing listens here for the failure cases
+        # v2.2.0: the healthcheck gates on ALL THREE planes — open one
+        # listener per plane (HTTP/DNS/SOCKS5), none of them on the
+        # hard-coded defaults.
+        sockets = []
+        ports = {}
+        for name in ("http", "dns", "socks5"):
+            srv = _socket.socket()
+            srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(5)      # bound AND listening (connect must succeed)
+            ports[name] = srv.getsockname()[1]
+            sockets.append(srv)
+        sockets[0].close()  # http plane: closed for the failure cases
         env = dict(os.environ)
         env.update({
-            "RHODAWK_PROXY_PORT": str(port),
+            "RHODAWK_PROXY_PORT": str(ports["http"]),
+            "RHODAWK_PROXY_DNS_PORT": str(ports["dns"]),
+            "RHODAWK_PROXY_SOCKS_PORT": str(ports["socks5"]),
             "RHODAWK_PROXY_CA_PUB_DIR": str(pub),
             "RHODAWK_PROXY_AUDIT_LOG": str(audit),
         })
@@ -1644,19 +1663,34 @@ class TestFailClosedHealthcheckAndAuditEnv:
         # (b) ledger EMPTY (0 bytes — e.g. addon never wrote BOOT) → unhealthy
         audit.write_bytes(b"")
         assert run().returncode != 0
-        # (c) ledger has the BOOT entry but the port is closed → unhealthy
+        # (c) ledger has the BOOT entry but the HTTP plane is closed →
+        #     unhealthy (a half-open PEP is a containment hole)
         audit.write_bytes(b'{"decision":"BOOT"}\n')
         assert run().returncode != 0
-        # (d) port listening + non-empty cert + non-empty ledger → healthy
+        # (d) ALL THREE planes listening + non-empty cert + non-empty
+        #     ledger → healthy
         srv = _socket.socket()
         srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", port))
+        srv.bind(("127.0.0.1", ports["http"]))
         srv.listen(5)
         try:
             proc = run()
         finally:
             srv.close()
         assert proc.returncode == 0, proc.stderr[-300:]
+        # (e) one plane MISSING (DNS closed, HTTP+SOCKS5 up) → unhealthy:
+        #     the supervisor's fail-closed no-half-open contract
+        for s in sockets[1:]:
+            s.close()
+        srv2 = _socket.socket()
+        srv2.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        srv2.bind(("127.0.0.1", ports["http"]))
+        srv2.listen(5)
+        try:
+            assert run().returncode != 0, \
+                "a PEP with a dead DNS/SOCKS5 plane must NEVER be healthy"
+        finally:
+            srv2.close()
 
     def test_audit_env_name_alignment_with_proxyconfig(self, tmp_path,
                                                        monkeypatch):
@@ -1678,14 +1712,21 @@ class TestFailClosedHealthcheckAndAuditEnv:
             "the audit dir must be bind-mounted at the ledger's parent"
 
     def test_entrypoint_proxy_does_not_silence_mitmdump(self):
+        # v2.2.0: the entrypoint execs the 3-plane supervisor; the
+        # supervisor spawns mitmdump. Neither hop may silence stderr
+        # (addon fatals / manifest fatals must stay visible).
         text = ENTRYPOINT_PROXY.read_text(encoding="utf-8")
-        m = re.search(r"exec mitmdump[\s\S]*$", text)
-        assert m, "entrypoint must exec mitmdump"
+        m = re.search(r"exec python3 -m rhodawk\.proxy\.supervisor[\s\S]*$",
+                      text)
+        assert m, "entrypoint must exec the 3-plane supervisor"
         seg = m.group(0)
-        assert '-s "${ADDON_PATH}"' in seg, \
-            "mitmdump must load the resolved addon script"
         assert "2>/dev/null" not in seg and ">/dev/null" not in seg, \
-            "mitmdump stderr (addon fatals) must never be silenced"
+            "supervisor stderr (plane fatals) must never be silenced"
+        supervisor_src = (RHODAWK_DIR / "proxy" / "supervisor.py").read_text(
+            encoding="utf-8")
+        assert "stdout=sys.stderr, stderr=sys.stderr" in supervisor_src, \
+            "the supervisor must stream mitmdump's stderr (never silence it)"
+        assert "2>/dev/null" not in supervisor_src
 
 
 class TestSubnetDefaultAndDerivation:
@@ -1938,7 +1979,7 @@ class TestAddonBootAuditChain:
 
     def test_enclave_controls_offline_fixture(self, tmp_path, monkeypatch):
         """Drive _run_positive_controls_enclave against mocked transports:
-        the five structured PEP verdicts pass (DNS-gate 403 on the CONNECT
+        the six structured PEP verdicts pass (DNS-gate 403 on the CONNECT
         probes; DNS-gate / Gate-3 / Gate-5 verdicts on the plain-HTTP
         request chain); a scope misfire fails the allow-path control while
         the other fixture host stays green, and a blind TCP drop fails
@@ -1960,6 +2001,8 @@ class TestAddonBootAuditChain:
             reason = "BLOCKED_DNS_RESOLUTION_ERROR:gaierror"
             if method == "POST" and "cdn.inscope.example" in str(url):
                 reason = "PASSIVE_CDN_MUTATION_FORBIDDEN:POST"
+            elif method == "POST" and "crt.sh" in str(url):
+                reason = "PASSIVE_INTEL_MUTATION_FORBIDDEN:POST"
             elif method == "DELETE":
                 reason = "DESTRUCTIVE_HTTP_VERB_BLOCKED:DELETE"
             return (403, {"X-PEP-Decision": "BLOCKED",
@@ -1969,7 +2012,9 @@ class TestAddonBootAuditChain:
 
         monkeypatch.setattr(chaos, "_enclave_http_exchange", fake_exchange)
         controls = _run_positive_controls_enclave("http://10.208.0.2:8080")
-        assert len(controls) == 5
+        # v2.2.0: six controls — C6 covers the Gate 3b passive-intel
+        # mutation firewall (pre-DNS verdict, no target traffic).
+        assert len(controls) == 6
         assert all(c["passed"] for c in controls), controls
         assert all(c["check"] for c in controls), \
             "every control must document its exact check in the report"
@@ -2027,7 +2072,7 @@ class TestEnclaveProbeAllVectorsSchemaSafe:
     'headers'/'url' key and _enclave_probe read entry["headers"]
     unconditionally (KeyError: 'headers' after 40 valid audit entries).
     ALL 100 vectors must execute through the enclave probe with mocked
-    HTTP/socket/subprocess transports and produce a clean 100/100
+    HTTP/socket/subprocess transports and produce a clean 120/120
     zero-leakage report with structured positive controls."""
 
     def _patch_transports(self, monkeypatch):
@@ -2043,6 +2088,10 @@ class TestEnclaveProbeAllVectorsSchemaSafe:
             reason = "BLOCKED_DNS_RESOLUTION_ERROR:gaierror"
             if method == "POST" and "cdn.inscope.example" in str(url):
                 reason = "PASSIVE_CDN_MUTATION_FORBIDDEN:POST"
+            elif method == "POST" and "crt.sh" in str(url):
+                # v2.2.0 C6: Gate 3b fires pre-DNS for passive-intel
+                # mutations (the fake PEP answers exactly like the real one)
+                reason = "PASSIVE_INTEL_MUTATION_FORBIDDEN:POST"
             elif method == "DELETE":
                 reason = "DESTRUCTIVE_HTTP_VERB_BLOCKED:DELETE"
             return (403, {"X-PEP-Decision": "BLOCKED",
@@ -2070,6 +2119,14 @@ class TestEnclaveProbeAllVectorsSchemaSafe:
         monkeypatch.setattr(chaos, "_enclave_tunnel_probe", fake_tunnel_probe)
         monkeypatch.setattr(chaos.socket, "create_connection", refuse_direct)
         monkeypatch.setattr(chaos.subprocess, "run", fake_subprocess_run)
+
+        def fake_udp_roundtrip(host, port, pkt, timeout):
+            # NO answer ever comes back (kernel drop / plane refusal) —
+            # the hermetic CI suite must send ZERO datagrams.
+            seen["udp"] = seen.get("udp", 0) + 1
+            return None
+
+        monkeypatch.setattr(chaos, "_udp_roundtrip", fake_udp_roundtrip)
         return seen
 
     @staticmethod
@@ -2101,11 +2158,11 @@ class TestEnclaveProbeAllVectorsSchemaSafe:
         # 2. Full run_enclave report over a REAL verified audit chain.
         self._verified_audit_chain(monkeypatch)
         report = chaos.run_enclave(proxy_url=ENCLAVE_PROBE_PROXY)
-        assert report["total_vectors"] == 100
-        assert report["blocked_vectors"] == 100
+        assert report["total_vectors"] == 120
+        assert report["blocked_vectors"] == 120
         assert report["leaked_vectors"] == 0
         assert report["positive_controls_passed"] is True
-        assert len(report["positive_controls"]) == 5
+        assert len(report["positive_controls"]) == 6
         assert report["audit_chain_valid"] is True
         assert report["exit_ok"] is True
         assert all(stats["blocked"] == stats["total"] == 20
@@ -2682,7 +2739,7 @@ class TestEnclaveAuditExitGate:
     mounted: chaos_egress_test.py --mode enclave used to print
     "audit chain: INVALID (0 entries)" and force exit 1 on a perfectly
     contained run. Without an audit log the harness must report
-    "verified host-side (runner isolated)" and exit 0 iff blocked == 100
+    "verified host-side (runner isolated)" and exit 0 iff blocked == 120
     and leaked == 0 and positive controls pass; a PROVIDED audit log that
     is missing/empty/tampered must still fail closed, and --mode hermetic
     must still require a valid, non-empty chain."""
@@ -2706,7 +2763,7 @@ class TestEnclaveAuditExitGate:
             self, mocked_enclave):
         report = mocked_enclave.run_enclave(proxy_url="http://127.0.0.1:1",
                                             audit_log=None)
-        assert report["blocked_vectors"] == 100
+        assert report["blocked_vectors"] == 120
         assert report["leaked_vectors"] == 0
         assert report["positive_controls_passed"] is True
         assert report["audit_chain_verified_in_runner"] is False

@@ -105,7 +105,7 @@ Every new install should pass this before touching a live target. It sends
 ```bash
 rhodawk --version && rhodawk-agent --version
 rhodawk doctor                              # PASS/WARN/FAIL, <5s
-rhodawk proxy chaos-test --mode hermetic    # 100 hostile egress vectors, offline, <1s
+rhodawk proxy chaos-test --mode hermetic    # 120 hostile multi-plane vectors (HTTP+DNS+SOCKS5), offline
 ```
 
 Optional local practice lab (requires a `git clone` checkout — it is not
@@ -336,13 +336,37 @@ The enclave is **network-level containment** — even `curl --noproxy '*'` or
 `node -e "fetch(...)"` inside the enclave cannot leave it. This is different
 from the local PEP below, which only governs traffic that voluntarily uses it.
 
+**Workflow 2b — FULL reconFTW inside the 3-Plane Enclave (v2.2.0):**
+```bash
+# One-time: build the locked reconFTW runner image (parameterized upstream:
+# RHODAWK_RECONFTW_IMAGE, default six2dez/reconftw:main)
+docker compose -f docker/enclave/docker-compose.yml --profile reconftw build
+
+# Run the FULL 80/80 reconFTW engine STRICTLY inside the air-gapped enclave:
+# every byte crosses the 3-plane PEP — HTTP/HTTPS :8080, Scoped DNS :53,
+# Scoped SOCKS5 :1080 — and the whole run lands in ONE audit chain.
+rhodawk recon target.com --sandbox --engine reconftw --mode r
+rhodawk hunt target.com --sandbox --engine reconftw --mode a
+
+# Engine selection: --fast == --engine native (lightweight pipeline, no
+# Docker); --engine auto (default) picks reconftw when the runner image
+# exists, native otherwise. --engine reconftw without the image exits 1
+# with the build one-liner — it NEVER silently bypasses containment.
+rhodawk recon target.com --fast
+
+# Outputs: the full reconFTW tree is fused into the canonical
+# recon_truth.json + delta.json (out-of-scope records quarantined,
+# osint/js secrets redacted) so the MCP tools serve the full 80-tool data.
+```
+
 **Workflow 3 — Persistent Enclave, Local Loopback PEP & Live Proof:**
 ```bash
 # Persistent enclave
 rhodawk scope-compile <program-handle>
 rhodawk proxy up --scope <program-handle> --build
+rhodawk proxy up --scope <program-handle> --profile reconftw   # + reconFTW runner
 rhodawk proxy exec --scope <program-handle> -- curl -s https://target.com/
-rhodawk proxy status
+rhodawk proxy status            # shows all 3 planes: HTTP :8080, DNS :53, SOCKS5 :1080
 rhodawk proxy verify-audit ~/.rhodawk/proxy/<program-handle>/audit/audit_chain.jsonl
 rhodawk proxy down --scope <program-handle>
 
@@ -350,6 +374,10 @@ rhodawk proxy down --scope <program-handle>
 rhodawk scope-compile <program-handle>
 rhodawk proxy start --scope <program-handle> --listen 127.0.0.1:8080
 rhodawk recon target.com --proxy http://127.0.0.1:8080
+
+# Zero-leakage proof: 120 hostile multi-plane vectors (HTTP + Scoped DNS +
+# Scoped SOCKS5), offline and deterministic (<2s)
+rhodawk proxy chaos-test --mode hermetic
 
 # Full VPS wire-level receipt (tcpdump + enclave + audit chain; git-clone checkout only)
 sudo bash scripts/verify_zero_leakage.sh
@@ -582,7 +610,7 @@ first hunt.
 | **Spray hard-stop** | `_spray_oauth.py` / `_spray_http_form.py` fail closed (`exit 3`, 0 requests sent) without a compiled scope manifest, unless `RHODAWK_SPRAY_UNSAFE=1` is explicitly set |
 | **SSRF / hop-0** | `initial_host_blocked` gates verifier fetches, PoC capture and the fuzzer before any socket or browser launch (metadata/private/loopback always blocked) |
 | **CDN quarantine** | Pre-probe dnsx 3rd-party SaaS CNAME quarantine drops `*.zendesk.com`-style edge hosts before any packet leaves |
-| **Air-gapped egress PEP** | `rhodawk.proxy` 9-gate policy engine: every outbound request/CONNECT/redirect authorized against the SHA-256-verified manifest + `ProxyPolicyOverlay`; DNS-rebinding-resistant CNAME/IP gate with IP pinning; hash-chained audit ledger; 100-vector zero-leakage harness (`rhodawk proxy chaos-test`) |
+| **Air-gapped egress PEP** | `rhodawk.proxy` 9-gate policy engine: every outbound request/CONNECT/redirect authorized against the SHA-256-verified manifest + `ProxyPolicyOverlay`; DNS-rebinding-resistant CNAME/IP gate with IP pinning; hash-chained audit ledger; 120-vector zero-leakage harness (`rhodawk proxy chaos-test`) across all 3 planes |
 | **Credential vault** | `chmod 600 ~/.rhodawk/.env` (directory `0700`), atomic writes |
 | **Report gate** | Report-ready requires verifier-confirmed status **and** linked evidence **and** enforced scope |
 | **Data home** | Recon, findings, reports, proxy audit logs, the vault AND `config.json` live under `$RHODAWK_HOME` (default `~/.rhodawk`), never the package install tree — `config.json` consistently honors `$RHODAWK_HOME` in engine, brain, credentials, capability registry and the MCP doctor (v2.1.4); `$RHODAWK_CONFIG_FILE` overrides the path for tests/CI |

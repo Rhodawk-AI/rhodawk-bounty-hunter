@@ -348,12 +348,12 @@ class TestVersionMetadata:
 
     def test_all_release_files_carry_214(self):
         import rhodawk
-        assert rhodawk.__version__ == "2.1.4"
+        assert rhodawk.__version__ == "2.2.0"
         pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        assert 'version = "2.1.4"' in pyproject
+        assert 'version = "2.2.0"' in pyproject
         npm = json.loads(
             (REPO_ROOT / "npm" / "package.json").read_text(encoding="utf-8"))
-        assert npm["version"] == "2.1.4"
+        assert npm["version"] == "2.2.0"
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json")
                             .read_text(encoding="utf-8"))
-        assert plugin["version"] == "2.1.4"
+        assert plugin["version"] == "2.2.0"

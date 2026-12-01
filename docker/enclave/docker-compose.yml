@@ -46,6 +46,8 @@ services:
     environment:
       HOME: "/tmp"
       RHODAWK_PROXY_PORT: "${RHODAWK_PROXY_PORT:-8080}"
+      RHODAWK_PROXY_DNS_PORT: "${RHODAWK_PROXY_DNS_PORT:-53}"
+      RHODAWK_PROXY_SOCKS_PORT: "${RHODAWK_PROXY_SOCKS_PORT:-1080}"
       RHODAWK_PROXY_BIND_HOST: "0.0.0.0"
       RHODAWK_SCOPE_MANIFEST: "/etc/rhodawk/compiled_scope.json"
       RHODAWK_PROXY_POLICY_FILE: ""
@@ -55,6 +57,10 @@ services:
       RHODAWK_PROXY_CA_PUB_DIR: "/var/lib/rhodawk-proxy/ca-pub"
       RHODAWK_PROXY_DNS_TIMEOUT: "${RHODAWK_PROXY_DNS_TIMEOUT:-2.0}"
       RHODAWK_PROXY_MAX_CNAME_HOPS: "${RHODAWK_PROXY_MAX_CNAME_HOPS:-8}"
+      # Plane 2 upstream resolvers (comma-separated; empty = derive from
+      # /etc/resolv.conf non-loopback nameservers, else the documented
+      # fallback pool). Configurable, never hardcoded.
+      RHODAWK_PROXY_DNS_UPSTREAMS: "${RHODAWK_PROXY_DNS_UPSTREAMS:-}"
     volumes:
       # Scope authority (SHA-256 verified by the addon at boot — fail-closed).
       - ${RHODAWK_SCOPE_MANIFEST}:/etc/rhodawk/compiled_scope.json:ro
@@ -74,15 +80,18 @@ services:
       egress_net: {}
     expose:
       - "${RHODAWK_PROXY_PORT:-8080}"
-    # Fail-closed health gate: Healthy ONLY when (1) the proxy TCP port is
-    # listening, (2) the PUBLIC CA cert exists and is non-empty, AND (3) the
-    # hash-chained audit ledger exists and is non-empty — i.e. the
-    # ScopeEnforcementAddon actually initialized and flushed its BOOT entry
-    # (a bare mitmdump running without the enforcement addon must never
-    # pass). Any socket/OSError or zero-byte file exits non-zero.
+      - "${RHODAWK_PROXY_DNS_PORT:-53}"
+      - "${RHODAWK_PROXY_SOCKS_PORT:-1080}"
+    # Fail-closed health gate: Healthy ONLY when (1) ALL THREE planes are
+    # listening (HTTP :8080, DNS :53 TCP, SOCKS5 :1080), (2) the PUBLIC CA
+    # cert exists and is non-empty, AND (3) the hash-chained audit ledger
+    # exists and is non-empty — i.e. the 3-plane supervisor actually
+    # initialized (a bare mitmdump without the enforcement addon, or a
+    # supervisor missing one plane, must never pass). Any socket/OSError or
+    # zero-byte file exits non-zero.
     healthcheck:
       test: ["CMD", "python", "-c",
-             "import socket,sys,os; s=socket.create_connection(('127.0.0.1', int(os.environ.get('RHODAWK_PROXY_PORT','8080'))), timeout=3); s.close(); pub=os.environ.get('RHODAWK_PROXY_CA_PUB_DIR','/var/lib/rhodawk-proxy/ca-pub')+'/mitmproxy-ca-cert.pem'; audit=os.environ.get('RHODAWK_PROXY_AUDIT_LOG','/var/log/rhodawk-proxy/audit_chain.jsonl'); sys.exit(0 if (os.path.isfile(pub) and os.path.getsize(pub)>0 and os.path.isfile(audit) and os.path.getsize(audit)>0) else 1)"]
+             "import socket,sys,os; ports=(int(os.environ.get('RHODAWK_PROXY_PORT','8080')), int(os.environ.get('RHODAWK_PROXY_DNS_PORT','53')), int(os.environ.get('RHODAWK_PROXY_SOCKS_PORT','1080'))); [socket.create_connection(('127.0.0.1', p), timeout=3).close() for p in ports]; pub=os.environ.get('RHODAWK_PROXY_CA_PUB_DIR','/var/lib/rhodawk-proxy/ca-pub')+'/mitmproxy-ca-cert.pem'; audit=os.environ.get('RHODAWK_PROXY_AUDIT_LOG','/var/log/rhodawk-proxy/audit_chain.jsonl'); sys.exit(0 if (os.path.isfile(pub) and os.path.getsize(pub)>0 and os.path.isfile(audit) and os.path.getsize(audit)>0) else 1)"]
       interval: 3s
       timeout: 5s
       retries: 30
@@ -106,6 +115,8 @@ services:
       HOME: "/home/hunter"
       RHODAWK_PROXY_IP: "${RHODAWK_PROXY_IP:-10.208.0.2}"
       RHODAWK_PROXY_PORT: "${RHODAWK_PROXY_PORT:-8080}"
+      RHODAWK_PROXY_DNS_PORT: "${RHODAWK_PROXY_DNS_PORT:-53}"
+      RHODAWK_PROXY_SOCKS_PORT: "${RHODAWK_PROXY_SOCKS_PORT:-1080}"
       RHODAWK_PROXY_CA_PUB_DIR: "/etc/rhodawk/ca"
       RHODAWK_SCOPE_MANIFEST: "/etc/rhodawk/compiled_scope.json"
       RHODAWK_HOME: "/home/hunter/.rhodawk"
@@ -133,6 +144,69 @@ services:
       - ${RHODAWK_RUNNER_DATA_DIR}:/home/hunter/.rhodawk:rw
       # The same verified scope authority, read-only.
       - ${RHODAWK_SCOPE_MANIFEST}:/etc/rhodawk/compiled_scope.json:ro
+    networks:
+      - pentest_net          # ONLY this network: zero direct internet gateway
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: "no"
+
+  # v2.2.0: the FULL reconFTW runner (profile "reconftw"). Attached ONLY to
+  # pentest_net (internal: true) — every packet crosses the 3-plane PEP:
+  #   HTTP/HTTPS :8080 (HTTP_PROXY/HTTPS_PROXY), Scoped DNS :53 (dns:),
+  #   Scoped SOCKS5 :1080 (ALL_PROXY socks5:// / proxychains.conf).
+  # Started by `rhodawk proxy up --profile reconftw --scope <handle>` or
+  # `docker compose --profile reconftw up -d rhodawk-enclave-reconftw`.
+  rhodawk-enclave-reconftw:
+    build:
+      context: ${RHODAWK_BUILD_CONTEXT:-../..}
+      dockerfile: docker/enclave/Dockerfile.reconftw
+      args:
+        RECONFTW_IMAGE: "${RHODAWK_RECONFTW_IMAGE:-six2dez/reconftw:main}"
+    image: ${RHODAWK_RECONFTW_RUNNER_IMAGE:-rhodawk-enclave-reconftw:latest}
+    container_name: ${RHODAWK_ENCLAVE_PROJECT:-rhodawk-enclave}-reconftw
+    user: "${RHODAWK_RECONFTW_USER:-${RHODAWK_RUNNER_USER:-10002:10002}}"
+    profiles:
+      - reconftw
+    init: true
+    command: ["sleep", "infinity"]
+    environment:
+      HOME: "/tmp/rhodawk-reconftw-home"
+      RHODAWK_PROXY_IP: "${RHODAWK_PROXY_IP:-10.208.0.2}"
+      RHODAWK_PROXY_PORT: "${RHODAWK_PROXY_PORT:-8080}"
+      RHODAWK_PROXY_DNS_PORT: "${RHODAWK_PROXY_DNS_PORT:-53}"
+      RHODAWK_PROXY_SOCKS_PORT: "${RHODAWK_PROXY_SOCKS_PORT:-1080}"
+      RHODAWK_PROXY_CA_PUB_DIR: "/etc/rhodawk/ca"
+      RHODAWK_SCOPE_MANIFEST: "/etc/rhodawk/compiled_scope.json"
+      RHODAWK_HOME: "/tmp/rhodawk-reconftw-home/.rhodawk"
+      RHODAWK_RECONFTW_HOME: "${RHODAWK_RECONFTW_HOME:-/opt/reconftw}"
+      HTTP_PROXY: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:${RHODAWK_PROXY_PORT:-8080}"
+      HTTPS_PROXY: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:${RHODAWK_PROXY_PORT:-8080}"
+      ALL_PROXY: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:${RHODAWK_PROXY_PORT:-8080}"
+      http_proxy: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:${RHODAWK_PROXY_PORT:-8080}"
+      https_proxy: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:${RHODAWK_PROXY_PORT:-8080}"
+      all_proxy: "http://${RHODAWK_PROXY_IP:-10.208.0.2}:${RHODAWK_PROXY_PORT:-8080}"
+      NO_PROXY: "localhost,127.0.0.1,${RHODAWK_PROXY_IP:-10.208.0.2}"
+      no_proxy: "localhost,127.0.0.1,${RHODAWK_PROXY_IP:-10.208.0.2}"
+      SSL_CERT_FILE: "/etc/rhodawk/ca/mitmproxy-ca-cert.pem"
+      REQUESTS_CA_BUNDLE: "/etc/rhodawk/ca/mitmproxy-ca-cert.pem"
+      CURL_CA_BUNDLE: "/etc/rhodawk/ca/mitmproxy-ca-cert.pem"
+      NODE_EXTRA_CA_CERTS: "/etc/rhodawk/ca/mitmproxy-ca-cert.pem"
+    depends_on:
+      scope-proxy:
+        condition: service_healthy
+    volumes:
+      # PUBLIC CA cert ONLY, read-only — never the private CA key.
+      - ${RHODAWK_PROXY_CA_PUB_DIR}:/etc/rhodawk/ca:ro
+      # Run workspace (recon outputs map back into $RHODAWK_HOME host-side
+      # via the SAME runner data dir the plain runner uses).
+      - ${RHODAWK_RUNNER_DATA_DIR}:/tmp/rhodawk-reconftw-home/.rhodawk:rw
+      # The same verified scope authority, read-only.
+      - ${RHODAWK_SCOPE_MANIFEST}:/etc/rhodawk/compiled_scope.json:ro
+    # Scoped DNS (Plane 2) — the ONLY resolver the runner can reach.
+    dns:
+      - ${RHODAWK_PROXY_IP:-10.208.0.2}
     networks:
       - pentest_net          # ONLY this network: zero direct internet gateway
     security_opt:

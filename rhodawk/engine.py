@@ -47,6 +47,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import re
@@ -2091,6 +2092,26 @@ def _proxy_start(args):
     addon_mod = _import_proxy_module("addon")
     manifest = _proxy_manifest_or_exit(args.scope)
     host, port = _parse_listen_spec(getattr(args, "listen", ""))
+    # v2.2.0: --enable-dns / --enable-socks run the unified 3-Plane
+    # supervisor (HTTP :8080 + Scoped DNS :53 + SOCKS5 :1080) instead of a
+    # bare mitmdump. All three planes stay on the ONE audit ledger.
+    enable_dns = bool(getattr(args, "enable_dns", False))
+    enable_socks = bool(getattr(args, "enable_socks", False))
+    if enable_dns or enable_socks:
+        supervisor_mod = _import_proxy_module("supervisor")
+        config = config_mod.ProxyConfig(
+            manifest_path=manifest,
+            policy_path=args.policy or None,
+            audit_log_path=args.audit_log or None,
+            listen_host=host, listen_port=port)
+        supervisor = supervisor_mod.Supervisor(
+            config, enable_dns=enable_dns, enable_socks=enable_socks)
+        try:
+            supervisor.boot()
+        except supervisor_mod.BootFailure as exc:
+            err(f"3-plane supervisor refused to boot: {exc}")
+            sys.exit(3)
+        sys.exit(asyncio.run(supervisor.run()))
     config = config_mod.ProxyConfig(
         manifest_path=manifest,
         policy_path=args.policy or None,
@@ -2109,12 +2130,20 @@ def _proxy_up(args):
     # v2.1.2: resolve the scope authority FIRST (exit 3 on a missing/
     # tampered manifest) — strictly before any Docker/compose interaction.
     manifest = _proxy_manifest_or_exit(args.scope)
+    # v2.2.0: --profile reconftw (or --reconftw) also starts the FULL
+    # reconFTW runner (rhodawk-enclave-reconftw, pentest_net only).
+    profile = (getattr(args, "profile", "") or
+               ("reconftw" if getattr(args, "reconftw", False) else "")).strip()
     try:
         session = orch.up(str(manifest), policy_path=args.policy or None,
                           build=bool(args.build), subnet=args.subnet or None,
-                          port=args.port or None)
+                          port=args.port or None, profile=profile or None)
         info(f"exec into the sandbox: rhodawk proxy exec --scope "
              f"{session.handle} -- <command>")
+        if profile == "reconftw":
+            info("full reconFTW runner ready: run "
+                 "`rhodawk recon <target> --sandbox --engine reconftw` "
+                 "(or docker compose exec rhodawk-enclave-reconftw ...)")
         info(f"tear down:            rhodawk proxy down --scope {session.handle}")
     except enclave_mod.EnclaveError as exc:
         _fail_enclave(exc)
@@ -2133,7 +2162,17 @@ def _proxy_down(args):
 def _proxy_status(args):
     enclave_mod = _import_proxy_module("enclave")
     orch = enclave_mod.EnclaveOrchestrator()
-    print(json.dumps(orch.status(args.scope or None), indent=2, sort_keys=True))
+    status = orch.status(args.scope or None)
+    print(json.dumps(status, indent=2, sort_keys=True))
+    # Human-readable 3-plane summary (HTTP :8080 / DNS :53 / SOCKS5 :1080).
+    for entry in status.get("enclaves") or []:
+        planes = entry.get("planes") or {}
+        if planes:
+            print(f"[+] enclave {entry.get('handle')}: "
+                  f"HTTP :{planes.get('http', '').split(':')[-1] or '?'}  "
+                  f"DNS :{planes.get('dns', '').split(':')[-1] or '?'}  "
+                  f"SOCKS5 :{planes.get('socks5', '').split(':')[-1] or '?'} "
+                  f"({entry.get('proxy_url', '')})")
 
 
 def _proxy_exec(args):
@@ -2229,12 +2268,136 @@ def _apply_proxy_env(child_env: dict, proxy_url: str) -> None:
     child_env.setdefault("no_proxy", "localhost,127.0.0.1")
 
 
+def _effective_engine(args) -> str:
+    """--engine {auto,reconftw,native} with --fast as the native shorthand.
+
+    auto: the full reconFTW engine when the enclave + runner image are
+    available, else the native pipeline (100% v2.1.4 behavior). Never
+    silently bypasses containment: --engine reconftw REQUIRES the enclave
+    (checked in _run_pipeline_in_sandbox)."""
+    if getattr(args, "fast", False) or getattr(args, "engine", "") == "native":
+        return "native"
+    engine = (getattr(args, "engine", "") or "auto").strip().lower()
+    if engine in ("native", "reconftw"):
+        return engine
+    # auto: prefer the full reconFTW engine when Docker AND the built
+    # reconftw runner image are present; native otherwise.
+    try:
+        import shutil as _shutil
+        import subprocess as _subprocess
+        if _shutil.which("docker") is None:
+            return "native"
+        image = (get_env("RHODAWK_RECONFTW_RUNNER_IMAGE")
+                 or "rhodawk-enclave-reconftw:latest").strip()
+        proc = _subprocess.run(["docker", "image", "inspect", image],
+                               capture_output=True, timeout=30)
+        return "reconftw" if proc.returncode == 0 else "native"
+    except Exception:
+        return "native"
+
+
+def _reconftw_mode_default(phase: str) -> str:
+    """reconFTW run mode: r for `recon`, a for `hunt` (overridable via
+    --mode)."""
+    return "a" if str(phase) == "hunt" else "r"
+
+
+def _run_reconftw_in_sandbox(args, target: str, phase: str) -> None:
+    """--engine reconftw path: FULL 80/80 reconFTW inside the 3-Plane
+    air-gapped enclave, then recon_fusion ingestion + brain analysis.
+
+    Fail-closed everywhere: exit 3 for scope-authority problems, exit 1
+    with an actionable 1-line fix when Docker or the reconftw runner image
+    is missing — NEVER a silent bypass onto the host network."""
+    manifest_path, manifest_block = _resolve_scope_manifest_for(args, target)
+    if manifest_block:
+        err(f"SCOPE BLOCK: {manifest_block}")
+        sys.exit(3)
+    try:
+        enclave_mod = _import_proxy_module("enclave")
+    except Exception as exc:
+        err(f"sandbox unavailable: {exc}")
+        sys.exit(1)
+    orch = enclave_mod.EnclaveOrchestrator()
+    # Docker + the built reconftw runner image are REQUIRED (containment is
+    # non-negotiable; there is no host-network reconFTW fallback).
+    try:
+        enclave_mod._detect_docker()
+    except enclave_mod.EnclaveError as exc:
+        err(f"--engine reconftw requires Docker: {exc}")
+        info("fix: docker compose -f docker/enclave/docker-compose.yml "
+             "--profile reconftw build   (or pass --fast for native recon)")
+        sys.exit(1)
+    image = (get_env("RHODAWK_RECONFTW_RUNNER_IMAGE")
+             or "rhodawk-enclave-reconftw:latest").strip()
+    import shutil as _shutil
+    import subprocess as _subprocess
+    inspect = _subprocess.run(["docker", "image", "inspect", image],
+                              capture_output=True, timeout=30)
+    if inspect.returncode != 0:
+        err(f"--engine reconftw: the reconftw runner image {image!r} is "
+            "not built — refusing to bypass containment onto the host "
+            "network (fail-closed)")
+        info("fix: docker compose -f docker/enclave/docker-compose.yml "
+             "--profile reconftw build   (or pass --fast for native recon)")
+        sys.exit(1)
+
+    from tools.target_normalize import recon_dirname
+    host = recon_dirname(target)
+    recon_dir = RECON / (host or "unknown")
+
+    mode = (getattr(args, "rtw_mode", "") or
+            _reconftw_mode_default(phase)).strip().lower()
+    try:
+        rc, bundle, _session = orch.run_reconftw(
+            manifest_path or target, target, mode=mode, quiet=False)
+    except enclave_mod.EnclaveError as exc:
+        _fail_enclave(exc)
+        sys.exit(1)
+    if rc != 0:
+        err(f"reconFTW run exited rc={rc} (audit chain verified; outputs "
+            "kept under $RHODAWK_HOME/recon)")
+        sys.exit(rc)
+    # Full-tree ingestion into canonical recon_truth.json + delta.json.
+    checker = None
+    if manifest_path:
+        try:
+            from contracts.scope import CompiledScopeManifest as _CSM
+            from tools.scope_checker import ScopeChecker as _SC
+            checker = _SC.from_manifest(_CSM.load(
+                str(manifest_path), require_valid_hash=True))
+        except Exception:
+            checker = None
+    out_dir = bundle.run_dir / "out" if bundle is not None \
+        else (recon_dir / "reconftw_run" / "out")
+    try:
+        from tools.recon_fusion import fuse_reconftw_outputs
+        fuse_reconftw_outputs(out_dir, target, scope_checker=checker)
+    except Exception as exc:
+        warn(f"reconftw fusion failed: {exc}")
+    info("Running AI surface analysis...")
+    brain = _get_brain()
+    result = brain.analyze_recon(str(recon_dir) if recon_dir.exists()
+                                 else target)
+    if not result:
+        warn("AI analysis returned no output — check provider with: "
+             "rhodawk providers")
+    sys.exit(0)
+
+
 def _run_pipeline_in_sandbox(args, target: str, phase: str) -> None:
     """Run recon/hunt inside the air-gapped Docker enclave.
+
+    Engine selection (v2.2.0): --engine reconftw (or auto with the runner
+    image present) runs FULL reconFTW inside the 3-Plane enclave; --fast /
+    --engine native preserves 100% of the v2.1.4 recon_engine.sh behavior.
 
     Fail-closed order: the scope manifest is resolved and verified HERE
     (exit 3) before Docker is ever touched; then up → exec → audit-verify →
     down, with recon/findings outputs mapped back into $RHODAWK_HOME."""
+    if _effective_engine(args) == "reconftw":
+        _run_reconftw_in_sandbox(args, target, phase)  # exits
+        return
     manifest_path, manifest_block = _resolve_scope_manifest_for(args, target)
     if manifest_block:
         err(f"SCOPE BLOCK: {manifest_block}")
@@ -2419,6 +2582,24 @@ def main():
     p_recon.add_argument("--proxy", dest="proxy_url", default="",
                          help="Route scanner traffic through an explicit HTTP(S) proxy "
                               "URL, e.g. the scope-enforcement PEP (http://10.208.0.2:8080).")
+    # v2.2.0 3-Plane enclave + full reconFTW engine selection.
+    p_recon.add_argument("--engine", dest="engine",
+                         choices=["auto", "reconftw", "native"], default="auto",
+                         help="recon engine: 'reconftw' = FULL 80/80 reconFTW "
+                              "inside the 3-Plane enclave (requires --sandbox); "
+                              "'native' = the lightweight recon_engine.sh "
+                              "pipeline; 'auto' = reconftw when the enclave "
+                              "image is present, native otherwise (default)")
+    p_recon.add_argument("--fast", action="store_true", dest="fast",
+                         help="Shorthand for --engine native (lightweight "
+                              "native pipeline, no Docker)")
+    p_recon.add_argument("--mode", dest="rtw_mode",
+                         choices=["r", "p", "s", "n", "w", "a", "z"],
+                         default="",
+                         help="reconFTW run mode (-r recon default, -p passive, "
+                              "-s subs, -n osint, -w webs, -a all, -z webscan); "
+                              "recon-side modes force every active-exploit "
+                              "module off")
 
     p_hunt = sub.add_parser("hunt", aliases=["h"], help="Full hunt pipeline")
     p_hunt.add_argument("target", help="Target domain or IP")
@@ -2440,6 +2621,22 @@ def main():
     p_hunt.add_argument("--proxy", dest="proxy_url", default="",
                         help="Route scanner traffic through an explicit HTTP(S) proxy "
                              "URL, e.g. the scope-enforcement PEP (http://10.208.0.2:8080).")
+    # v2.2.0 3-Plane enclave + full reconFTW engine selection (hunt default
+    # mode: -a).
+    p_hunt.add_argument("--engine", dest="engine",
+                        choices=["auto", "reconftw", "native"], default="auto",
+                        help="recon engine: 'reconftw' = FULL 80/80 reconFTW "
+                             "inside the 3-Plane enclave (requires --sandbox); "
+                             "'native' = the lightweight pipeline; 'auto' = "
+                             "reconftw when the enclave image is present")
+    p_hunt.add_argument("--fast", action="store_true", dest="fast",
+                        help="Shorthand for --engine native")
+    p_hunt.add_argument("--mode", dest="rtw_mode",
+                        choices=["r", "p", "s", "n", "w", "a", "z"],
+                        default="",
+                        help="reconFTW run mode (-a all default for hunt); "
+                             "recon-side modes force active-exploit modules "
+                             "off")
 
     p_val = sub.add_parser("validate", aliases=["v"], help="7-Question Gate on a finding")
     p_val.add_argument("finding", nargs="?", default="", help="Finding description (or pipe via stdin)")
@@ -2528,9 +2725,20 @@ def main():
                                help="Bind spec host:port (default 127.0.0.1:8080)")
     p_proxy_start.add_argument("--audit-log", dest="audit_log", default="",
                                help="Audit chain path (default under $RHODAWK_HOME)")
+    # v2.2.0: run the unified 3-Plane supervisor instead of a bare mitmdump.
+    p_proxy_start.add_argument("--enable-dns", action="store_true",
+                               dest="enable_dns",
+                               help="Also run Plane 2 (Scoped DNS forwarder "
+                                    "on :53) under the 3-plane supervisor")
+    p_proxy_start.add_argument("--enable-socks", action="store_true",
+                               dest="enable_socks",
+                               help="Also run Plane 3 (Scoped SOCKS5 "
+                                    "forwarder on :1080) under the 3-plane "
+                                    "supervisor")
 
     p_proxy_up = proxy_sub.add_parser(
-        "up", help="Bring up the Docker enclave (scope-proxy + rhodawk-runner)")
+        "up", help="Bring up the Docker enclave (scope-proxy + rhodawk-runner "
+                   "[+ rhodawk-enclave-reconftw with --profile reconftw])")
     p_proxy_up.add_argument("--scope", required=True,
                             help="Manifest path or program handle")
     p_proxy_up.add_argument("--policy", default="",
@@ -2542,6 +2750,12 @@ def main():
                                  "or 10.208.0.0/24)")
     p_proxy_up.add_argument("--port", type=int, default=0,
                             help="PEP listen port (default $RHODAWK_PROXY_PORT or 8080)")
+    # v2.2.0: full reconFTW runner profile.
+    p_proxy_up.add_argument("--profile", default="",
+                            help="Compose profile to activate (e.g. reconftw)")
+    p_proxy_up.add_argument("--reconftw", action="store_true",
+                            help="Shorthand for --profile reconftw: also start "
+                                 "the FULL reconFTW runner (pentest_net only)")
 
     p_proxy_down = proxy_sub.add_parser(
         "down", help="Tear the enclave down (audit receipt is retained)")
@@ -2570,11 +2784,12 @@ def main():
 
     p_proxy_chaos = proxy_sub.add_parser(
         "chaos-test",
-        help="100-vector hostile breakout harness "
+        help="120-vector hostile multi-plane breakout harness "
              "(hermetic: offline, enclave: against the running PEP)")
     p_proxy_chaos.add_argument("--mode", choices=["hermetic", "enclave"],
                                default="hermetic",
-                               help="hermetic = pure-Python offline self-test; "
+                               help="hermetic = pure-Python offline self-test "
+                                    "(HTTP + DNS + SOCKS5 planes); "
                                     "enclave = live probes inside rhodawk-runner")
     p_proxy_chaos.add_argument("--scope", default="",
                                help="Manifest path / handle for hermetic mode")
