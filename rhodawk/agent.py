@@ -2173,6 +2173,45 @@ def run_agent_hunt(
 #  CLI
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _agent_preflight_backend(args) -> None:
+    """v2.1.4 Bug #10: fail fast (exit 1, no traceback) when the configured
+    backend cannot possibly start — BEFORE run_agent_hunt creates the session
+    directory. Missing ollama package, missing LangGraph backend, or an
+    unreachable Ollama server each print ONE actionable line."""
+    if getattr(args, "langgraph", False):
+        if not _LANGGRAPH_OK:
+            print(f"{RED}[Agent] LangGraph backend requested but not installed.{NC}")
+            print(f"{YELLOW}[Agent] Fix: pip install langgraph langchain-ollama{NC}")
+            sys.exit(1)
+        if not _OLLAMA_OK:
+            print(f"{RED}[Agent] The LangGraph backend still needs the ollama package.{NC}")
+            print(f"{YELLOW}[Agent] Fix: pip install ollama{NC}")
+            sys.exit(1)
+        _probe_ollama_server()
+        return
+    if not _OLLAMA_OK:
+        print(f"{RED}[Agent] Ollama Python package not installed — the ReAct "
+              f"agent cannot start (no traceback, fail-closed).{NC}")
+        print(f"{YELLOW}[Agent] Fix: pip install ollama   # or: pip install "
+              f"langgraph langchain-ollama, then run with --langgraph{NC}")
+        sys.exit(1)
+    _probe_ollama_server()
+
+
+def _probe_ollama_server() -> None:
+    """One short probe so an unreachable Ollama server fails HERE (before the
+    session dir exists) with the fix, instead of mid-startup inside
+    run_agent_hunt."""
+    try:
+        _ollama_lib.Client(host=OLLAMA_HOST).list()
+    except Exception as exc:  # noqa: BLE001 — startup probe: any failure exits
+        print(f"{RED}[Agent] Cannot reach the Ollama server at {OLLAMA_HOST}: "
+              f"{exc}{NC}")
+        print(f"{YELLOW}[Agent] Fix: start it with `ollama serve`, pull a "
+              f"model (`ollama pull qwen2.5:32b`), or check OLLAMA_HOST.{NC}")
+        sys.exit(1)
+
+
 def main() -> None:
     ensure_home_migrated()
     parser = argparse.ArgumentParser(
@@ -2262,6 +2301,14 @@ Scope (required before any tool that sends traffic will run):
         parser.print_help()
         sys.exit(1)
 
+    # v2.1.4 Bug #10: check the backend BEFORE creating any session state —
+    # the old flow printed the fail-closed scope banner, created the session
+    # directory, then died with an unhandled RuntimeError
+    # ("Ollama Python package not installed") traceback. Startup failures now
+    # print ONE actionable line and exit 1, with no traceback and no session
+    # directory left behind.
+    _agent_preflight_backend(args)
+
     domains = _split_patterns(args.domain)
     if domains:
         try:
@@ -2282,18 +2329,26 @@ Scope (required before any tool that sends traffic will run):
         print(f"{YELLOW}[Agent] Pass scope explicitly, e.g.: "
               f"-d {args.target} -d '*.{args.target}'{NC}")
 
-    result = run_agent_hunt(
-        args.target,
-        scope_lock=args.scope_lock,
-        max_urls=args.max_urls,
-        max_steps=args.max_steps,
-        time_budget_hours=args.time,
-        cookies=args.cookie,
-        model=args.model,
-        resume_session_id=args.resume,
-        use_langgraph=args.langgraph,
-        scope_checker=scope_checker,
-    )
+    try:
+        result = run_agent_hunt(
+            args.target,
+            scope_lock=args.scope_lock,
+            max_urls=args.max_urls,
+            max_steps=args.max_steps,
+            time_budget_hours=args.time,
+            cookies=args.cookie,
+            model=args.model,
+            resume_session_id=args.resume,
+            use_langgraph=args.langgraph,
+            scope_checker=scope_checker,
+        )
+    except (RuntimeError, ImportError, ConnectionError, OSError) as exc:
+        # v2.1.4 Bug #10: backend/startup failures surface as ONE concise,
+        # actionable line — never a raw Python traceback (exit 1).
+        print(f"{RED}[Agent] Startup failure: {exc}{NC}")
+        print(f"{YELLOW}[Agent] Fix the backend and retry "
+              f"(see `rhodawk-agent --help` for scope/backend options).{NC}")
+        sys.exit(1)
 
     print(f"\n{BOLD}{'═'*60}{NC}")
     print(f"{BOLD}Hunt Result: {result['domain']}{NC}")

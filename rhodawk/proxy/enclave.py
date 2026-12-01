@@ -168,6 +168,14 @@ def resolve_manifest_arg(value: str, home: Path | None = None) -> Path:
         _load_manifest_strict(candidate)
         return candidate
 
+    # v2.1.4 Bug #12: an explicit filesystem path that does not exist is a
+    # DIFFERENT failure from "no manifest matches this handle/target" — name
+    # it exactly that way while still failing closed (exit 3 via
+    # EnclaveError), instead of the generic no-manifest-matches message.
+    if ("/" in value or "\\" in value or value.lower().endswith(".json")) \
+            and not candidate.exists():
+        raise EnclaveError(f"scope manifest file not found: {value}")
+
     # Program-handle match over the data home (mirrors the resolver's
     # fail-closed dedup: hash-dedup, primary copy preferred, ambiguity error).
     # v2.1.2: `rhodawk scope-compile <handle>` writes BOTH the primary

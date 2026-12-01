@@ -888,8 +888,14 @@ def fuse(recon_dir: Path, target: str,
 
     if previous is not None:
         delta = compute_delta(previous, truth)
+        # v2.1.4 Bug #18: let consumers distinguish a first-run baseline
+        # (delta.json exists but describes NO previous run) from a real
+        # zero-change diff between two runs. The file itself stays written on
+        # the initial run (existing consumers/tests read it: has_previous_run).
+        delta["is_initial_baseline"] = False
     else:
-        delta = {"has_previous_run": False, "new_subdomains": [],
+        delta = {"has_previous_run": False, "is_initial_baseline": True,
+                 "new_subdomains": [],
                  "removed_subdomains": [], "status_code_flips": [],
                  "new_js_endpoints": [], "new_open_ports": []}
     delta_path.write_text(json.dumps(delta, indent=2, sort_keys=True) + "\n",

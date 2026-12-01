@@ -190,8 +190,8 @@ ACTIVE_COMMAND_SUBSTRINGS = (
 # CLI invocations of the engine, e.g. `rhodawk recon X`, `python3
 # rhodawk/engine.py hunt X`, `rhodawk full-hunt`.
 ACTIVE_CLI_RE = re.compile(
-    r"\brhodawk(?:\.py|/engine\.py)?\s+(?:recon|hunt|full-hunt)\b"
-    r"|\brhodawk\s+engine\.py\s+(?:recon|hunt|full-hunt)\b"
+    r"\brhodawk(?:\.py|/engine\.py)?\s+(?:recon|r|hunt|h|full-hunt)\b"
+    r"|\brhodawk\s+engine\.py\s+(?:recon|r|hunt|h|full-hunt)\b"
 )
 
 # Reads a command string and returns the first positional target after an
@@ -205,6 +205,20 @@ _TARGET_AFTER_SUBCMD_RE = re.compile(
 _MANIFEST_IN_COMMAND_RE = re.compile(
     r"(?:--scope-manifest|--manifest)[\s=](\"[^\"]+\"|'[^']+'|\S+)"
 )
+
+# v2.1.4 Bug #6: option flags whose NEXT token is a VALUE — skipped (together
+# with the value) when parsing the positional target of an active Bash CLI
+# call. Boolean flags (--quick, --no-scope-check, ...) need no skipping.
+_HOOK_VALUE_FLAGS = frozenset((
+    "--provider", "--model", "--scope-manifest", "--manifest",
+    "--scope-domain", "--scope-exclude", "--proxy", "--listen",
+    "--output", "--config", "--rtw-home", "--time", "--cookie",
+    "--findings-dir", "--recon-dir", "--target-file", "--session",
+))
+
+# Active CLI subcommands whose FIRST positional argument is the scan target
+# (rhodawk recon|r|hunt|h|full-hunt <target>, or the engine scripts).
+_HOOK_ACTIVE_SUBCMD_RE = re.compile(r"^(?:recon|r|hunt|h|full-hunt)$")
 
 # Fix 2 (mission item 2): bare curl/wget to an arbitrary host is real
 # network traffic toward a possibly out-of-scope target. When a scope
@@ -381,6 +395,63 @@ def _extract_target(command: str) -> str:
         match = regex.search(command)
         if match:
             return _strip_quotes(match.group(1))
+    return ""
+
+
+def _bash_active_target(command: str) -> str:
+    """v2.1.4 Bug #6: positional TARGET of an active Bash CLI call, parsed
+    with proper flag skipping — `rhodawk recon|r|hunt|h|full-hunt <target>`
+    and `recon_engine.sh|full_hunt.sh <target>`. Flags AND their option
+    values (--provider, --model, --scope-manifest, --scope-domain, --proxy,
+    ...) are skipped, so `rhodawk recon example.com --scope-manifest m.json`
+    yields example.com, not a flag value. "" when no target is found."""
+    tokens = (command or "").split()
+    start = None
+    after_script = False
+    for idx, tok in enumerate(tokens):
+        stripped = tok.strip("\"'")
+        if stripped.endswith(("recon_engine.sh", "full_hunt.sh")):
+            start = idx + 1
+            after_script = True
+            break
+        if stripped.endswith(("rhodawk", "engine.py")) or stripped == "rhodawk-agent":
+            start = idx + 1
+            break
+    if start is None:
+        return ""
+    skip_next = False
+    for tok in tokens[start:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok.startswith("-"):
+            if "=" in tok:          # --flag=value: value consumed inline
+                continue
+            if tok in _HOOK_VALUE_FLAGS:
+                skip_next = True    # value follows in the next token
+            continue                # boolean flag: nothing to skip
+        if not after_script and _HOOK_ACTIVE_SUBCMD_RE.match(tok.strip("\"'")):
+            continue                # the subcommand itself, not the target
+        return _normalize_target(_strip_quotes(tok))
+    return ""
+
+
+def _active_call_target(tool_name: str, tool_input: dict, command: str) -> str:
+    """v2.1.4 Bug #6: the requested target of an ACTIVE tool call.
+
+    MCP-shaped payloads: tool_input["target"] (falling back to
+    target_domain/domain/url/asset). Bash invocations: the positional target
+    parsed by _bash_active_target(). "" when the call names no target."""
+    short = tool_name.split("__")[-1] if "__" in tool_name else tool_name
+    if short in ACTIVE_TOOL_NAMES:
+        for key in ("target", "target_domain", "domain", "url", "asset"):
+            value = tool_input.get(key)
+            if isinstance(value, str) and value.strip():
+                return _normalize_target(value)
+        return ""
+    if command and (ACTIVE_CLI_RE.search(command)
+                    or any(sub in command for sub in ACTIVE_COMMAND_SUBSTRINGS)):
+        return _bash_active_target(command)
     return ""
 
 
@@ -728,6 +799,20 @@ def main(argv=None) -> int:
                   "object, got " + type(parsed).__name__ + ") — blocked "
                   "fail-closed.", file=sys.stderr)
             return 2
+        # v2.1.4 Bug #5: a dict payload whose tool_name is missing, empty or
+        # non-string used to classify "readonly" and silently allow (exit 0) —
+        # the same fail-open hole as the invalid-JSON one fixed in R-11: a
+        # call we cannot even NAME cannot be classified, so the only safe
+        # assumption is that it may be active work. Fail closed (exit 2).
+        # Empty stdin (no payload at all) and the --tool CLI-override runs
+        # keep their locked contracts (exit 0 allow / explicit override).
+        raw_tool_name = parsed.get("tool_name")
+        if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
+            print(f"{BLOCK_PREFIX}: malformed PreToolUse payload "
+                  "(missing/invalid tool_name) — blocked fail-closed. "
+                  "Ensure the hook sends a JSON object with a non-empty "
+                  "string tool_name.", file=sys.stderr)
+            return 2
         payload = parsed
 
     tool_name = args.tool or str(payload.get("tool_name") or "")
@@ -819,6 +904,32 @@ def main(argv=None) -> int:
         print(f"{BLOCK_PREFIX}: active recon/hunt tool '{tool_name}' denied "
               f"(manifest source: {source}). {error}", file=sys.stderr)
         return 2
+
+    # v2.1.4 Bug #6: a verified manifest alone is NOT enough — the requested
+    # TARGET of the active call must also be INSIDE it. Previously only direct
+    # scanner invocations got a membership check, so `Bash: rhodawk recon
+    # <oos-target> --scope-manifest <valid>` and MCP rhodawk_recon payloads
+    # passed the outermost boundary (blocked only downstream, if at all) —
+    # a defense-in-depth gap. Out-of-scope or uncheckable -> exit 2.
+    active_target = _active_call_target(tool_name, tool_input, command)
+    if active_target:
+        ScopeCheckerCls = _load_scope_checker()
+        if ScopeCheckerCls is not None:
+            try:
+                checker = ScopeCheckerCls.from_manifest(str(path))
+                if not checker.is_in_scope(active_target):
+                    print(f"{BLOCK_PREFIX}: active tool '{tool_name}' target "
+                          f"'{active_target}' is outside the verified scope "
+                          f"manifest (source: {source}). Re-run "
+                          f"`rhodawk scope-compile <handle>` if the program "
+                          f"scope changed.", file=sys.stderr)
+                    return 2
+            except Exception as exc:  # noqa: BLE001 — uncheckable: fail closed
+                print(f"{BLOCK_PREFIX}: active tool '{tool_name}' target "
+                      f"'{active_target}' could not be scope-checked ({exc}) "
+                      f"(source: {source}) — blocked fail-closed.",
+                      file=sys.stderr)
+                return 2
 
     # Layer 1B Issue #5: even with a VERIFIED manifest, the explicit
     # URL/host targets of a direct scanner invocation must be inside the

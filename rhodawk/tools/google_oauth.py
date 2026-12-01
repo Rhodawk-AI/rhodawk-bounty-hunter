@@ -373,6 +373,15 @@ def interactive_google_oauth_login(no_browser: bool = False, timeout: int = 300)
     Uses local loopback callback server by default, and seamlessly accepts redirected
     URL or authorization code if browser cannot connect to 127.0.0.1.
     """
+    # v2.1.4 Bug #7 (defense-in-depth; engine.cmd_login gates this first with
+    # exit 2): an interactive consent flow can never complete on non-TTY
+    # stdin — it used to hang forever with no prompt. Raise immediately so
+    # any OTHER caller of this helper fails fast too.
+    if not sys.stdin.isatty():
+        raise RuntimeError(
+            "interactive Google OAuth requires a terminal (stdin is not a "
+            "TTY). Use `rhodawk login --status` / `--logout`, or configure an "
+            "API-key provider via `rhodawk setup --provider <p> --model <m>`.")
     verifier, challenge = _generate_pkce_pair()
     state = secrets.token_hex(24)
 

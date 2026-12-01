@@ -72,6 +72,29 @@ rhodawk_scope_gate_init() {
     _SCOPE_GATE_MANIFEST="${RHODAWK_SCOPE_MANIFEST:-}"
     _SCOPE_GATE_ACTIVE=0
 
+    # v2.1.4 Bug #2: link-local / cloud metadata targets are forbidden scan
+    # targets on EVERY gate — 169.254.0.0/16 (cloud metadata), fe80::/10,
+    # fd00:ec2::254 and metadata.google.internal are hard-blocked here too
+    # (0 probes), even when a manifest/env authority names them. The only
+    # override is the explicit authorized-lab opt-in RHODAWK_SCOPE_UNSAFE=1,
+    # which prints a loud warning (same contract as the missing-manifest
+    # bypass below).
+    if [ -n "$_SCOPE_GATE_TARGET" ] && [ "${RHODAWK_SCOPE_UNSAFE:-}" != "1" ] \
+        && command -v python3 >/dev/null 2>&1 \
+        && python3 "$_SCOPE_GATE_DIR/scope_checker.py" \
+             --forbidden-target-check "$_SCOPE_GATE_TARGET" >/dev/null 2>&1; then
+        echo "[-] SCOPE BLOCK: link-local/cloud metadata target forbidden: $_SCOPE_GATE_TARGET (169.254.0.0/16, fe80::/10, fd00:ec2::254, metadata.google.internal are never scan targets) — 0 probes sent" >&2
+        echo "    Explicit authorized-lab override: RHODAWK_SCOPE_UNSAFE=1" >&2
+        _rhodawk_scope_audit_block "link-local/cloud metadata target forbidden: $_SCOPE_GATE_TARGET (RHODAWK_SCOPE_UNSAFE=1 is the explicit opt-in)"
+        return 3
+    fi
+    if [ -n "$_SCOPE_GATE_TARGET" ] && [ "${RHODAWK_SCOPE_UNSAFE:-}" = "1" ] \
+        && command -v python3 >/dev/null 2>&1 \
+        && python3 "$_SCOPE_GATE_DIR/scope_checker.py" \
+             --forbidden-target-check "$_SCOPE_GATE_TARGET" >/dev/null 2>&1; then
+        echo "[!] SCOPE GATE BYPASSED: link-local/cloud metadata target '$_SCOPE_GATE_TARGET' is FORBIDDEN — proceeding ONLY because RHODAWK_SCOPE_UNSAFE=1 is set (authorized lab testing)." >&2
+    fi
+
     if [ -z "$_SCOPE_GATE_MANIFEST" ] && [ -n "${1:-}" ] \
         && [ -f "${1}/scope/compiled_scope.json" ]; then
         _SCOPE_GATE_MANIFEST="${1}/scope/compiled_scope.json"

@@ -81,7 +81,72 @@ _PORT_RE = re.compile(r"^[0-9]{1,5}$")
 
 
 def _warn(msg: str) -> None:
+    if _PATTERN_WARNINGS_SUPPRESSED:
+        return
     print(f"WARNING: scope checker {msg}", file=sys.stderr)
+
+
+# v2.1.4 Bug #16: the hermetic chaos-test fixture ships an INTENTIONAL
+# path-constrained exclusion (app.inscope.example/private); the construction
+# warning it fires drowned line 1 of a passing 100/100 run. The suppression is
+# opt-in and scoped to the internal fixture builder — real operator manifests
+# keep warning.
+_PATTERN_WARNINGS_SUPPRESSED = False
+
+
+class suppressed_pattern_warnings:
+    """Context manager: silence the :port//path pattern-construction warnings.
+
+    Only the internal chaos-test fixture builder uses this; operator-facing
+    code paths never import it, so misconfigured real manifests keep their
+    actionable warning."""
+
+    def __enter__(self):
+        global _PATTERN_WARNINGS_SUPPRESSED
+        _PATTERN_WARNINGS_SUPPRESSED = True
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        global _PATTERN_WARNINGS_SUPPRESSED
+        _PATTERN_WARNINGS_SUPPRESSED = False
+        return False
+
+
+def metadata_target_block_reason(target: str) -> str:
+    """Return a block reason when ``target`` is a link-local / cloud-metadata
+    endpoint (v2.1.4 Bug #2): 169.254.0.0/16 (incl. 169.254.169.254), IPv6
+    link-local fe80::/10, the AWS IPv6 metadata endpoint fd00:ec2::254, and
+    metadata.google.internal. Returns "" when the target is not forbidden.
+
+    Single source of truth shared by engine.py pre-flight, recon_engine.sh
+    and _scope_gate.sh (via the --forbidden-target-check CLI below) so the
+    three gates can never disagree about what is forbidden."""
+    raw = str(target or "").strip()
+    if not raw:
+        return ""
+    host = raw
+    if "://" in host:
+        host = urlparse(host).netloc or host
+    host = host.split("/")[0].split("@")[-1].strip().lower().rstrip(".")
+    if (host == "metadata.google.internal"
+            or host.endswith(".metadata.google.internal")):
+        return f"cloud metadata host: {host}"
+    if host.startswith("[") and "]" in host:          # [fe80::1]:8443
+        host = host[1:host.index("]")]
+    elif ":" in host and host.count(":") == 1:        # host:port (IPv4/dns)
+        host = host.split(":")[0]
+    host = host.split("%")[0]                         # zone index (fe80::1%eth0)
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return ""
+    if addr.version == 4 and addr.is_link_local:
+        return f"IPv4 link-local (cloud metadata range 169.254.0.0/16): {addr}"
+    if addr.version == 6 and addr.is_link_local:
+        return f"IPv6 link-local (fe80::/10): {addr}"
+    if addr.version == 6 and str(addr) == "fd00:ec2::254":
+        return f"AWS IPv6 metadata endpoint: {addr}"
+    return ""
 
 
 def _try_ip_network(text: str):
@@ -820,6 +885,17 @@ def main(argv: list[str] | None = None) -> int:
              "single resolver recon_engine.sh and _scope_gate.sh call.",
     )
     parser.add_argument(
+        "--forbidden-target-check",
+        dest="forbidden_target_check",
+        default=None,
+        metavar="TARGET",
+        help="exit 0 when TARGET is a link-local/cloud metadata endpoint "
+             "(169.254.0.0/16, fe80::/10, fd00:ec2::254, "
+             "metadata.google.internal — forbidden scan target, v2.1.4 "
+             "Bug #2); exit 1 otherwise. Shared by engine.py pre-flight, "
+             "recon_engine.sh and _scope_gate.sh so the gates never disagree.",
+    )
+    parser.add_argument(
         "--manifest",
         default=None,
         help="Path to a compiled_scope.json manifest (Commit 2 artifact). "
@@ -873,6 +949,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.input_file:
             parser.error("--input-file and --filter-file are the same option; pass one")
         args.input_file = args.filter_file
+
+    if args.forbidden_target_check is not None:
+        reason = metadata_target_block_reason(args.forbidden_target_check)
+        if reason:
+            print(f"FORBIDDEN TARGET: {reason}", file=sys.stderr)
+            return 0
+        return 1
 
     if args.resolve_manifest is not None:
         try:

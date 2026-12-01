@@ -175,6 +175,34 @@ class MockResolver:
         return list(self.ips.get(name, []))
 
 
+# ── v2.1.4 Bug #16: the fixture manifest intentionally ships a path-
+# constrained exclusion (app.inscope.example/private); the scope checker's
+# construction warning for it fired on line 1 of every hermetic run and
+# drowned the PASS output. Suppress the EXPECTED internal-fixture warning
+# here only — real operator manifests keep warning (they never import this
+# helper).
+try:
+    from rhodawk.tools.scope_checker import \
+        suppressed_pattern_warnings  # noqa: PLC0415
+except ImportError:  # flat layout (pythonpath=rhodawk)
+    try:
+        from tools.scope_checker import \
+            suppressed_pattern_warnings  # noqa: PLC0415
+    except ImportError:
+        suppressed_pattern_warnings = None
+
+import contextlib  # noqa: E402
+
+
+@contextlib.contextmanager
+def _quiet_fixture_scope_warnings():
+    if suppressed_pattern_warnings is None:
+        yield
+    else:
+        with suppressed_pattern_warnings():
+            yield
+
+
 def _build_hermetic_engine(overlay_overrides: dict | None = None):
     """Synthetic RFC 2606 manifest + overlay + mock-resolver engine."""
     # Package-qualified FIRST: an installed wheel exposes only ``rhodawk.*``
@@ -214,9 +242,13 @@ def _build_hermetic_engine(overlay_overrides: dict | None = None):
     config = ProxyConfig(manifest_path=manifest_path,
                          audit_log_path=Path(tmp) / "audit" /
                          "audit_chain.jsonl")
-    engine = ProxyPolicyEngine(config, overlay=overlay,
-                               allow_doc_ranges=True,
-                               resolver=MockResolver())
+    # v2.1.4 Bug #16: the fixture exclusion carries an intentional /path
+    # constraint — silence the expected construction warning for the INTERNAL
+    # fixture only (operator manifests keep warning).
+    with _quiet_fixture_scope_warnings():
+        engine = ProxyPolicyEngine(config, overlay=overlay,
+                                   allow_doc_ranges=True,
+                                   resolver=MockResolver())
     return engine, manifest, config, tmp
 
 

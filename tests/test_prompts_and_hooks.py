@@ -251,7 +251,7 @@ class TestHookScopeGuard:
     def test_allows_valid_manifest_via_cli_flag(self, tmp_path):
         manifest = write_manifest(tmp_path)
         proc = run_guard({"tool_name": "rhodawk_hunt",
-                          "tool_input": {"target": "shopify"}},
+                          "tool_input": {"target": "api.shopify.com"}},
                          args=("--manifest", str(manifest)),
                          cwd=tmp_path)
         assert proc.returncode == 0, proc.stderr.decode()
@@ -259,7 +259,7 @@ class TestHookScopeGuard:
     def test_allows_valid_manifest_via_tool_input(self, tmp_path):
         manifest = write_manifest(tmp_path)
         proc = run_guard({"tool_name": "rhodawk_recon",
-                          "tool_input": {"target": "shopify",
+                          "tool_input": {"target": "api.shopify.com",
                                          "manifest_path": str(manifest)}},
                          cwd=tmp_path)
         assert proc.returncode == 0, proc.stderr.decode()
@@ -268,14 +268,21 @@ class TestHookScopeGuard:
         # B-4: target-derived discovery anchors to $RHODAWK_HOME (the conftest
         # pins it per-test) — the manifest must be written THERE, not in the
         # CWD: a planted working-directory manifest can no longer self-authorize.
-        write_manifest(Path(os.environ["RHODAWK_HOME"]), "shopify")
+        # v2.1.4 Bug #6: the target must be INSIDE the manifest. The old
+        # payload used the bare program handle ("shopify") against a
+        # *.shopify.com allowlist — out of scope, yet allowed (fail-open).
+        write_manifest(Path(os.environ["RHODAWK_HOME"]), "shopify",
+                       allow=("shopify",))
         proc = run_guard({"tool_name": "rhodawk_recon",
                           "tool_input": {"target": "shopify"}},
                          cwd=tmp_path)
         assert proc.returncode == 0, proc.stderr.decode()
 
     def test_allows_bash_command_carrying_scope_manifest(self, tmp_path):
-        manifest = write_manifest(tmp_path, "target.com")
+        # v2.1.4 Bug #6: apex target must be IN the manifest (the old
+        # *.target.com-only allow never authorized "target.com" itself).
+        manifest = write_manifest(tmp_path, "target.com",
+                                  allow=("target.com", "*.target.com"))
         proc = run_guard({"tool_name": "Bash",
                           "tool_input": {"command":
                               f"bash rhodawk/tools/recon_engine.sh target.com "
@@ -286,7 +293,7 @@ class TestHookScopeGuard:
     def test_allows_env_var_manifest(self, tmp_path):
         manifest = write_manifest(tmp_path)
         proc = run_guard({"tool_name": "rhodawk_hunt",
-                          "tool_input": {"target": "shopify"}},
+                          "tool_input": {"target": "api.shopify.com"}},
                          cwd=tmp_path,
                          env_extra={"RHODAWK_SCOPE_MANIFEST": str(manifest)})
         assert proc.returncode == 0, proc.stderr.decode()

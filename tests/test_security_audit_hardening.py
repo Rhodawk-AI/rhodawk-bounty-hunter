@@ -266,8 +266,10 @@ def test_b4_manifest_inside_data_home_still_auto_resolves(tmp_path):
     mdir = home / "recon" / "scoped.test" / "scope"
     mdir.mkdir(parents=True)
     from contracts.scope import CompiledScopeManifest
+    # v2.1.4 Bug #6: apex target must be inside the manifest (membership
+    # is now verified by the hook — the wildcard-only allow never covered it).
     m = CompiledScopeManifest(program_handle="scoped",
-                              allow_patterns=["*.scoped.test"])
+                              allow_patterns=["scoped.test", "*.scoped.test"])
     m.save(str(mdir / "compiled_scope.json"))
     env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "RHODAWK_HOME": str(home)}
     payload = {"tool_name": "rhodawk_recon",
