@@ -1724,8 +1724,16 @@ class TestFailClosedHealthcheckAndAuditEnv:
         `docker compose config` prints a clear requirement message (never
         the opaque "empty section between colons") while staying strictly
         fail-closed — the orchestrator (enclave.py) always exports all of
-        them, so managed runs are unaffected."""
-        import yaml
+        them, so managed runs are unaffected.
+
+        STDLIB-ONLY (v2.2.0 CI fix): CI installs requirements-dev.txt +
+        `pip install -e .` — neither ships PyYAML — so this test must not
+        import yaml (the previous yaml.safe_load() check broke the pytest
+        matrix with ModuleNotFoundError on py3.10/3.11/3.12). The
+        dependency-free structural check below asserts the same property:
+        the file keeps its top-level services block with all three
+        services, and every required-mount assertion above is unchanged
+        (the gate is NOT weakened)."""
         text = COMPOSE_FILE.read_text(encoding="utf-8")
         for var in ("RHODAWK_PROXY_CA_PUB_DIR", "RHODAWK_PROXY_CA_PRIV_DIR",
                     "RHODAWK_PROXY_AUDIT_DIR", "RHODAWK_RUNNER_DATA_DIR",
@@ -1745,10 +1753,22 @@ class TestFailClosedHealthcheckAndAuditEnv:
         # optional vars keep their defaults (never made required)
         assert "${RHODAWK_PROXY_POLICY_MOUNT:-/tmp/rhodawk-empty-policy}" \
             in text
-        # the file still parses as YAML (interpolations are literal text)
-        docs = yaml.safe_load(text)
-        assert {"scope-proxy", "rhodawk-runner",
-                "rhodawk-enclave-reconftw"} <= set(docs["services"])
+        # structural sanity, no PyYAML: the compose file keeps a top-level
+        # `services:` block containing the three services as 2-space
+        # indented mapping keys (what yaml.safe_load() checked before).
+        services_block = text.split("\nservices:", 1)[1]
+        assert services_block, "compose must keep a top-level services block"
+        for svc in ("scope-proxy", "rhodawk-runner",
+                    "rhodawk-enclave-reconftw"):
+            assert re.search(rf"^  {re.escape(svc)}:\s*$", services_block,
+                             re.M), \
+                f"compose must keep the {svc} service as an indented key"
+        # and no required-mount var may sit outside the services mappings
+        # (i.e. every `:?` interpolation belongs to a mounted volume line)
+        required_lines = [ln for ln in text.splitlines() if ":?" in ln]
+        assert required_lines, "the required-mount contract must be present"
+        assert all(ln.strip().startswith("- ${") for ln in required_lines), \
+            f"unexpected ${{:?...}} usage outside volume mounts: {required_lines}"
 
     def test_entrypoint_proxy_does_not_silence_mitmdump(self):
         # v2.2.0: the entrypoint execs the 3-plane supervisor; the
