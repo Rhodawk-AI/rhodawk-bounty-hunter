@@ -234,8 +234,11 @@ preserved unless `--purge-config` is passed (which still only removes
 
 **There is no official prebuilt Docker image on a public registry.** Rhodawk
 builds its own local enclave images (`rhodawk-scope-proxy`,
-`rhodawk-enclave-runner`) on demand from `docker/enclave/` the first time you
-run `rhodawk proxy up --build` or `rhodawk recon|hunt --sandbox` — see
+`rhodawk-enclave-runner`, `rhodawk-enclave-reconftw`) on demand from
+`docker/enclave/` — e.g.
+`docker build -f docker/enclave/Dockerfile.reconftw -t rhodawk-enclave-reconftw:latest .`
+for the reconFTW runner — or automatically the first time you run
+`rhodawk proxy up --build` or `rhodawk recon|hunt --sandbox` — see
 [Air-Gapped Scope Enforcement Proxy](#air-gapped-scope-enforcement-proxy).
 
 ---
@@ -336,27 +339,62 @@ The enclave is **network-level containment** — even `curl --noproxy '*'` or
 `node -e "fetch(...)"` inside the enclave cannot leave it. This is different
 from the local PEP below, which only governs traffic that voluntarily uses it.
 
-**Workflow 2b — FULL reconFTW inside the 3-Plane Enclave (v2.2.0):**
-```bash
-# One-time: build the locked reconFTW runner image (parameterized upstream:
-# RHODAWK_RECONFTW_IMAGE, default six2dez/reconftw:main)
-docker compose -f docker/enclave/docker-compose.yml --profile reconftw build
+**Workflow 2b — FULL reconFTW inside the 3-Plane Enclave (v2.2.0, Docker host):**
 
-# Run the FULL 80/80 reconFTW engine STRICTLY inside the air-gapped enclave:
-# every byte crosses the 3-plane PEP — HTTP/HTTPS :8080, Scoped DNS :53,
-# Scoped SOCKS5 :1080 — and the whole run lands in ONE audit chain.
+```bash
+# One-time: build the locked non-root (UID 10002) reconFTW runner image from
+# your git-clone checkout. There is NO prebuilt public image — the Dockerfile
+# wraps your chosen upstream reconFTW checkout (override with
+# --build-arg RECONFTW_IMAGE=..., default six2dez/reconftw:main), normalizes
+# it to the runner contract and fails the build when reconftw.sh is missing.
+docker build -f docker/enclave/Dockerfile.reconftw -t rhodawk-enclave-reconftw:latest .
+
+# Compile the SHA-256 scope manifest, then run the FULL 80/80 reconFTW engine
+# STRICTLY inside the air-gapped enclave: every byte crosses the 3-plane PEP —
+# HTTP :8080, Scoped DNS :53, Scoped SOCKS5 :1080 — and the whole run lands
+# in ONE hash-chained audit chain.
+rhodawk scope-compile <program-handle>
+
+# Passive recon (-p): every active-exploit module force-disabled.
+rhodawk recon target.com --sandbox --engine reconftw --mode p
+
+# Full recon (-r default for recon) or the full/active hunt default (-a);
+# --fast runs the lightweight native engine with no Docker.
 rhodawk recon target.com --sandbox --engine reconftw --mode r
 rhodawk hunt target.com --sandbox --engine reconftw --mode a
-
-# Engine selection: --fast == --engine native (lightweight pipeline, no
-# Docker); --engine auto (default) picks reconftw when the runner image
-# exists, native otherwise. --engine reconftw without the image exits 1
-# with the build one-liner — it NEVER silently bypasses containment.
 rhodawk recon target.com --fast
 
-# Outputs: the full reconFTW tree is fused into the canonical
-# recon_truth.json + delta.json (out-of-scope records quarantined,
-# osint/js secrets redacted) so the MCP tools serve the full 80-tool data.
+# Outputs: the full reconFTW tree (including reconFTW v4.1's nested
+# <out>/<target>/ layout) is fused into the canonical recon_truth.json +
+# delta.json (out-of-scope records quarantined, osint/js secrets redacted)
+# so the MCP tools serve the full 80-tool data.
+rhodawk proxy verify-audit ~/.rhodawk/proxy/<program-handle>/audit/audit_chain.jsonl
+```
+
+**`--mode` cheat-sheet** (`rhodawk recon|hunt --engine reconftw --mode …`):
+
+| Mode | Meaning |
+|:---:|:---|
+| `-p` | passive — recon only, zero active-exploit modules |
+| `-r` | recon — the `rhodawk recon` default |
+| `-s` | subdomains only |
+| `-n` | osint only |
+| `-w` | webs only |
+| `-a` | all — the only mode that runs active-exploit modules (the `rhodawk hunt` default) |
+| `-z` | webscan |
+
+On `rhodawk recon`, every mode except `-a` forces the active-exploit modules
+off (recon must never exploit); `rhodawk hunt` defaults to `-a`.
+
+**Standalone enclave lifecycle** (optional — `--sandbox` brings the enclave
+up and tears it down automatically; use these to manage it manually):
+
+```bash
+rhodawk proxy up --scope <program-handle> --profile reconftw   # or: --reconftw
+rhodawk proxy status            # containers + all 3 planes + audit-chain status
+rhodawk proxy exec --scope <program-handle> -- bash
+rhodawk proxy verify-audit ~/.rhodawk/proxy/<program-handle>/audit/audit_chain.jsonl
+rhodawk proxy down --scope <program-handle>
 ```
 
 **Workflow 3 — Persistent Enclave, Local Loopback PEP & Live Proof:**
@@ -415,18 +453,34 @@ use the cloud provider chosen with `rhodawk setup`.
 | `rhodawk doctor [--strict] [-q/--quiet]` | | PASS/WARN/FAIL environment diagnostic |
 | `rhodawk chat` | `ask` | Interactive AI shell |
 | `rhodawk scope-compile <handle> [--output] [--h1scope-csv] [--huntdeck-db] [--bbscope-cache]` | `sc` | Compile a SHA-256 scope manifest (HackerOne REST/GraphQL today; Bugcrowd/Intigriti/YesWeHack URLs auto-detected for handle parsing) |
-| `rhodawk recon <target> [--quick] [--js-crawl] [--sandbox] [--proxy URL] [--scope-domain PAT] [--scope-exclude PAT] [--scope-manifest PATH] [--no-scope-check]` | `r` | Scoped recon + AI surface analysis |
-| `rhodawk hunt <target> [--quick] [--js-crawl] [--sandbox] [--proxy URL] [--scope-domain PAT] [--scope-exclude PAT] [--scope-manifest PATH] [--no-scope-check]` | `h` | Full hunt pipeline (recon → hypothesis → verify) |
+| `rhodawk recon <target> [--quick] [--engine {auto,reconftw,native}] [--fast] [--mode {r,p,s,n,w,a,z}] [--sandbox] [--proxy URL] [--scope-manifest PATH] [--scope-domain PAT] [--scope-exclude PAT] [--js-crawl] [--no-scope-check]` | `r` | Scoped recon + AI surface analysis (`--engine reconftw --sandbox` = FULL 80/80 reconFTW in the 3-plane enclave) |
+| `rhodawk hunt <target> [--quick] [--engine {auto,reconftw,native}] [--fast] [--mode {r,p,s,n,w,a,z}] [--sandbox] [--proxy URL] [--scope-manifest PATH] [--scope-domain PAT] [--scope-exclude PAT] [--js-crawl] [--no-scope-check]` | `h` | Full hunt pipeline (recon → hypothesis → verify) |
 | `rhodawk validate ["<finding>"]` | `v` | 7-Question Gate on a finding |
 | `rhodawk triage ["<finding>"]` | `t` | Fast triage (alias behavior of validate) |
 | `rhodawk report [--findings-dir DIR]` | `rep` | Write a submission-ready report |
 | `rhodawk chain [--findings-dir DIR] ["<finding>"]` | `c` | Build an A→B→C exploit chain |
 | `rhodawk mcp [serve\|doctor\|tools]` | | MCP server / doctor / tool catalog (default: `serve`) |
-| `rhodawk proxy start\|up\|down\|status\|exec\|verify-audit\|chaos-test` | | Scope-enforcement proxy & enclave control (see [Workflow 2/3](#-end-to-end-hunting-workflows)) |
+| `rhodawk proxy start\|up\|down\|status\|exec\|verify-audit\|chaos-test` | | Scope-enforcement proxy & enclave control — see the sub-rows below and [Workflow 2/3](#-end-to-end-hunting-workflows) |
+| `rhodawk proxy start --scope <handle> [--listen 127.0.0.1:8080] [--enable-dns] [--enable-socks]` | | Local 3-plane PEP supervisor, no Docker: HTTP :8080 always; `--enable-dns` adds Plane 2 (Scoped DNS :53), `--enable-socks` adds Plane 3 (Scoped SOCKS5 :1080) |
+| `rhodawk proxy up --scope <handle> [--build] [--profile reconftw] [--reconftw]` | | Docker enclave: scope-proxy + rhodawk-runner; `--build` rebuilds the enclave images first; `--reconftw` is shorthand for `--profile reconftw` (+ the FULL reconFTW runner) |
+| `rhodawk proxy down --scope <handle>` | | Tear the enclave down (the hash-chained audit receipt is retained) |
+| `rhodawk proxy status [--scope <handle>]` | | Enclave containers + **all 3 planes** (HTTP :8080, Scoped DNS :53, SOCKS5 :1080) + audit-chain status (JSON) |
+| `rhodawk proxy exec --scope <handle> -- <cmd...>` | | Execute a command inside `rhodawk-runner` (pentest_net) |
+| `rhodawk proxy verify-audit <audit_chain.jsonl> [--json]` | | Verify the hash-chained audit ledger (exit 0 valid / 1 tampered) |
+| `rhodawk proxy chaos-test [--mode {hermetic,enclave}] [--report PATH]` | | 120 hostile multi-plane breakout vectors across 6 categories (hermetic: offline, <2s; enclave: live probes against the running PEP) |
 
 `--scope-domain` / `--scope-exclude` are repeatable (or comma-separated) and are
 the explicit scope authority when no compiled manifest exists; `--no-scope-check`
 is for local demo testing only.
+
+v2.2.0 recon/hunt flags: `--engine {auto,reconftw,native}` picks the pipeline
+(`auto` = reconftw when the enclave image is present, native otherwise — the
+default; `reconftw` = FULL 80/80 reconFTW inside the 3-plane enclave, requires
+`--sandbox` and exits 1 with the build one-liner when the image is missing —
+it never silently bypasses containment); `--fast` is shorthand for
+`--engine native` (lightweight pipeline, no Docker); `--mode {r,p,s,n,w,a,z}`
+selects the reconFTW run mode (see the cheat-sheet under
+[Workflow 2b](#-end-to-end-hunting-workflows)).
 
 Global flags (before the subcommand): `-p/--provider`, `-m/--model`,
 `--no-banner`.
@@ -709,7 +763,7 @@ deltas:
 | **Validation** | Evidence optional | Evidence **mandatory**; report-ready additionally requires `scope_enforced` |
 | **Recon output** | Flat text files | Canonical `recon_truth.json` + run-over-run `delta.json`, always under `$RHODAWK_HOME` |
 | **Capability gaps** | — | Deterministic reconFTW delegation: 7 typed capability IDs, pinned checkout, 7-day dedup, fail-closed scope pre/post call |
-| **Air-gapped proxy / enclave** | — | 9-gate scope-enforcement PEP + Docker enclave, 100-vector zero-leakage harness |
+| **Air-gapped proxy / enclave** | — | 9-gate scope-enforcement PEP + 3-plane Docker enclave (HTTP :8080, Scoped DNS :53, Scoped SOCKS5 :1080) with the FULL reconFTW runner, 120-vector zero-leakage harness |
 | **LLM providers** | Fewer providers, env-only | Expanded provider set (Ollama, NVIDIA NIM, Groq, DeepSeek, Cerebras, Mistral, Gemini/Antigravity OAuth, Claude, OpenAI, Grok, OpenRouter, OrcaRouter, LiteLLM, Requesty); provider/keys persist in `config.json`/`.env` |
 
 See [BENCHMARKS.md](BENCHMARKS.md) and [CHANGELOG.md](CHANGELOG.md) for
