@@ -104,6 +104,18 @@ def _synthetic_json_response(status_code: int, payload: dict,
     return http.Response.make(status_code, body, hdrs)
 
 
+def _is_ip_literal(host: str) -> bool:
+    """True for IPv4/IPv6 literals (bracketed IPv6 included). Used to tell
+    our own pinned-IP address rewrite apart from a client that genuinely
+    sent a raw IP in the Host header."""
+    try:
+        import ipaddress as _ipaddress
+        _ipaddress.ip_address(str(host or "").strip().strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
 class ScopeEnforcementAddon:
     """mitmproxy addon: every flow crosses the 9-gate policy engine."""
 
@@ -195,10 +207,30 @@ class ScopeEnforcementAddon:
             headers = {k.lower(): v for k, v in req.headers.items()}
         except Exception:
             headers = {}
+        host = (req.host or "").lower()
+        # P0-2 (v2.2.2): server_connect pins server.address to the verified
+        # IP while PRESERVING the original hostname as TLS SNI. On the
+        # decrypted requests that follow over that pinned connection,
+        # req.host reflects the pinned IP — while the LOGICAL HTTP target
+        # stays in the Host/:authority header (req.pretty_host). Evaluate
+        # the policy against the logical host, or every in-scope HTTPS flow
+        # died in Gate 0 with SNI_HOST_MISMATCH:<sni> host=<pinned-ip>.
+        # Security: this only fires when req.host is an IP literal the
+        # CLIENT did not send (pretty_host is a hostname). A client that
+        # explicitly sends `Host: <ip>` yields pretty_host == that same IP,
+        # so raw-IP Host smuggling and genuine domain fronting (Host != SNI)
+        # still fail closed below.
+        try:
+            pretty = (req.pretty_host or "").lower()
+        except Exception:
+            pretty = ""
+        if (pretty and host != pretty and _is_ip_literal(host)
+                and not _is_ip_literal(pretty)):
+            host = pretty
         return ProxyRequestContext(
             method=req.method,
             scheme=req.scheme,
-            host=(req.host or "").lower(),
+            host=host,
             port=req.port,
             path=req.path,
             full_url=req.pretty_url,
@@ -358,6 +390,33 @@ _STRICT_ENV_BASE_KEYS = ("PATH", "HOME", "LANG", "TZ", "TMPDIR",
                          "SHELL", "TERM")
 
 
+def resolve_mitmdump() -> "str | None":
+    """Resolve the Plane 1 ``mitmdump`` binary (v2.2.2 P1-1).
+
+    ``pipx install 'rhodawk-bounty-hunter[proxy]'`` puts ``mitmdump`` inside
+    the managed venv's bin dir NEXT TO the ``rhodawk`` entry point — it is
+    never on the operator's PATH, so a bare ``shutil.which("mitmdump")``
+    broke ``rhodawk proxy start`` for every pipx/standalone-venv install.
+    Resolution order: the ACTIVE interpreter's bin dir first (covers venvs,
+    pipx and ./install.sh --agent standalone), then $PATH."""
+    try:
+        cand = Path(sys.executable).resolve().parent / "mitmdump"
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            return str(cand)
+    except Exception:
+        pass
+    import shutil
+    try:
+        return shutil.which("mitmdump")
+    except Exception:
+        return None
+
+
+MITMDUMP_MISSING_HINT = (
+    "mitmdump not found — install the [proxy] extra first: "
+    "pipx install 'rhodawk-bounty-hunter[proxy]' (or pip install mitmproxy)")
+
+
 def strict_minimal_env(overrides: dict | None = None) -> dict:
     """Build a strict, minimal, secret-free child environment.
 
@@ -382,19 +441,19 @@ def run_local_proxy(config: ProxyConfig) -> int:
     is not installed. Returns the mitmdump process exit code.
     """
     addon_path = Path(__file__).resolve().parent / "addon.py"
+    # v2.2.2 P1-1: resolve mitmdump from the active venv/pipx bin dir first
+    # (it is not on PATH there), then $PATH — clean RuntimeError when both
+    # fail, which the CLI turns into an actionable exit 1.
+    mitm_bin = resolve_mitmdump()
+    if not mitm_bin:
+        raise RuntimeError(MITMDUMP_MISSING_HINT)
     cmd = [
-        "mitmdump",
+        mitm_bin,
         "-s", str(addon_path),
         "--listen-host", config.listen_host,
         "--listen-port", str(config.listen_port),
         "--set", "block_global=false",
     ]
-    import shutil as _shutil
-    if _shutil.which("mitmdump") is None:
-        raise RuntimeError(
-            "mitmproxy is not installed — install the proxy extra first: "
-            "pip install 'rhodawk-bounty-hunter[proxy]' (or pipx install "
-            "'rhodawk-bounty-hunter[proxy]')")
     import subprocess
     overrides = {
         "RHODAWK_SCOPE_MANIFEST": str(config.manifest_path),

@@ -381,13 +381,27 @@ class TestBug9SingleDecisionBanner:
 # ─────────────────────────────────────────────────────────────────────
 
 class TestBug10AgentStartupFailure:
-    def test_missing_ollama_clean_exit_1_no_traceback(self, iso_home):
+    def test_missing_ollama_clean_exit_1_no_traceback(self, iso_home,
+                                                      tmp_path):
+        # Environment-resilient (v2.2.2 P2): the test previously assumed the
+        # `ollama` PACKAGE was absent — but a venv with `[agent]` installed
+        # (or any runner where the package is importable) flipped
+        # agent._OLLAMA_OK to True and the subprocess hit the (different)
+        # unreachable-server branch instead, failing the assertion. A stub
+        # `ollama.py` that raises on import deterministically forces the
+        # package-missing state regardless of what the active venv carries.
+        stub_dir = tmp_path / "no-ollama-stub"
+        stub_dir.mkdir()
+        (stub_dir / "ollama.py").write_text(
+            "raise ImportError('test stub: ollama intentionally unavailable')\n",
+            encoding="utf-8")
         proc = subprocess.run(
             [sys.executable, str(AGENT), "--target", "target.local",
              "--max-steps", "1"],
             capture_output=True, text=True, timeout=60, cwd=str(REPO_ROOT),
             env={"PATH": "/usr/bin:/bin", "HOME": str(iso_home),
                  "RHODAWK_HOME": str(iso_home),
+                 "PYTHONPATH": str(stub_dir),
                  "PYTHONDONTWRITEBYTECODE": "1"})
         assert proc.returncode == 1
         assert "Traceback" not in proc.stderr
@@ -395,8 +409,15 @@ class TestBug10AgentStartupFailure:
         # No session directory may be created before the backend check.
         assert not (iso_home / "recon" / "target.local" / "agent_session.json").exists()
 
-    def test_preflight_helper_blocks_without_ollama(self, iso_home):
+    def test_preflight_helper_blocks_without_ollama(self, iso_home,
+                                                    monkeypatch):
+        import agent
         from agent import _agent_preflight_backend
+
+        # v2.2.2 P2: force the package-missing state in-process too — the
+        # active venv may legitimately have `ollama` installed.
+        monkeypatch.setattr(agent, "_OLLAMA_OK", False)
+
         class A:  # minimal args namespace
             langgraph = False
         with pytest.raises(SystemExit) as exc:
@@ -656,6 +677,11 @@ class TestBug19DocsAndConfigParity:
         import importlib
         import engine as engine_mod
         monkeypatch.setenv("RHODAWK_HOME", str(tmp_path / "home"))
+        # v2.2.2: engine.py now honors $RHODAWK_CONFIG_FILE (parity with
+        # brain.py) — clear the conftest-wide override so THIS test exercises
+        # the $RHODAWK_HOME-derived default path (mirrors the delenv in
+        # test_brain_saved_config_honors_rhodawk_home below).
+        monkeypatch.delenv("RHODAWK_CONFIG_FILE", raising=False)
         importlib.reload(engine_mod)
         assert engine_mod.CONFIG == (tmp_path / "home" / "config.json")
         # save_config lands in $RHODAWK_HOME and is 0600.

@@ -805,6 +805,26 @@ def build_truth(recon_dir: Path, target: str,
         })
     if missing_core:
         status = STATUS_DEGRADED
+    # v2.2.2 (E2E audit P1-2): a run that enumerated candidates but fused
+    # ZERO live HTTP hosts AND zero unique URLs is a vacuous surface — the
+    # host-PATH-only _missing_core_tools() check above stays green on a
+    # fusion host that has subfinder/httpx/nmap, so an enclave/reconFTW run
+    # whose probe layer produced nothing used to be stamped status: OK.
+    # Degraded + an explicit EMPTY_SURFACE tool_health row makes it
+    # impossible to mistake for a healthy run.
+    if not hosts and not url_rows and subdomains:
+        tool_health.append({
+            "capability_id": "EMPTY_SURFACE",
+            "rtw_function": "recon_fusion:build_truth",
+            "status": "EMPTY_SURFACE",
+            "duration_secs": None,
+            "net_new_count": None,
+            "reason": "0 live HTTP hosts and 0 unique URLs fused although "
+                      f"{len(subdomains)} subdomain candidate(s) were "
+                      "enumerated — the probe/HTTP phase produced nothing; "
+                      "investigate the phase logs before trusting this run",
+        })
+        status = STATUS_DEGRADED
     counts = {
         "subdomains": len(subdomains),
         "live_hosts": len(hosts),
@@ -1140,7 +1160,8 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
                              "quarantined")}
     host_evidence: Dict[str, dict] = {}
     stats = {"files_seen": 0, "lines_in": 0, "lines_kept": 0,
-             "lines_quarantined": 0, "scope_checker": bool(scope_checker)}
+             "lines_quarantined": 0, "lines_wildcard_echo": 0,
+             "scope_checker": bool(scope_checker)}
 
     def _host_row(host: str) -> dict:
         host = _strip_host(host)
@@ -1154,6 +1175,15 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
         REDACTED to the quarantine receipt (a leaked secret must not be
         re-persisted by the quarantine path itself)."""
         stats["lines_in"] += 1
+        if "*" in _strip_host(value.split()[0] if value.split() else ""):
+            # v2.2.2 (E2E audit P1-2): reconFTW echoes literal allow-patterns
+            # (e.g. "*.example.com" straight from the scope manifest) into
+            # its enumeration outputs. A wildcard pattern is not a host:
+            # ignore it cleanly — neither a truth record NOR a false-positive
+            # OOS quarantine row (the target's own allowlist used to be
+            # quarantined as out-of-scope).
+            stats["lines_wildcard_echo"] += 1
+            return (False, "")
         ok, host = _check_scope_line(value, scope_checker)
         if not ok:
             stats["lines_quarantined"] += 1
@@ -1493,6 +1523,34 @@ def fuse_reconftw_outputs(rtw_out_dir, target: str, scope_checker=None,
         "osint_records": len(ingested["osint"]),
         "js_secrets_redacted": len(ingested["js_secrets"]),
     }
+    # v2.2.2 (E2E audit P1-2): this IS the reconFTW/sandbox fusion path — an
+    # enclave run that produced 0 live HTTP hosts AND 0 unique URLs must
+    # never publish status: OK. "Live" means probed-with-evidence (a status
+    # code, title or tech fingerprint), not merely an enumerated name with
+    # empty probe columns. Record an explicit EMPTY_SURFACE row and degrade
+    # the document so vacuous runs can't disguise as healthy ones.
+    live_http_hosts = [h for h in hosts
+                       if h["status_code"] is not None or h["title"]
+                       or h["tech"]]
+    rtw_tool_health: List[dict] = []
+    rtw_status = STATUS_OK
+    if not live_http_hosts and not url_rows:
+        rtw_tool_health.append({
+            "capability_id": "EMPTY_SURFACE",
+            "rtw_function": "recon_fusion:fuse_reconftw_outputs",
+            "status": "EMPTY_SURFACE",
+            "duration_secs": None,
+            "net_new_count": None,
+            "reason": "reconFTW/enclave run fused 0 live HTTP hosts and "
+                      "0 unique URLs — the run surfaced nothing attackable "
+                      "(probe layer failed, scope over-tight, or the target "
+                      "yielded nothing); check the enclave phase logs",
+        })
+        rtw_status = STATUS_DEGRADED
+        if not quiet:
+            print("[!] recon_truth.json status DEGRADED — EMPTY_SURFACE: "
+                  "the reconFTW run produced 0 live hosts and 0 URLs",
+                  file=sys.stderr)
     truth = {
         "schema_version": SCHEMA_VERSION,
         "target": target_key,
@@ -1500,11 +1558,11 @@ def fuse_reconftw_outputs(rtw_out_dir, target: str, scope_checker=None,
             "%Y-%m-%dT%H:%M:%SZ"),
         "scope_patterns": {"domains": list(scope_domains or []),
                            "excluded": list(scope_excluded or [])},
-        "status": STATUS_OK,
+        "status": rtw_status,
         "engine": "reconftw",
         "input_integrity": {},
         "counts": counts,
-        "tool_health": [],
+        "tool_health": rtw_tool_health,
         "subdomains": ingested["subdomains"],
         "hosts": hosts,
         "urls": url_rows,

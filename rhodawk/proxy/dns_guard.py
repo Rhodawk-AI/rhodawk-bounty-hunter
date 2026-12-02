@@ -127,8 +127,24 @@ def classify_ip_safety(ip_str: str, excluded_cidrs=(),
         if mapped is not None:
             candidates.append(mapped)
 
-    for cand in candidates:
-        relax_doc = allow_doc_ranges and _is_documentation_ip(cand)
+    def _classify_form(cand):
+        """The address whose properties actually decide. Python 3.10–3.12.3
+        classifies IPv4-mapped IPv6 addresses with IPv6 semantics
+        (``::ffff:127.0.0.1``.is_loopback is False there) while 3.12.4+
+        disagree again — so loopback/doc-range relaxation was
+        interpreter-dependent (P1-4, v2.2.2: allow_loopback=True must admit
+        ``::ffff:127.0.0.1`` on EVERY supported Python). A mapped address
+        carries exactly the semantics of its unwrapped IPv4 form: judge it
+        by that form, deterministically."""
+        if isinstance(cand, ipaddress.IPv6Address):
+            mapped = cand.ipv4_mapped
+            if mapped is not None:
+                return mapped
+        return cand
+
+    for raw_cand in candidates:
+        cand = _classify_form(raw_cand)
+        relax_doc = allow_doc_ranges and _is_documentation_ip(raw_cand)
         if relax_doc:
             continue
         loopback = cand.is_loopback

@@ -10,12 +10,34 @@
 
 set -euo pipefail
 
+usage() {
+    cat <<'EOF'
+Usage: ./uninstall_tools.sh [--yes] [--with-templates]
+
+  --yes              Skip the confirmation prompt
+  --with-templates   Also remove nuclei templates (skipped by default)
+  -h, --help         Show this help and exit 0 (no removal action)
+EOF
+}
+
 SKIP_CONFIRM=false
 REMOVE_TEMPLATES=false
 for arg in "$@"; do
     case "$arg" in
         --yes|-y)           SKIP_CONFIRM=true ;;
         --with-templates)   REMOVE_TEMPLATES=true ;;
+        # v2.2.2 P2: --help used to fall through and start the interactive
+        # removal flow; -h|--help now prints usage and exits 0, unknown
+        # flags fail loudly on stderr (exit 2) instead of being ignored.
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -*)
+            echo "Unknown option: $arg" >&2
+            usage >&2
+            exit 2
+            ;;
     esac
 done
 

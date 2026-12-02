@@ -34,14 +34,16 @@ import sys
 from pathlib import Path
 
 try:  # package import (installed wheel / repo root)
-    from rhodawk.proxy.addon import strict_minimal_env
+    from rhodawk.proxy.addon import (MITMDUMP_MISSING_HINT,
+                                     resolve_mitmdump, strict_minimal_env)
     from rhodawk.proxy.audit import AuditChainWriter
     from rhodawk.proxy.config import ProxyConfig
     from rhodawk.proxy.dns_server import ScopedDNSServer, resolve_upstream_pool
     from rhodawk.proxy.policy import ProxyPolicyEngine
     from rhodawk.proxy.socks_server import ScopedSOCKS5Server
 except ImportError:  # flat layout (pythonpath=rhodawk)
-    from addon import strict_minimal_env
+    from addon import (MITMDUMP_MISSING_HINT, resolve_mitmdump,
+                       strict_minimal_env)
     from audit import AuditChainWriter
     from config import ProxyConfig
     from dns_server import ScopedDNSServer, resolve_upstream_pool
@@ -73,11 +75,19 @@ class Supervisor:
         self.dns_server: ScopedDNSServer | None = None
         self.socks_server: ScopedSOCKS5Server | None = None
         self.mitm_proc: subprocess.Popen | None = None
+        self._mitm_bin: str | None = None   # resolved at boot (P1-1, v2.2.2)
         self._stopping = False
 
     # ── boot (fail closed BEFORE any socket binds) ───────────────────────
 
     def boot(self) -> None:
+        # 0. P1-1 (v2.2.2): resolve Plane 1's binary BEFORE anything binds —
+        #    a half-open PEP (HTTP plane absent) is a containment hole, and
+        #    pipx installs never have mitmdump on the operator PATH.
+        if not self.mitm_command:
+            self._mitm_bin = resolve_mitmdump()
+            if not self._mitm_bin:
+                raise BootFailure(MITMDUMP_MISSING_HINT)
         # 1. Manifest integrity + 9-gate engine construction. Any failure
         #    (missing/unreadable/tampered manifest) raises -> exit 3.
         self.engine = ProxyPolicyEngine(self.config)
@@ -112,7 +122,7 @@ class Supervisor:
             return list(self.mitm_command)
         addon_path = Path(__file__).resolve().parent / "addon.py"
         argv = [
-            "mitmdump",
+            self._mitm_bin or resolve_mitmdump() or "mitmdump",
             "-s", str(addon_path),
             "--listen-host", self.config.listen_host,
             "--listen-port", str(self.config.listen_port),
@@ -324,13 +334,14 @@ def main(argv=None) -> int:
         mitm_command = shlex.split(args.mitm_cmd)
     else:
         # Resolve mitmdump up-front so a missing Plane 1 binary refuses to
-        # boot instead of half-opening the PEP.
-        import shutil
-        if shutil.which("mitmdump") is None:
-            print("[supervisor] FATAL: mitmdump not found on PATH — install "
-                  "the [proxy] extra (fail-closed)", file=sys.stderr,
-                  flush=True)
-            return EXIT_BOOT_FAILURE
+        # boot instead of half-opening the PEP. v2.2.2 P1-1: the active
+        # venv/pipx bin dir is checked too (mitmdump is not on PATH there),
+        # and a missing binary exits 1 with ONE actionable line — never a
+        # traceback.
+        if resolve_mitmdump() is None:
+            print(f"[supervisor] FATAL: {MITMDUMP_MISSING_HINT} "
+                  "(fail-closed)", file=sys.stderr, flush=True)
+            return EXIT_RUNTIME_FAILURE
 
     supervisor = Supervisor(
         config,

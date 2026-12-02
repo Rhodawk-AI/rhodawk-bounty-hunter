@@ -61,7 +61,9 @@ def test_setup_persists_explicit_ollama_provider_and_model(monkeypatch, tmp_path
             return "READY"
 
     config_path = tmp_path / "config.json"
-    monkeypatch.setattr(engine, "CONFIG", config_path)
+    # v2.2.2: save_config honors $RHODAWK_CONFIG_FILE (engine/brain path
+    # parity) — point the override at the fixture path.
+    monkeypatch.setenv("RHODAWK_CONFIG_FILE", str(config_path))
     monkeypatch.setattr(engine, "_import_brain", lambda: (object, FakeClient))
     monkeypatch.delenv("BRAIN_MODEL", raising=False)
 
