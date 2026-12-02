@@ -189,8 +189,11 @@ _rhodawk_scope_filter() {
         # for filtering — for EVERY target type, including list-mode targets
         # (previously a list skipped filtering entirely, trusting its
         # contents blindly). Explicit patterns alongside a manifest could
-        # only widen scope, so they are ignored (loudly).
-        if [ ${#SCOPE_DOMAIN_ARGS[@]} -gt 0 ]; then
+        # only widen scope, so they are ignored (loudly) — EXCEPT when the
+        # manifest itself was compiled from those same CLI patterns
+        # (D6: auth_mode == "cli_flags"), where the warning would
+        # contradict the actual enforcement.
+        if [ ${#SCOPE_DOMAIN_ARGS[@]} -gt 0 ] && [ "${MF_AUTH_MODE:-}" != "cli_flags" ]; then
             log_warn "Scope filter: --scope-domain patterns IGNORED — the verified manifest is the single authority"
         fi
         _filter_args=(--manifest "$SCOPE_MANIFEST")
@@ -485,6 +488,29 @@ if [ -z "$SCOPE_MANIFEST" ] && [ "$TARGET_TYPE" = "domain" ] \
     unset _resolve_err _resolve_out _resolve_rc
 fi
 
+# ── D6 (v2.2.1): manifest auth-mode probe ──────────────────────────────────
+# When THIS manifest was compiled FROM the same --scope-domain flags
+# (auth_mode == "cli_flags" — the engine builds an ephemeral manifest from
+# the CLI patterns before invoking us), the patterns ARE the authority and
+# warning that they are "IGNORED" would contradict the actual enforcement.
+# The warnings below stay for the genuine conflict case: a manifest whose
+# scope comes from a platform handle (auth_mode authenticated_rest /
+# keyless_public) while --scope-domain patterns are also passed.
+MF_AUTH_MODE=""
+if [ -n "$SCOPE_MANIFEST" ] && command -v python3 >/dev/null 2>&1; then
+    MF_AUTH_MODE="$(python3 - "$SCOPE_MANIFEST" <<'PYEOF_D6'
+import json, sys
+try:
+    m = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+v = m.get("auth_mode") or ""
+if isinstance(v, str):
+    print(v)
+PYEOF_D6
+)" || MF_AUTH_MODE=""
+fi
+
 SCOPE_GATE_BLOCK=""
 if [ "$SCOPE_OPT_OUT" = "1" ]; then
     log_warn "Scope gate: --no-scope-check opt-out — running UNSCOPED (demo/testing only)"
@@ -543,7 +569,9 @@ fi
 # value wins). Re-source _auth_helper.sh so RHODAWK_AUTH_ARGS picks up the
 # exported manifest headers before the first probe runs.
 if [ -n "$SCOPE_MANIFEST" ]; then
-    if [ ${#SCOPE_DOMAIN_ARGS[@]} -gt 0 ]; then
+    # D6 (v2.2.1): suppress the contradictory warning when the manifest came
+    # from the same --scope-domain flags (auth_mode == "cli_flags").
+    if [ ${#SCOPE_DOMAIN_ARGS[@]} -gt 0 ] && [ "${MF_AUTH_MODE:-}" != "cli_flags" ]; then
         log_warn "Scope authority: --scope-domain patterns present alongside a manifest — patterns are IGNORED everywhere (manifest wins)"
     fi
     SC_CHECK_ARGS=(--manifest "$SCOPE_MANIFEST")

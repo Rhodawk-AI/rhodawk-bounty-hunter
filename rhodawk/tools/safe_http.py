@@ -26,6 +26,16 @@ def _is_blocked_redirect_target(hostname: str) -> bool:
             addr = ipaddress.ip_address(socket.gethostbyname(hostname))
         except (socket.gaierror, ValueError):
             return False  # can't resolve — let the real request fail naturally
+    # D9 (v2.2.1): unwrap IPv4-mapped IPv6 (::ffff:127.0.0.1) BEFORE the
+    # classification flags. Python 3.12.3 changed IPv6Address flag semantics
+    # for some mapped ranges, so trusting .is_private/.is_loopback on the
+    # mapped object directly is interpreter-dependent; the unwrapped IPv4
+    # address classifies deterministically on 3.10-3.12+. dns_guard
+    # classify_ip_safety() already inspects both forms — this closes the
+    # same seam for the shared SSRF blocklist.
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
     return (
         addr.is_private or addr.is_loopback or addr.is_link_local
         or addr.is_reserved or addr.is_multicast

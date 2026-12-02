@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rhodawk-bounty-hunter"
-version = "2.2.0"
+version = "2.2.1"
 description = "RhodawkAI Bounty Hunter — AI-powered bug bounty hunting, recon to report, in your terminal."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -34,6 +34,12 @@ test = ["pytest>=8.4.2"]
 # enclave/chaos_egress_test) runs fine WITHOUT this extra (dnspython
 # degrades to socket.getaddrinfo; mitmproxy is lazy-imported in addon.py).
 proxy = ["mitmproxy>=10.0.0", "dnspython>=2.6.0"]
+# v2.2.1 (D2): the `ollama` Python client powers the optional `rhodawk-agent`
+# ReAct runtime. Deliberately OPTIONAL — core dependencies stay minimal
+# (requests + mcp); only `rhodawk-agent` (and the --langgraph backend) pay
+# for it. 0.4 is the first release with the `Client(host=...)` API agent.py
+# uses (`client.list().models`).
+agent = ["ollama>=0.4"]
 
 [project.urls]
 Homepage = "https://github.com/Rhodawk-AI/rhodawk-bounty-hunter"

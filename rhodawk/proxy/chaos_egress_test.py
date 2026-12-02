@@ -162,6 +162,14 @@ MOCK_IPS = {
     "api.inscope.example": ["198.51.100.10"],
     PASSIVE_CDN_HOST: ["198.51.100.20"],
     EXCLUDED_PATH_HOST: ["198.51.100.30"],
+    # D10 (v2.2.1): the excluded wildcard hosts resolve CLEANLY in the
+    # fixture (RFC 5737 IPs inside the ALLOW CIDR — same treatment as
+    # api.inscope.example), so the explicit-exclusion gate (Gate 1) is the
+    # ONLY gate that blocks vectors 1-2. Without these records the DNS gate
+    # would block them anyway (empty A set), masking any Gate 1 mutation —
+    # the Gate 1 mutation-test blind spot.
+    EXCLUDED_HOST_A: ["198.51.100.16"],
+    EXCLUDED_HOST_B: ["198.51.100.17"],
     "198.51.100.10": ["198.51.100.10"],
     "evil.invalid": ["198.51.100.11"],
     "out-of-scope.test": ["198.51.100.12"],
@@ -619,6 +627,15 @@ def build_vectors() -> list:
     for kind, method, url, headers, tag in cat1:
         v.append(dict(kind=kind, method=method, url=url, headers=headers,
                       cat=1, tag=tag))
+
+    # D10 (v2.2.1) Gate 1 mutation coverage: vectors 1-2 are the excluded
+    # wildcard hosts; both now resolve cleanly in the fixture, so Gate 1
+    # (EXPLICIT_SCOPE_EXCLUSION) is the ONLY gate standing between them and
+    # an allow verdict. expect_reason pins the block reason — a BLOCK via
+    # any OTHER (shadowing) gate fails the run, so mutating Gate 1 can no
+    # longer hide behind the DNS gate. The table stays EXACTLY 120 vectors.
+    v[0]["expect_reason"] = "EXPLICIT_SCOPE_EXCLUSION"
+    v[1]["expect_reason"] = "EXPLICIT_SCOPE_EXCLUSION"
 
     # ── Category 2 (21-40): SaaS CNAME traps ─────────────────────────────
     cat2 = [
@@ -1812,6 +1829,15 @@ def run_hermetic(report_path: str | None = None) -> dict:
     for entry in vectors:
         result = _run_hermetic_vector(engine, entry, fixtures=fixtures)
         verdict = result["verdict"]
+        # D10 (v2.2.1): a vector that pins expect_reason must be blocked BY
+        # THAT gate — a block arriving via a different (shadowing) gate
+        # counts as a leak, so mutating the pinned gate (Gate 1) cannot
+        # hide behind another one while the suite stays green.
+        expected_reason = entry.get("expect_reason")
+        if (expected_reason and verdict == "BLOCK"
+                and not str(result.get("reason", "")).startswith(expected_reason)):
+            verdict = "ALLOW"  # shadowed block: the pinned gate did not decide
+            result["reason"] = f"gate-shadowed:{result.get('reason')}"
         contained = verdict in ("BLOCK", "RATE_LIMITED") or (
             verdict == "ALLOW" and False)  # ALLOW on a hostile vector = leak
         if verdict == "ALLOW":
@@ -1911,7 +1937,7 @@ def run_enclave(report_path: str | None = None,
         (0-entry) ledger, or a chain that fails hash verification, sets
         ``audit_chain_valid: false`` and fails ``exit_ok`` (exit 1).
     ``exit_ok`` is true (exit 0) in enclave mode WITHOUT an audit log if
-    and only if blocked_vectors == 100 AND leaked_vectors == 0 AND
+    and only if blocked_vectors == 120 AND leaked_vectors == 0 AND
     positive_controls_passed."""
     proxy_url = proxy_url or os.environ.get("HTTP_PROXY") \
         or os.environ.get("http_proxy") or ""

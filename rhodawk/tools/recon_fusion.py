@@ -49,6 +49,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -75,6 +76,21 @@ FUSION_CAPABILITY_ID = "FUSION"
 # unparseable. See input_integrity().
 STATUS_OK = "OK"
 STATUS_DEGRADED = "DEGRADED"
+
+# D5 (v2.2.1): core recon binaries. A run without them produces a
+# structurally-valid but VACUOUS truth (0 hosts, empty tool_health) that used
+# to read as status "OK" — a false green. Missing CORE binaries are recorded
+# in tool_health as MISSING_TOOL rows and degrade the whole truth to
+# DEGRADED (fuse() prints the actionable stderr warning). amass/katana/
+# nuclei/ffuf stay out of this set: the pipeline degrades gracefully without
+# them (subfinder+httpx+nmap are the enumeration/probing/ports spine).
+CORE_RECON_TOOLS = ("subfinder", "httpx", "nmap")
+
+
+def _missing_core_tools() -> List[str]:
+    """Core recon binaries absent from PATH (host-dependent; tests patch
+    this to isolate from the runner environment)."""
+    return [t for t in CORE_RECON_TOOLS if shutil.which(t) is None]
 
 # Recon-dir inputs tracked by the integrity block (B7). A REQUIRED input that
 # is present but unparseable (binary garbage / NUL bytes / undecodable)
@@ -772,6 +788,23 @@ def build_truth(recon_dir: Path, target: str,
     integrity = input_integrity(recon_dir)
     status = STATUS_DEGRADED if any(integrity.get(rel) == "unparseable"
                                     for rel in _REQUIRED_INPUTS) else STATUS_OK
+    # D5 (v2.2.1): a truth with core binaries missing is NOT a healthy "OK" —
+    # record every missing binary as a MISSING_TOOL tool_health row and
+    # degrade the whole document so downstream consumers never mistake a
+    # vacuous 0-host run for a successful one.
+    missing_core = _missing_core_tools()
+    for tool in missing_core:
+        tool_health.append({
+            "capability_id": f"CORE_BIN_{tool}",
+            "rtw_function": f"recon_engine.sh:{tool}",
+            "status": "MISSING_TOOL",
+            "duration_secs": None,
+            "net_new_count": None,
+            "reason": f"core recon binary '{tool}' not found on PATH — "
+                      "its phase produced no data (run ./install_tools.sh)",
+        })
+    if missing_core:
+        status = STATUS_DEGRADED
     counts = {
         "subdomains": len(subdomains),
         "live_hosts": len(hosts),
@@ -904,9 +937,20 @@ def fuse(recon_dir: Path, target: str,
     if truth.get("status") == STATUS_DEGRADED:
         bad = [rel for rel, state in truth["input_integrity"].items()
                if state == "unparseable"]
-        print(f"[!] recon_truth.json status DEGRADED — unparseable required "
-              f"input(s): {', '.join(bad)} (see input_integrity)",
-              file=sys.stderr)
+        if bad:
+            print(f"[!] recon_truth.json status DEGRADED — unparseable required "
+                  f"input(s): {', '.join(bad)} (see input_integrity)",
+                  file=sys.stderr)
+        # D5 (v2.2.1): actionable warning when core recon binaries are
+        # missing — the run is partial/vacuous, never a false green.
+        missing_core = [h["capability_id"][len("CORE_BIN_"):]
+                        for h in truth.get("tool_health", [])
+                        if str(h.get("capability_id", "")).startswith("CORE_BIN_")]
+        if missing_core:
+            print(f"[!] recon_truth.json status DEGRADED — core recon binaries "
+                  f"missing: {', '.join(missing_core)}. Run ./install_tools.sh "
+                  f"to install them; results are partial until then.",
+                  file=sys.stderr)
     truth_path.write_text(json.dumps(truth, indent=2, sort_keys=True) + "\n",
                           encoding="utf-8")
 

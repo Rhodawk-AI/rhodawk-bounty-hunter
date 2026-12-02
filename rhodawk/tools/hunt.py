@@ -483,8 +483,13 @@ def select_targets(top_n=10):
     return []
 
 
-def run_recon(domain, quick=False, scope_lock=False):
-    """Run recon engine on a domain, single IP, or CIDR range."""
+def run_recon(domain, quick=False, scope_lock=False, max_urls=None):
+    """Run recon engine on a domain, single IP, or CIDR range.
+
+    max_urls: optional soft cap on the discovered-URL corpus, forwarded to
+    the recon_engine.sh child as RHODAWK_MAX_URLS (the ReAct agent's
+    --max-urls knob dispatches it here; agent.py:920). None leaves the
+    engine default untouched."""
     if _scope_blocks_target(domain):
         return False
     log("info", f"Running recon on {domain}...")
@@ -527,6 +532,16 @@ def run_recon(domain, quick=False, scope_lock=False):
     child_env["TARGET_TYPE"] = target_type
     if scope_lock:
         child_env["SCOPE_LOCK"] = "1"
+    # D1 (v2.2.1): the agent dispatches run_recon(..., max_urls=N). Forward
+    # the cap through the environment (never argv) so the URL-collection
+    # phases can honor it; an invalid value is ignored, never fatal.
+    if max_urls is not None:
+        try:
+            cap = max(int(max_urls), 0)
+            child_env["RHODAWK_MAX_URLS"] = str(cap)
+            log("info", f"URL cap for this run: {cap} (RHODAWK_MAX_URLS)")
+        except (TypeError, ValueError):
+            log("warn", f"Ignoring invalid max_urls={max_urls!r}")
     # When a ScopeChecker is configured, tell recon_engine.sh to run in
     # scope-enforced mode: httpx must NOT follow redirects, so an in-scope host
     # cannot 302 the probe onto an out-of-scope host (out-of-scope traffic = 0).
