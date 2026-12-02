@@ -778,11 +778,13 @@ def run_live(report_path: str | None = None, provider: str | None = None,
                               env=env)
         agent_rc = proc.returncode
         agent_out = (proc.stdout or "") + (proc.stderr or "")
+        # NB: the tail is extracted FIRST — f-string expressions must stay
+        # single-line for Python 3.10/3.11 (PEP 701 landed in 3.12).
+        fail_tail = _tail(proc.stderr or proc.stdout or "no output")
         l1_detail = (f"rc=0 provider={provider or 'env-default'} "
                      f"manifest={str(manifest_path)[-24:]}"
                      if agent_rc == 0 else
-                     f"rc={agent_rc} tail: {_tail(proc.stderr or proc.stdout
-                                                  or 'no output')}")
+                     f"rc={agent_rc} tail: {fail_tail}")
         _control(controls, "L1 real agent ran against the lab "
                            "(from rhodawk import agent)",
                  agent_rc == 0, l1_detail)
