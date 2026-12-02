@@ -104,6 +104,85 @@ except Exception as _brain_err:
     MODEL_PRIORITY = ["qwen3:8b"]
     OLLAMA_HOST = "http://localhost:11434"
 
+# ── v2.3.0 (Pillar A): multi-provider tool calling, token telemetry, SKILL.md
+#    playbooks. Each import degrades gracefully so the agent still boots in a
+#    base-only venv (requests + mcp core deps are always present).
+try:
+    from agent_providers import (
+        AgentTurnResponse,
+        ProviderError,
+        TokenUsage,
+        ToolCallingClient,
+        estimate_tokens as _estimate_tokens,
+        resolve_provider_config,
+    )
+    _PROVIDERS_OK = True
+except ImportError:
+    try:
+        from rhodawk.agent_providers import (  # installed-wheel import style
+            AgentTurnResponse,
+            ProviderError,
+            TokenUsage,
+            ToolCallingClient,
+            estimate_tokens as _estimate_tokens,
+            resolve_provider_config,
+        )
+        _PROVIDERS_OK = True
+    except ImportError:
+        _PROVIDERS_OK = False
+        ProviderError = RuntimeError
+
+try:
+    from telemetry import (TokenLedger, BudgetExceededError,
+                           DEFAULT_MAX_DAILY_COST_USD)
+    try:
+        from telemetry import target_slug as _ledger_target_slug
+        from telemetry import format_cost_usd as _fmt_cost_usd
+    except ImportError:
+        from rhodawk.telemetry import target_slug as _ledger_target_slug
+        from rhodawk.telemetry import format_cost_usd as _fmt_cost_usd
+    _TELEMETRY_OK = True
+except ImportError:
+    try:
+        from rhodawk.telemetry import (
+            TokenLedger, BudgetExceededError, DEFAULT_MAX_DAILY_COST_USD,
+            target_slug as _ledger_target_slug,
+            format_cost_usd as _fmt_cost_usd,
+        )
+        _TELEMETRY_OK = True
+    except ImportError:
+        _TELEMETRY_OK = False
+        TokenLedger = None
+        BudgetExceededError = RuntimeError
+        DEFAULT_MAX_DAILY_COST_USD = 5.00
+
+        def _ledger_target_slug(target: str) -> str:
+            return re.sub(r"[^A-Za-z0-9._-]+", "_", str(target or "unknown"))[:120]
+
+        def _fmt_cost_usd(value) -> str:
+            """Degraded fallback (telemetry module missing): 2 decimals."""
+            return f"${float(value or 0.0):.2f}"
+
+try:
+    import skills_loader as _skills
+    try:
+        from skills_loader import (
+            endpoint_signals as _endpoint_signals,
+            endpoint_slice_from_truth as _endpoint_slice,
+            match_skill as _match_skill,
+            prioritized_endpoints as _prioritized_endpoints,
+        )
+    except ImportError:
+        from rhodawk.skills_loader import (
+            endpoint_signals as _endpoint_signals,
+            endpoint_slice_from_truth as _endpoint_slice,
+            match_skill as _match_skill,
+            prioritized_endpoints as _prioritized_endpoints,
+        )
+    _SKILLS_OK = True
+except ImportError:
+    _SKILLS_OK = False
+
 # ── Scope enforcement for autonomous tool dispatch ──────────────────────────────
 # _here is the repo root (inserted onto sys.path above), so tools.* / memory.*
 # import as regular packages here.
@@ -146,6 +225,10 @@ MEMORY_REFRESH_N = 5       # compress working_memory every N steps
 # window. See the delimit_untrusted() sibling in tools/prompt_safety.py for
 # the --- BEGIN/END UNTRUSTED --- variant used elsewhere.
 OBS_CAP_CHARS = 6000
+# v2.3.0: every observation-envelope truncation is recorded here (and by the
+# tracer when available) so `tail -f agent_trace.jsonl` shows when the
+# deterministic cap actually dropped target-controlled content.
+TRUNCATION_EVENTS: list[dict] = []
 _UNTRUSTED_OPEN_FMT = '<untrusted_target_data source="{source}">'
 _UNTRUSTED_CLOSE = "</untrusted_target_data>"
 # Forged close/open tags inside target-controlled content must be neutralized
@@ -159,7 +242,9 @@ def cap_observation(text: str, cap: int = OBS_CAP_CHARS) -> str:
     head AND the tail (both ends often matter: headers at the top, findings/
     summaries at the bottom) with an explicit truncation marker that states
     how many chars were dropped. Text at or under the cap is returned
-    unchanged."""
+    unchanged. Truncation events are recorded in TRUNCATION_EVENTS (and
+    logged once to stdout) so operators can see when the observation
+    envelope actually bit."""
     if text is None:
         return ""
     text = str(text)
@@ -180,6 +265,12 @@ def cap_observation(text: str, cap: int = OBS_CAP_CHARS) -> str:
     # Hard guarantee (defensive vs off-by-one)
     if len(body) > cap:
         body = body[:cap]
+    TRUNCATION_EVENTS.append({
+        "ts": datetime.now().isoformat(),
+        "cap": cap,
+        "original_chars": len(text),
+        "dropped_chars": dropped,
+    })
     return body
 
 
@@ -460,6 +551,66 @@ TOOLS: list[dict] = [
     {
         "type": "function",
         "function": {
+            "name": "record_finding_candidate",
+            "description": (
+                "Record ONE structured, UNVERIFIED vulnerability hypothesis "
+                "for later verification (v2.3.0 candidate queue). Use it the "
+                "moment you form a concrete hypothesis — e.g. 'IDOR on "
+                "/api/v2/orders?order_id — response leaks other tenants' data' "
+                "— instead of keeping it only in working memory. Persisted to "
+                "HuntMemory findings_log AND findings_candidates.json (the "
+                "handoff queue the v2.4.0 Verification Oracle consumes). "
+                "Discovery never confirms; confidence is your own estimate."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "One-line hypothesis title.",
+                    },
+                    "vuln_class": {
+                        "type": "string",
+                        "description": "Vulnerability class, e.g. idor, sqli, ssrf, cors, jwt_none.",
+                    },
+                    "endpoint": {
+                        "type": "string",
+                        "description": "URL or route the hypothesis targets.",
+                    },
+                    "method": {
+                        "type": "string",
+                        "description": "HTTP method (GET/POST/...). Default GET.",
+                    },
+                    "parameter": {
+                        "type": "string",
+                        "description": "Parameter / header / body field that carries the issue.",
+                    },
+                    "evidence_refs": {
+                        "type": "string",
+                        "description": "Comma-separated references to observations, artifacts or evidence IDs backing this hypothesis.",
+                    },
+                    "repro_request": {
+                        "type": "string",
+                        "description": "Raw HTTP request or curl command that would confirm the hypothesis.",
+                    },
+                    "confidence": {
+                        "type": "string",
+                        "enum": ["low", "medium", "high"],
+                        "description": "Your estimate of how likely this is a real, reportable bug.",
+                    },
+                    "severity_hint": {
+                        "type": "string",
+                        "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"],
+                        "description": "Preliminary severity if confirmed.",
+                    },
+                },
+                "required": ["title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "read_recon_summary",
             "description": (
                 "Read and summarize current recon data: live hosts, tech stack, "
@@ -735,7 +886,9 @@ class ToolDispatcher:
                  time_budget_hours: float = 2.0,
                  start_time: float | None = None,
                  evidence_store: EvidenceStore | None = None,
-                 session_id: str | None = None):
+                 session_id: str | None = None,
+                 candidates_path: str | None = None,
+                 sandbox_runner=None):
         self.domain          = domain
         self.memory           = memory
         self._evidence       = evidence_store
@@ -744,6 +897,19 @@ class ToolDispatcher:
         self.scope_lock       = scope_lock
         self.max_urls         = max_urls
         self.default_cookies  = default_cookies
+        # v2.3.0: handoff queue for the Pillar B Verification Oracle —
+        # record_finding_candidate appends structured hypotheses here AND to
+        # HuntMemory (findings_log). Defaults next to the session file, i.e.
+        # $RHODAWK_HOME/recon/<slug>/sessions/<run_id>/findings_candidates.json.
+        self.candidates_path = candidates_path or os.path.join(
+            os.path.dirname(os.path.abspath(memory.session_file)),
+            "findings_candidates.json")
+        # v2.3.0 --sandbox: when set, network tools are executed by this
+        # callable (tool_name, args) -> observation INSIDE the 3-plane enclave
+        # instead of host-side subprocess spawns. Host-side scope gating and
+        # evidence capture still run first — the sandbox changes WHERE the
+        # scanner executes, never WHETHER it may run.
+        self._sandbox_runner  = sandbox_runner
         # fail_closed=True (AutopilotGuard default): if the caller didn't pass
         # a scope_checker, every network tool call below is blocked rather
         # than silently allowed. See main()/run_agent_hunt() for where
@@ -915,6 +1081,15 @@ class ToolDispatcher:
             # Filter recon output in place before any scanner reads it.
             self._filter_recon_urls_to_scope(domain)
 
+            # v2.3.0 --sandbox: the scanner executes INSIDE the 3-plane
+            # enclave (rhodawk proxy exec / EnclaveOrchestrator) while LLM
+            # reasoning and provider API keys stay host-side — keys NEVER
+            # enter the untrusted container. Scope gating, method policy and
+            # evidence capture above already ran host-side; the sandbox only
+            # changes WHERE the scanner executes.
+            if self._sandbox_runner is not None:
+                return self._dispatch_in_sandbox(name, args, gate_url, method, gate)
+
         try:
             if name == "run_recon":
                 ok = h.run_recon(
@@ -1001,6 +1176,14 @@ class ToolDispatcher:
                 ok = h.run_jwt_audit(domain)
                 obs = self._summarize_findings(domain, "jwt", ok)
 
+            elif name == "record_finding_candidate":
+                # Local bookkeeping tool (no traffic): persist the structured
+                # hypothesis to HuntMemory + findings_candidates.json.
+                result = self._record_finding_candidate(args)
+                self.memory.completed_steps.append(name)
+                self.memory.save()
+                return result
+
             elif name == "read_recon_summary":
                 obs = self._read_recon_files(domain)
 
@@ -1078,6 +1261,106 @@ class ToolDispatcher:
         elapsed = time.time() - self._start_time
         remaining = total_secs - elapsed
         return max(0.0, remaining / total_secs)
+
+    def _dispatch_in_sandbox(self, name: str, args: dict,
+                             gate_url: str | None, method: str,
+                             gate: dict | None) -> str:
+        """Execute a network tool through the --sandbox enclave runner.
+
+        The runner callable receives (tool_name, args, domain) and returns an
+        observation string. Evidence capture + memory bookkeeping mirror the
+        host-side path so the session stays complete."""
+        t_sb = time.time()
+        try:
+            raw_obs = self._sandbox_runner(name, args, self.domain)
+        except Exception as exc:  # noqa: BLE001 - sandbox failures must not crash the loop
+            raw_obs = (f"SANDBOX ERROR: tool {name} failed inside the enclave: {exc}")
+            self._record(kind="action", tool=name, status="sandbox_error",
+                         url=gate_url, method=method,
+                         scope=self._scope_snapshot(gate_url, gate) if gate_url else None,
+                         observation=raw_obs)
+            return f"Tool {name} (sandbox) raised exception: {exc}"
+        elapsed = round(time.time() - t_sb, 1)
+        obs = wrap_untrusted_observation(name, raw_obs)
+        obs_full = f"{obs}\n\n[{name} completed in enclave in {elapsed}s]"
+        self._record(
+            kind="action", tool=name,
+            status="sandbox_ok" if "rc=0" in str(raw_obs) else "sandbox_done",
+            url=gate_url, method=method,
+            scope=self._scope_snapshot(gate_url, gate) if gate_url else None,
+            observation=obs_full[:3000],
+            timing={"elapsed_s": elapsed},
+        )
+        self.memory.add_observation(name, obs_full)
+        self.memory.completed_steps.append(name)
+        self.memory.step_count += 1
+        self._classify_obs(name, obs_full)
+        self.memory.save()
+        return obs_full
+
+    def _record_finding_candidate(self, args: dict) -> str:
+        """Persist ONE structured, unverified hypothesis (v2.3.0 candidate
+        queue): HuntMemory.add_finding() + findings_candidates.json.
+
+        The candidates file is the clean handoff queue for the Pillar B
+        Verification Oracle (v2.4.0) — it reads ONLY this file, never the
+        LLM transcript."""
+        title = str(args.get("title") or "").strip()
+        if not title:
+            return "ERROR: record_finding_candidate requires a non-empty 'title'."
+        evidence_refs = args.get("evidence_refs") or []
+        if isinstance(evidence_refs, str):
+            evidence_refs = [r.strip() for r in evidence_refs.split(",") if r.strip()]
+        hypothesis = {
+            "id": new_finding_id(),
+            "title": title[:300],
+            "vuln_class": str(args.get("vuln_class") or "unknown").lower(),
+            "endpoint": str(args.get("endpoint") or "")[:300],
+            "method": str(args.get("method") or "GET").upper(),
+            "parameter": str(args.get("parameter") or "")[:120],
+            "evidence_refs": [str(r)[:200] for r in evidence_refs][:10],
+            "repro_request": str(args.get("repro_request") or "")[:2000],
+            "confidence": str(args.get("confidence") or "low").lower(),
+            "severity_hint": str(args.get("severity_hint") or "INFO").upper(),
+            "ts_utc": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+        }
+        # 1) HuntMemory — findings_log gets the structured summary (add_finding
+        #    previously had ZERO callers, so the agent-visible findings list
+        #    stayed empty forever).
+        self.memory.add_finding(
+            "record_finding_candidate", hypothesis["severity_hint"],
+            f"{hypothesis['title']} [{hypothesis['vuln_class']}] {hypothesis['endpoint']}"
+            + (f" param={hypothesis['parameter']}" if hypothesis["parameter"] else ""),
+            parent_evidence_id=self.last_evidence_id,
+            evidence_store=self._evidence,
+            session_id=self.session_id,
+        )
+        # 2) findings_candidates.json — append-only handoff queue (0600).
+        try:
+            path = self.candidates_path
+            existing: list[dict] = []
+            if os.path.isfile(path):
+                try:
+                    existing = json.loads(Path(path).read_text(encoding="utf-8"))
+                    if not isinstance(existing, list):
+                        existing = []
+                except ValueError:
+                    existing = []
+            existing.append(hypothesis)
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(existing, fh, indent=2)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        except OSError as exc:
+            return (f"CANDIDATE RECORDED in memory ({hypothesis['id']}) but the "
+                    f"handoff file write failed: {exc}")
+        return (f"CANDIDATE RECORDED: {hypothesis['id']} "
+                f"[{hypothesis['severity_hint']}/{hypothesis['confidence']}] "
+                f"{hypothesis['title']} → {self.candidates_path}")
 
     @staticmethod
     def _parse_request_file_host(request_file: str) -> str | None:
@@ -1338,8 +1621,19 @@ class ToolDispatcher:
         findings — the main false-positive source. Now a match becomes an
         unverified candidate lead (and is pushed to the lead board) so nothing
         is 'a finding' until a deterministic verifier confirms it.
+
+        Fix 4 (v2.3.0): the <untrusted_target_data ...> / </...> envelope
+        framing is stripped BEFORE keyword matching. The open tag contains
+        `source=` — and "sou-rce-" matches the `rce` keyword — so the
+        framing line itself used to be filed as a hunt-rce lead
+        (`[+] added lb-... hunt-rce <untrusted_target_data source="...">`)
+        whenever run_recon / read_recon_summary output was classified.
         """
-        obs_l = obs.lower()
+        envelope_line_re = re.compile(r"</?untrusted_target_data\b",
+                                      re.IGNORECASE)
+        content_lines = [ln for ln in str(obs).splitlines()
+                         if not envelope_line_re.search(ln)]
+        obs_l = "\n".join(content_lines).lower()
         matched = next(((sev, skill) for kw, sev, skill in self._CANDIDATE_SKILL
                         if kw in obs_l), None)
         if not matched:
@@ -1350,7 +1644,7 @@ class ToolDispatcher:
 
         sev_hint, skill = matched
         summary = ""
-        for ln in obs.splitlines():
+        for ln in content_lines:
             if any(kw in ln.lower() for kw in
                    ("critical", "high", "injectable", "rce", "exposed", "found",
                     "medium", "sql", "ssrf", "idor", "xss", "cors", "redirect")):
@@ -1574,8 +1868,15 @@ Think step by step. Pick the highest-impact next action given what you know."""
 
 class ReActAgent:
     """
-    Built-in ReAct loop using Ollama native tool calling.
-    Works without LangGraph installed — just needs `pip install ollama`.
+    Built-in ReAct loop with NATIVE multi-provider tool calling (v2.3.0).
+
+    The LLM is reached exclusively through agent_providers.ToolCallingClient
+    (requests-based REST): Ollama over /api/chat, OpenAI-compatible clouds
+    over /chat/completions, Anthropic over /v1/messages, Gemini over
+    generateContent. The `ollama` pip package is NO LONGER REQUIRED — a
+    missing package or server fails with ONE actionable line, and any
+    provider configured in $RHODAWK_CONFIG_FILE is honored (never a blind
+    Ollama assumption).
     """
 
     MIN_STEPS_BEFORE_FINISH = 6  # persistence: must run at least N tools before finish allowed
@@ -1585,7 +1886,13 @@ class ReActAgent:
                  max_steps: int = 20,
                  time_budget_hours: float = 2.0,
                  model: str | None = None,
-                 tracer: AgentTracer | None = None):
+                 tracer: AgentTracer | None = None,
+                 provider: str | None = None,
+                 base_url: str | None = None,
+                 reasoning_model: str | None = None,
+                 telemetry_ledger=None,
+                 max_cost_usd: float = DEFAULT_MAX_DAILY_COST_USD,
+                 provider_client=None):
         self.domain     = domain
         self.memory     = memory
         self.dispatcher = dispatcher
@@ -1594,73 +1901,110 @@ class ReActAgent:
         self.time_budget_secs = time_budget_hours * 3600
         self.done       = False
         self.verdict    = ""
+        # "running" | "budget_halted" — surfaced in the hunt result + exit code
+        self.status     = "running"
+        self._run_cost  = 0.0
+        # Fix 5 (v2.3.0): the REAL rolling 24h spend + budget limit captured
+        # from BudgetExceededError when the breaker fires (None otherwise).
+        self._budget_spent_24h: float | None = None
+        self._budget_limit: float | None = None
 
         # ctf-agent techniques
         self.loop_detector = LoopDetector()
         self.tracer        = tracer  # set externally after session_file is known
         self.bump_file     = ""      # set by run_agent_hunt — path to bump file
 
-        # racing models (analysis + triage) — baron-llm races qwen3 on quick decisions
-        self._race_models: list[str] = []
-
-        if not _OLLAMA_OK:
-            raise RuntimeError("Ollama Python package not installed: "
-                               "pipx install 'rhodawk-bounty-hunter[agent]' "
-                               "or pip install ollama")
-
-        self.client = _ollama_lib.Client(host=OLLAMA_HOST)
-        requested_model = model or os.environ.get("BRAIN_MODEL") or None
-        self.model  = requested_model or self._pick_tool_capable_model()
-        if not self.model:
-            raise RuntimeError("No Ollama model available. Pull one: ollama pull qwen2.5:32b")
-
-        if requested_model:
-            available = [m.model for m in self.client.list().models]
-            if requested_model not in available:
+        # v2.3.0: unified multi-provider client. `model` keeps its historical
+        # meaning (model override); `provider`/`base_url` select the backend.
+        if provider_client is not None:
+            self.provider_client = provider_client
+        else:
+            if not _PROVIDERS_OK:
                 raise RuntimeError(
-                    f"Requested Ollama model '{requested_model}' is not installed. "
-                    f"Run: ollama pull {requested_model}"
-                )
+                    "agent_providers unavailable — the `requests` package is "
+                    "required: pip install requests")
+            self.provider_client = ToolCallingClient(
+                provider=provider, model=model, base_url=base_url)
+        self.provider = self.provider_client.provider
+        self.model    = self.provider_client.model
 
-        # Respect an explicit choice exclusively; only auto-race in automatic mode.
-        try:
-            available = [m.model for m in self.client.list().models]
-            if requested_model:
-                self._race_models = [self.model]
-            elif "baron-llm:latest" in available and "baron-llm:latest" != self.model:
-                self._race_models = [self.model, "baron-llm:latest"]
-            else:
-                self._race_models = [self.model]
-        except Exception:
-            self._race_models = [self.model]
+        # v2.3.0: token telemetry + pre-turn <$5/day budget circuit breaker.
+        # Telemetry is best-effort: a ledger failure must never break a hunt.
+        self.telemetry_ledger = telemetry_ledger
+        self.max_cost_usd = float(max_cost_usd)
+        self.reasoning_model = reasoning_model or ""
+        self.reasoning_client = None
+        if self.reasoning_model and _PROVIDERS_OK:
+            try:
+                self.reasoning_client = ToolCallingClient(
+                    provider=provider, model=self.reasoning_model, base_url=base_url)
+            except ProviderError:
+                self.reasoning_client = None
 
-        print(f"{GREEN}[Agent] ReAct loop online — model: {BOLD}{self.model}{NC}", flush=True)
-        race_note = f"  race_models={self._race_models}" if len(self._race_models) > 1 else ""
+        self._race_models: list[str] = [self.model]
+
+        print(f"{GREEN}[Agent] ReAct loop online — provider: {BOLD}{self.provider}{NC}"
+              f"{GREEN}  model: {BOLD}{self.model}{NC}", flush=True)
+        reasoning_note = (f"  reasoning={self.reasoning_model}"
+                          if self.reasoning_model else "")
         print(f"{DIM}[Agent] max_steps={max_steps}  budget={time_budget_hours}h  "
-              f"tool_calling=native{race_note}{NC}", flush=True)
+              f"tool_calling=native  max_cost_usd={self.max_cost_usd:.2f}"
+              f"{reasoning_note}{NC}", flush=True)
 
-    def _pick_tool_capable_model(self) -> str | None:
-        """Prefer models with confirmed Ollama tool-calling support."""
-        tool_capable_first = [
-            "qwen3-coder-64k:latest",
-            "qwen3-coder:30b",
-            "qwen2.5:32b",
-            "qwen2.5-coder:32b",
-            "qwen3:30b-a3b",
-            "qwen3:14b",
-            "qwen3:8b",
-            "mistral:7b-instruct-v0.3-q8_0",
-        ]
+    def _log_turn_telemetry(self, response, tier: str = "workhorse") -> None:
+        """Append one ledger row for an LLM turn (best-effort, never raises)."""
+        if self.telemetry_ledger is None or not _TELEMETRY_OK:
+            return
         try:
-            available = [m.model for m in self.client.list().models]
-        except Exception:
-            return None
+            usage = response.usage
+            row = self.telemetry_ledger.append(
+                run_id=_ledger_target_slug(self.memory.session_file),
+                target=self.domain,
+                component="agent",
+                provider=response.provider or self.provider,
+                model=response.model or self.model,
+                tier=tier,
+                turn=self.memory.step_count,
+                prompt_tokens=usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens,
+                cached_tokens=usage.cached_tokens,
+                usage_estimated=usage.usage_estimated,
+                latency_ms=response.latency_ms,
+            )
+            self._run_cost = float(row.get("cumulative_run_cost_usd", self._run_cost))
+        except Exception:  # noqa: BLE001 - telemetry must never break hunting
+            pass
 
-        for pref in tool_capable_first:
-            if pref in available:
-                return pref
-        # Fall back to first available
-        return available[0] if available else None
+    def _assert_budget(self) -> None:
+        """Pre-turn budget circuit breaker: rolling 24h target spend + current
+        run spend vs max_cost_usd. Raises BudgetExceededError BEFORE the LLM
+        call — an over-budget request is never sent."""
+        if self.telemetry_ledger is None or not _TELEMETRY_OK:
+            return
+        self.telemetry_ledger.assert_budget(self.max_cost_usd,
+                                            current_run_cost=self._run_cost)
+
+    def _reasoning_synthesis(self, prompt: str) -> str:
+        """Tier-2 reasoning model: high-signal hypothesis synthesis over a
+        <=4 KB endpoint summary. Plain completion (no tools), telemetry tier
+        'reasoning'. Falls back to the workhorse client when unset."""
+        client = self.reasoning_client or self.provider_client
+        tier = "reasoning" if client is self.reasoning_client else "workhorse"
+        try:
+            self._assert_budget()
+            resp = client.chat(
+                [{"role": "system",
+                  "content": ("You are a vulnerability-hypothesis synthesizer. "
+                              "Given a compact endpoint slice, output concrete "
+                              "testable hypotheses only — no preamble.")},
+                 {"role": "user", "content": prompt}],
+                tools=None, temperature=0.2, max_tokens=1024)
+        except BudgetExceededError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            return f"(reasoning synthesis unavailable: {exc})"
+        self._log_turn_telemetry(resp, tier=tier)
+        return resp.text
 
     def _build_context(self) -> str:
         """Build the current state block that prefixes every LLM message."""
@@ -1729,34 +2073,50 @@ class ReActAgent:
         print(f"\n{CYAN}{'─'*60}{NC}", flush=True)
         print(f"{BOLD}[Agent] Step {self.memory.step_count + 1} — calling LLM...{NC}", flush=True)
 
+        # ── Pre-turn budget circuit breaker (<$5/day, Component 3) ───────
+        # Raises BudgetExceededError BEFORE the LLM call when the rolling 24h
+        # target spend + current run spend reached max_cost_usd; run() halts
+        # cleanly (status budget_halted → exit 4) and never sends the call.
+        self._assert_budget()
+
         try:
-            response = self.client.chat(
-                model=self.model,
-                messages=[
+            response = self.provider_client.chat(
+                [
                     {"role": "system",    "content": AGENT_SYSTEM},
                     {"role": "user",      "content": user_msg},
                 ],
                 tools=TOOLS,
-                options={
-                    "num_ctx":     16384,
-                    "num_predict": 1024,
-                    "temperature": 0.1,
-                },
+                temperature=0.1,
+                max_tokens=1024,
             )
+        except BudgetExceededError:
+            raise
         except Exception as e:
             print(f"{RED}[Agent] LLM call failed: {e}{NC}", flush=True)
+            # Fix 2 (v2.3.0): a provider failure on the FIRST turn (zero
+            # completed tools, zero telemetry turns) is FATAL. Swallowing it
+            # as an observation used to burn the remaining steps, print
+            # "Steps executed: 0" and still exit 0.
+            if self.memory.step_count == 0 and not self.memory.completed_steps:
+                raise RuntimeError(
+                    f"provider '{self.provider}' failed on the first LLM call "
+                    f"(model '{self.model or ''}' unresolved or rejected): {e}"
+                ) from e
             return f"LLM error: {e}"
 
-        msg = response.get("message", {})
+        self._log_turn_telemetry(response, tier="workhorse")
 
-        # ── Native tool calling path ─────────────────────────────────────
-        tool_calls = msg.get("tool_calls", [])
+        # ── Native tool calling path (normalized across providers) ───────
+        # Every provider dialect (OpenAI tool_calls, Anthropic tool_use,
+        # Gemini functionCall, Ollama tool_calls — including reasoning
+        # models that return content=None alongside tool_calls) arrives as
+        # AgentTurnResponse.tool_calls: [{"id","name","arguments":dict}].
+        tool_calls = response.tool_calls
         if tool_calls:
             results = []
             for tc in tool_calls:
-                fn   = tc.get("function", {})
-                name = fn.get("name", "")
-                args = fn.get("arguments", {})
+                name = tc.get("name", "")
+                args = tc.get("arguments", {})
                 if isinstance(args, str):
                     try:
                         args = json.loads(args)
@@ -1823,7 +2183,7 @@ class ReActAgent:
             return "\n\n---\n\n".join(results)
 
         # ── Text-based fallback (model didn't use tool calling) ──────────
-        content = msg.get("content", "")
+        content = response.text or ""
         if content:
             print(f"{DIM}[Agent] LLM text response (no tool call):\n{content[:300]}{NC}",
                   flush=True)
@@ -1898,7 +2258,31 @@ class ReActAgent:
             if self.done:
                 break
 
-            obs = self.step()
+            try:
+                obs = self.step()
+            except BudgetExceededError as exc:
+                # v2.3.0 Component 3: <$5/day hard budget gate. The over-budget
+                # LLM call was NOT sent. Halt cleanly, persist the resume
+                # checkpoint (the session file already carries working memory,
+                # findings and candidates; add the halt marker), and surface
+                # status=budget_halted so main() exits 4. Fix 5: carry the
+                # REAL rolling 24h spend/limit so the final banner shows them
+                # (run_cost_usd is $0.0000 when prior 24h spend halted us).
+                self.done = True
+                self.status = "budget_halted"
+                self.verdict = f"Budget halted: {exc}"
+                self._budget_spent_24h = getattr(exc, "spent_24h", None)
+                self._budget_limit = getattr(exc, "budget_limit", None)
+                print(f"{RED}[Agent] BUDGET HALT: {exc}{NC}", flush=True)
+                if self.tracer:
+                    self.tracer.bump(f"budget_halted: {exc}", self.memory.step_count)
+                try:
+                    self.memory.working_memory += f"\n\n[BUDGET HALTED] {exc}"
+                    self.memory.save()
+                except Exception:  # noqa: BLE001
+                    pass
+                break
+
             if obs:
                 # Print first 500 chars of observation
                 preview = _redact_obj(obs[:500]) + ("..." if len(obs) > 500 else "")
@@ -1912,6 +2296,7 @@ class ReActAgent:
         print(f"  Steps executed:  {self.memory.step_count}")
         print(f"  Completed tools: {', '.join(dict.fromkeys(self.memory.completed_steps))}")
         print(f"  Findings:        {len(self.memory.findings_log)}")
+        print(f"  LLM spend (run): ${self._run_cost:.4f}")
         if self.tracer:
             print(f"  Trace log:       {self.tracer.log_path}")
         if self.bump_file:
@@ -1922,7 +2307,14 @@ class ReActAgent:
         return {
             "domain":           self.domain,
             "success":          True,
+            "status":           self.status,
             "model":            self.model,
+            "provider":         self.provider,
+            "run_cost_usd":     self._run_cost,
+            # Fix 5: real rolling 24h spend + limit for the BUDGET_HALTED
+            # banner (None → main() falls back to run_cost / --max-cost-usd).
+            "budget_spent_24h_usd": self._budget_spent_24h,
+            "budget_limit_usd":     self._budget_limit,
             "steps":            self.memory.step_count,
             "completed_steps":  list(dict.fromkeys(self.memory.completed_steps)),
             "reports":          len(self.memory.findings_log),
@@ -1937,6 +2329,175 @@ class ReActAgent:
                             "param_discovery", "api_fuzz", "cors", "cms_exploit",
                             "rce_scan", "sqlmap", "jwt_audit")},
         }
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  Ephemeral per-endpoint workers  (v2.3.0 Component 4)
+#  Fresh isolated message history per endpoint: system + matched compact
+#  SKILL.md slice + <=4096-byte endpoint slice + up to endpoint_budget turns.
+#  Only structured candidates persist (findings_candidates.json) — raw outputs
+#  die with the worker instead of bloating one monolithic transcript.
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _target_fs_slug(target: str) -> str:
+    """Fix 3 (v2.3.0): ONE shared filesystem slug for a target.
+
+    Mirrors tools.target_normalize.recon_dirname (the recon_engine.sh /
+    telemetry.py contract: 127.0.0.1:18080 → 127.0.0.1_18080; ':', '/',
+    '\\\\' and other unsafe chars → '_') and falls back to the telemetry
+    slug normalizer. Agent session paths, recon_truth.json lookups and
+    read_recon_summary must all key the SAME directory — the raw host:port
+    string used to fragment `rhodawk status` into three entries for one
+    target and broke recon_truth lookups."""
+    try:
+        from tools.target_normalize import recon_dirname  # noqa: PLC0415
+        slug = recon_dirname(target)
+        if slug:
+            return slug
+    except Exception:  # noqa: BLE001 - fall through to the ledger normalizer
+        pass
+    return _ledger_target_slug(target)
+
+
+def _load_recon_truth(domain: str) -> dict | None:
+    """Best-effort load of recon_truth.json for a target (session dir first,
+    then the fused mirror at $RHODAWK_HOME/recon/<slug>/recon_truth.json)."""
+    h = _h()
+    try:
+        recon_dir = h._resolve_recon_dir(domain)
+    except Exception:  # noqa: BLE001
+        recon_dir = os.path.join(os.environ.get("RHODAWK_HOME",
+                                  os.path.expanduser("~/.rhodawk")),
+                                  "recon", _target_fs_slug(domain))
+    for candidate in (os.path.join(recon_dir, "recon_truth.json"),):
+        try:
+            if os.path.isfile(candidate):
+                with open(candidate, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict):
+                    return data
+        except (OSError, ValueError):
+            continue
+    try:
+        from rhodawk.tools.recon_fusion import data_home  # noqa: PLC0415
+        mirror = os.path.join(str(data_home()), "recon",
+                              _target_fs_slug(domain), "recon_truth.json")
+        if os.path.isfile(mirror):
+            with open(mirror, encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+class EphemeralEndpointWorker:
+    """One worker per endpoint — a FRESH message history that never sees
+    another endpoint's raw output.
+
+    Envelope per worker:
+      * system prompt  = AGENT_SYSTEM + matched <=2048-byte SKILL.md excerpt
+      * first user msg = <=4096-byte structured endpoint slice (recon_truth)
+      * <= endpoint_budget turns, each observation wrapped in
+        <untrusted_target_data> and capped at 6000 chars
+    High-signal endpoint summaries are additionally synthesized by the Tier-2
+    reasoning model (--reasoning-model) when one is configured."""
+
+    def __init__(self, agent: "ReActAgent", *, endpoint_budget: int = 8,
+                 max_endpoints: int = 40):
+        self.agent = agent
+        self.endpoint_budget = max(0, int(endpoint_budget))
+        self.max_endpoints = int(max_endpoints)
+        self.log = agent.memory
+
+    def run(self) -> dict:
+        """Iterate prioritized endpoints; return a summary dict."""
+        if self.endpoint_budget <= 0:
+            return {"enabled": False, "reason": "endpoint_budget=0"}
+        truth = _load_recon_truth(self.agent.domain)
+        if not truth:
+            return {"enabled": False,
+                    "reason": "recon_truth.json not found — run recon first"}
+        try:
+            endpoints = _prioritized_endpoints(truth, limit=self.max_endpoints) \
+                if _SKILLS_OK else []
+        except Exception:  # noqa: BLE001
+            endpoints = []
+        if not endpoints:
+            return {"enabled": False, "reason": "no endpoints in recon_truth.json"}
+
+        dispatcher = self.agent.dispatcher
+        client = self.agent.provider_client
+        visited = 0
+        total_turns = 0
+        synthesized = []
+        for ep in endpoints:
+            if visited >= self.max_endpoints or self.agent.done:
+                break
+            signals = _endpoint_signals(ep) if _SKILLS_OK else str(ep.get("route", ""))
+            skill_name, skill_excerpt = ("", "")
+            if _SKILLS_OK:
+                skill_name, skill_excerpt = _match_skill(signals)
+            slice_text = _endpoint_slice(truth, ep) if _SKILLS_OK else json.dumps(ep)[:4096]
+
+            # Fresh isolated history — the whole point of ephemeral workers.
+            system_prompt = AGENT_SYSTEM
+            if skill_excerpt:
+                system_prompt += ("\n\nMATCHED PLAYBOOK EXCERPT (from repo skills/, "
+                                  f"skill: {skill_name}):\n{skill_excerpt}")
+            messages: list[dict] = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user",
+                 "content": ("Hunt THIS single endpoint. Route the compact slice "
+                             "below through the tools. Record concrete hypotheses "
+                             "with record_finding_candidate, then call finish.\n\n"
+                             "<endpoint_slice>\n" + slice_text + "\n</endpoint_slice>") },
+            ]
+            visited += 1
+            for _turn in range(self.endpoint_budget):
+                try:
+                    self.agent._assert_budget()
+                    resp = client.chat(messages, tools=TOOLS, temperature=0.1,
+                                       max_tokens=768)
+                except BudgetExceededError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - one endpoint must not kill the sweep
+                    print(f"{YELLOW}[Worker {ep.get('route', '?')}] LLM error: {exc}{NC}",
+                          flush=True)
+                    break
+                self.agent._log_turn_telemetry(resp, tier="workhorse")
+                total_turns += 1
+                if resp.tool_calls:
+                    messages.append({"role": "assistant", "content": resp.text or None,
+                                     "tool_calls": resp.tool_calls})
+                    stop = False
+                    for tc in resp.tool_calls:
+                        name = tc.get("name", "")
+                        args = tc.get("arguments", {}) or {}
+                        obs = dispatcher.dispatch(name, args)
+                        messages.append({"role": "tool", "tool_call_id": tc.get("id", name),
+                                         "name": name, "content": obs})
+                        if name == "finish":
+                            stop = True
+                    if stop:
+                        break
+                else:
+                    text = (resp.text or "").strip()
+                    if text:
+                        messages.append({"role": "assistant", "content": text})
+                        # High-signal synthesis goes to the Tier-2 model over
+                        # the <=4 KB slice — never the raw transcript.
+                        synthesis = self.agent._reasoning_synthesis(slice_text)
+                        if synthesis and "unavailable" not in synthesis[:30]:
+                            synthesized.append({"endpoint": ep.get("route", ""),
+                                                "hypothesis": synthesis[:400]})
+                    break  # no tool call → this endpoint is done
+
+        print(f"{GREEN}[Workers] Ephemeral per-endpoint sweep: {visited} endpoints, "
+              f"{total_turns} turns, {len(synthesized)} synthesized hypotheses{NC}",
+              flush=True)
+        return {"enabled": True, "endpoints_visited": visited, "turns": total_turns,
+                "synthesized": synthesized}
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -2064,10 +2625,24 @@ def run_agent_hunt(
     resume_session_id: str | None = None,
     use_langgraph: bool = False,
     scope_checker: ScopeChecker | None = None,
+    provider: str | None = None,
+    base_url: str | None = None,
+    reasoning_model: str | None = None,
+    telemetry_ledger=None,
+    max_cost_usd: float = DEFAULT_MAX_DAILY_COST_USD,
+    endpoint_budget: int = 8,
+    sandbox_runner=None,
+    provider_client=None,
 ) -> dict:
     """
     Main entry point for agent-driven autonomous hunting.
-    Called by hunt.py when --agent flag is passed.
+    Called by hunt.py when --agent flag is passed, and by rhodawk-agent CLI.
+
+    v2.3.0 additions: multi-provider tool calling (provider/base_url),
+    token telemetry (telemetry_ledger: telemetry.TokenLedger), the <$5/day
+    pre-turn budget circuit breaker (max_cost_usd), ephemeral <=4 KB
+    per-endpoint workers (endpoint_budget; 0 disables) and --sandbox enclave
+    execution (sandbox_runner).
     """
     h = _h()
     model = model or os.environ.get("BRAIN_MODEL") or None
@@ -2101,6 +2676,8 @@ def run_agent_hunt(
         start_time=hunt_start_time,
         evidence_store=evidence,
         session_id=session_id,
+        candidates_path=os.path.join(session_dir, "findings_candidates.json"),
+        sandbox_runner=sandbox_runner,
     )
 
     # Install the SAME ScopeChecker into the hunt module for the duration of the
@@ -2157,14 +2734,34 @@ def run_agent_hunt(
             time_budget_hours = time_budget_hours,
             model       = model,
             tracer      = tracer,
+            provider    = provider,
+            base_url    = base_url,
+            reasoning_model = reasoning_model,
+            telemetry_ledger = telemetry_ledger,
+            max_cost_usd = max_cost_usd,
+            provider_client = provider_client,
         )
         agent.bump_file = bump_path
+
+        # ── v2.3.0 Component 4: ephemeral <=4 KB per-endpoint workers ──────
+        # When recon_truth.json exists for the target, sweep prioritized
+        # endpoints in fresh isolated histories BEFORE the main loop; only
+        # structured candidates survive (findings_candidates.json).
+        workers_summary: dict = {}
+        try:
+            workers_summary = EphemeralEndpointWorker(
+                agent, endpoint_budget=endpoint_budget).run()
+        except BudgetExceededError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - workers are additive
+            print(f"{YELLOW}[Agent] Endpoint workers skipped: {exc}{NC}", flush=True)
 
         result = agent.run()
         tracer.close()
         result["backend"]    = "builtin-react"
         result["trace_path"] = log_path
         result["bump_path"]  = bump_path
+        result["workers"]    = workers_summary
         return result
     finally:
         if scope_checker is not None and hasattr(h, "set_scope_checker"):
@@ -2175,11 +2772,16 @@ def run_agent_hunt(
 #  CLI
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _agent_preflight_backend(args) -> None:
-    """v2.1.4 Bug #10: fail fast (exit 1, no traceback) when the configured
-    backend cannot possibly start — BEFORE run_agent_hunt creates the session
-    directory. Missing ollama package, missing LangGraph backend, or an
-    unreachable Ollama server each print ONE actionable line."""
+def _agent_preflight_backend(args, resolved_provider: str | None = None) -> None:
+    """v2.1.4 Bug #10, updated for v2.3.0: fail fast (exit 1, no traceback)
+    when the configured backend cannot possibly start — BEFORE run_agent_hunt
+    creates the session directory.
+
+    v2.3.0 contract change: the builtin ReAct loop no longer needs the
+    `ollama` pip package at all (REST /api/chat). The package is only
+    mandatory for the --langgraph backend (langchain-ollama). When the
+    resolved provider is a cloud provider, the API key was already validated
+    by resolve_provider_config() in main()."""
     if getattr(args, "langgraph", False):
         if not _LANGGRAPH_OK:
             print(f"{RED}[Agent] LangGraph backend requested but not installed.{NC}")
@@ -2192,35 +2794,306 @@ def _agent_preflight_backend(args) -> None:
             sys.exit(1)
         _probe_ollama_server()
         return
-    if not _OLLAMA_OK:
-        print(f"{RED}[Agent] Ollama Python package not installed — the ReAct "
-              f"agent cannot start (no traceback, fail-closed).{NC}")
-        print(f"{YELLOW}[Agent] Fix: pipx install 'rhodawk-bounty-hunter[agent]'"
-              f"   # or: pip install ollama   # or: pip install "
-              f"langgraph langchain-ollama, then run with --langgraph{NC}")
-        sys.exit(1)
+    if (resolved_provider and resolved_provider != "ollama") \
+            or getattr(args, "provider", None) \
+            or os.environ.get("RHODAWK_PROVIDER", "") \
+            or os.environ.get("BRAIN_PROVIDER", ""):
+        # Cloud / explicitly named provider: key + model were validated by
+        # resolve_provider_config() in main(). Nothing else can block startup.
+        return
     _probe_ollama_server()
 
 
 def _probe_ollama_server() -> None:
-    """One short probe so an unreachable Ollama server fails HERE (before the
-    session dir exists) with the fix, instead of mid-startup inside
-    run_agent_hunt."""
+    """One short REST probe so an unreachable Ollama server fails HERE (before
+    the session dir exists) with the fix, instead of mid-startup inside
+    run_agent_hunt. v2.3.0: plain HTTP GET /api/tags — no ollama package."""
+    host = os.environ.get("OLLAMA_HOST", OLLAMA_HOST)
     try:
-        _ollama_lib.Client(host=OLLAMA_HOST).list()
+        import requests as _rq  # noqa: PLC0415 - core dep, always present
+        _rq.get(host.rstrip("/") + "/api/tags", timeout=5).raise_for_status()
     except Exception as exc:  # noqa: BLE001 — startup probe: any failure exits
-        print(f"{RED}[Agent] Cannot reach the Ollama server at {OLLAMA_HOST}: "
+        print(f"{RED}[Agent] Cannot reach the Ollama server at {host}: "
               f"{exc}{NC}")
         print(f"{YELLOW}[Agent] Fix: start it with `ollama serve`, pull a "
               f"model (`ollama pull qwen2.5:32b`), or check OLLAMA_HOST.{NC}")
         sys.exit(1)
 
 
+def _resolve_ollama_model_or_fail(provider_cfg: dict) -> str:
+    """Fix 2 (v2.3.0): an unresolved/empty Ollama model must fail fast.
+
+    When no model came from -m/--model, BRAIN_MODEL, or the saved config,
+    auto-discover one via GET /api/tags. An EMPTY result used to flow into
+    the loop as model="" → Ollama answered HTTP 400 {"error": "model is
+    required"} while the run still exited 0. Now: no models → ONE actionable
+    line (`ollama pull <model>` / `rhodawk setup`) and exit 1 BEFORE any
+    session directory exists. Returns the picked model on success."""
+    model = str(provider_cfg.get("model") or "").strip()
+    if model:
+        return model
+    host = (provider_cfg.get("base_url")
+            or os.environ.get("OLLAMA_HOST", OLLAMA_HOST)).rstrip("/")
+    models: list[str] = []
+    try:
+        import requests as _rq  # noqa: PLC0415 - core dep, always present
+        resp = _rq.get(host + "/api/tags", timeout=5)
+        models = [str(m.get("name", "")).strip()
+                  for m in (resp.json() or {}).get("models", [])
+                  if isinstance(m, dict) and str(m.get("name", "")).strip()]
+    except Exception as exc:  # noqa: BLE001 — model resolution is load-bearing
+        print(f"{RED}[Agent] Cannot resolve an Ollama model: listing models "
+              f"at {host}/api/tags failed: {exc}{NC}")
+        print(f"{YELLOW}[Agent] Fix: pass -m/--model explicitly, or pull a "
+              f"model (`ollama pull qwen2.5:32b`) and run `rhodawk setup`.{NC}")
+        sys.exit(1)
+    if not models:
+        print(f"{RED}[Agent] Ollama is reachable at {host} but has NO pulled "
+              f"models — the agent cannot start with an empty model "
+              f"(Ollama would reject every request with HTTP 400 "
+              f"'model is required').{NC}")
+        print(f"{YELLOW}[Agent] Fix: `ollama pull <model>` (e.g. a "
+              f"tool-calling model like qwen2.5:32b) or run `rhodawk setup`, "
+              f"or pass -m/--model explicitly.{NC}")
+        sys.exit(1)
+    picked = models[0]
+    print(f"{GREEN}[Agent] No model configured — auto-discovered "
+          f"{len(models)} Ollama model(s); using '{picked}'. "
+          f"Pass -m/--model to override.{NC}", flush=True)
+    return picked
+
+
+# ── v2.3.0 Component 5: signed --scope / --proxy / --sandbox helpers ─────────
+
+_METADATA_HOSTS = ("169.254.169.254", "metadata.google.internal",
+                   "fd00:ec2::254", "fe80::",)
+
+
+def _audit_scope_event(target: str, reason: str, manifest_path: str = "") -> None:
+    """Best-effort SCOPE_BLOCK row in $RHODAWK_HOME/hunt-memory/audit.jsonl.
+
+    Same direct-append shape engine.py uses (event/source/target/reason/
+    manifest); auditing must never soften or delay the refusal."""
+    try:
+        from datetime import datetime as _dt, timezone as _tz  # noqa: PLC0415
+        home = os.environ.get("RHODAWK_HOME", "").strip() or os.path.expanduser("~/.rhodawk")
+        hm = os.path.join(home, "hunt-memory")
+        os.makedirs(hm, exist_ok=True)
+        row = {
+            "ts": _dt.now(_tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "event": "SCOPE_BLOCK",
+            "source": "agent",
+            "target": str(target)[:255],
+            "reason": str(reason)[:500],
+            "manifest": str(manifest_path or ""),
+        }
+        with open(os.path.join(hm, "audit.jsonl"), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+    except Exception:  # noqa: BLE001
+        pass  # the refusal already happened; audit is best-effort
+
+
+def _strip_target_hostport(target: str) -> str:
+    """Reduce a target to its bare host: strip a URL scheme, optional
+    surrounding brackets ([v6]):port and a trailing :port. Bare IPv6
+    (multiple colons, no brackets) is returned untouched so `fd00:ec2::254`
+    survives intact."""
+    t = str(target or "").strip().lower()
+    if not t:
+        return ""
+    if "://" in t:
+        try:
+            from urllib.parse import urlparse  # noqa: PLC0415
+            t = urlparse(t).hostname or ""
+        except Exception:  # noqa: BLE001
+            pass
+    if t.startswith("["):  # [169.254.169.254]:8080 / [fd00:ec2::254]:443
+        end = t.find("]")
+        t = t[1:end] if end != -1 else t.lstrip("[")
+    elif t.count(":") == 1:  # host:port (single colon ⇒ not bare IPv6)
+        host, _, port = t.partition(":")
+        if port.isdigit():
+            t = host
+    return t
+
+
+def _is_metadata_target(target: str) -> bool:
+    """Cloud-metadata / link-local targets are ALWAYS refused, scope or not."""
+    t = _strip_target_hostport(target)
+    if not t:
+        return True
+    for bad in _METADATA_HOSTS:
+        if t == bad or t.startswith(bad) or bad in t:
+            return True
+    try:
+        import ipaddress  # noqa: PLC0415
+        ip = ipaddress.ip_address(t)
+        return ip.is_link_local or ip.is_private and ip.version == 6 and str(ip).startswith("fd00:ec2")
+    except ValueError:
+        return False
+
+
+def _load_scope_from_manifest(scope_value: str, target: str):
+    """--scope <handle|path/to/compiled_scope.json>: load the SHA-256-sealed
+    CompiledScopeManifest with require_valid_hash=True and build the
+    ScopeChecker BEFORE any session directory exists.
+
+    Returns (scope_checker, manifest_path) or raises ScopeRefusal (main()
+    turns that into exit 3 + audit row)."""
+    from tools.scope_compiler import CompiledScopeManifest  # noqa: PLC0415
+    home = os.environ.get("RHODAWK_HOME", "").strip() or os.path.expanduser("~/.rhodawk")
+
+    candidates = []
+    if os.path.isfile(scope_value):
+        candidates.append(scope_value)
+    else:
+        handle = re.sub(r"[^A-Za-z0-9._-]+", "_", scope_value.strip())
+        candidates.append(os.path.join(home, "scope", f"{handle}_compiled_scope.json"))
+        candidates.append(os.path.join(home, "recon", target, "scope",
+                                       "compiled_scope.json"))
+
+    manifest_path = next((c for c in candidates if c and os.path.isfile(c)), None)
+    if manifest_path is None:
+        _audit_scope_event(target, f"scope manifest not found for '{scope_value}'")
+        raise _ScopeRefusal(
+            f"scope manifest file not found: {scope_value} (looked in: "
+            + "; ".join(candidates) + ")")
+    try:
+        manifest = CompiledScopeManifest.load(manifest_path, require_valid_hash=True)
+    except Exception as exc:  # noqa: BLE001 - tampered/unreadable manifest
+        _audit_scope_event(target, f"scope manifest invalid: {exc}", manifest_path)
+        raise _ScopeRefusal(f"scope manifest failed verification: {exc}") from exc
+
+    checker = ScopeChecker.from_manifest(manifest)
+    # The --target itself must be on the manifest allowlist — fail closed.
+    probe = target if "://" in target else f"https://{target}"
+    if not checker.is_in_scope(probe):
+        _audit_scope_event(target, "target not on compiled scope allowlist", manifest_path)
+        raise _ScopeRefusal(
+            f"target {target} is NOT in the compiled scope allowlist "
+            f"({manifest_path})")
+    if _is_metadata_target(target):
+        _audit_scope_event(target, "cloud metadata / link-local target refused", manifest_path)
+        raise _ScopeRefusal(
+            f"target {target} resolves to a cloud-metadata / link-local address "
+            f"({', '.join(_METADATA_HOSTS[:2])}, fe80::/10, ...) — refused")
+    # Auto-populate max_rps from the manifest for every child scanner.
+    os.environ.setdefault("RHODAWK_RATE_LIMIT", str(manifest.max_rps))
+    return checker, manifest_path
+
+
+class _ScopeRefusal(Exception):
+    """Internal: --scope verification failure → exit 3 + audit row."""
+
+
+def _apply_proxy_flag(proxy_url: str) -> None:
+    """--proxy <http://host:port>: validate the scheme, then propagate the
+    proxy transport vars through os.environ — safe_scanner_env() passes
+    PROXY_TRANSPORT_VARS to every scanner child while stripping LLM/vault/
+    cloud keys. LLM API hosts are added to NO_PROXY so provider traffic never
+    transits the scope PEP (LLM keys must not enter the proxy)."""
+    url = (proxy_url or "").strip()
+    if not url:
+        return
+    if not (url.startswith("http://") or url.startswith("https://")):
+        raise _ScopeRefusal(
+            f"--proxy must use http:// or https:// scheme (got '{url[:60]}')")
+    os.environ["HTTP_PROXY"] = url
+    os.environ["HTTPS_PROXY"] = url
+    os.environ["http_proxy"] = url
+    os.environ["https_proxy"] = url
+    llm_bypass = ("localhost,127.0.0.1,api.openai.com,api.anthropic.com,"
+                  "generativelanguage.googleapis.com,integrate.api.nvidia.com,"
+                  "api.groq.com,api.deepseek.com,openrouter.ai,api.cerebras.ai,"
+                  "api.mistral.ai,api.x.ai")
+    existing = os.environ.get("NO_PROXY", "").strip()
+    os.environ["NO_PROXY"] = f"{existing},{llm_bypass}" if existing else llm_bypass
+    os.environ["no_proxy"] = os.environ["NO_PROXY"]
+    if os.environ.get("RHODAWK_PROXY_SSL_CERT_FILE", "").strip():
+        os.environ.setdefault("SSL_CERT_FILE",
+                              os.environ["RHODAWK_PROXY_SSL_CERT_FILE"].strip())
+
+
+def _start_sandbox_enclave(scope_value: str, target: str):
+    """--sandbox: boot the 3-plane enclave via EnclaveOrchestrator and return
+    (orchestrator, handle). LLM reasoning + provider keys stay host-side; all
+    scanner traffic executes inside the enclave (rhodawk proxy exec path) and
+    lands in the single SHA-256 audit_chain.jsonl. Raises _ScopeRefusal on
+    any boot failure (main() → exit 1 with the actionable line)."""
+    try:
+        from proxy.enclave import EnclaveOrchestrator, EnclaveError  # noqa: PLC0415
+    except ImportError:
+        try:
+            from rhodawk.proxy.enclave import (  # noqa: PLC0415
+                EnclaveOrchestrator, EnclaveError)
+        except ImportError as exc:
+            raise _ScopeRefusal(
+                "The 3-plane enclave needs the [proxy] extra: "
+                "pipx install 'rhodawk-bounty-hunter[proxy]' "
+                "(mitmproxy + dnspython) and a running Docker daemon.") from exc
+    manifest_arg = scope_value or target
+    orch = EnclaveOrchestrator()
+    try:
+        session = orch.up(manifest_arg)
+        return orch, session
+    except Exception as exc:  # noqa: BLE001 - includes EnclaveError
+        raise _ScopeRefusal(f"could not boot the 3-plane enclave: {exc}") from exc
+
+
+class EnclaveToolRunner:
+    """Tool-execution channel for --sandbox: runs network tools INSIDE the
+    3-plane enclave via EnclaveOrchestrator.exec_in_runner() (`rhodawk proxy
+    exec` transport). No host env, no LLM/vault/cloud keys — the container
+    never sees provider credentials. Output sync + audit chain are handled
+    by the orchestrator (sync_runner_outputs / audit_chain.jsonl)."""
+
+    # Agent tool → runner-side `rhodawk` pipeline phase. The runner image
+    # exposes the same rhodawk CLI; scanner granularity inside the enclave is
+    # the pipeline level (recon / hunt), everything else is host-side.
+    RUNNER_PHASE = {
+        "run_recon": "recon",
+        "run_vuln_scan": "hunt",
+        "run_js_analysis": "hunt",
+        "run_secret_hunt": "hunt",
+        "run_param_discovery": "hunt",
+        "run_post_param_discovery": "hunt",
+        "run_api_fuzz": "hunt",
+        "run_cors_check": "hunt",
+        "run_cms_exploit": "hunt",
+        "run_rce_scan": "hunt",
+        "run_sqlmap_targeted": "hunt",
+        "run_sqlmap_on_file": "hunt",
+        "run_jwt_audit": "hunt",
+    }
+
+    def __init__(self, orchestrator, handle: str):
+        self.orch = orchestrator
+        self.handle = handle
+
+    def __call__(self, tool_name: str, args: dict, domain: str) -> str:
+        phase = self.RUNNER_PHASE.get(tool_name)
+        if phase is None:
+            return f"SKIPPED in sandbox: {tool_name} has no enclave mapping"
+        cmd = ["rhodawk", phase, str(domain),
+               "--scope-manifest", "/etc/rhodawk/compiled_scope.json"]
+        # extra_env=None: the runner gets NO host environment — provider API
+        # keys cannot enter the untrusted container by construction.
+        rc = self.orch.exec_in_runner(self.handle, cmd, extra_env=None)
+        try:
+            self.orch.sync_runner_outputs(self.handle)
+        except Exception:  # noqa: BLE001 - sync is best-effort after exec
+            pass
+        return (f"Sandbox execution of {tool_name} → enclave phase '{phase}' "
+                f"completed with rc={rc}")
+
+
 def main() -> None:
     ensure_home_migrated()
     parser = argparse.ArgumentParser(
         prog="rhodawk-agent",
-        description="ReAct hunting agent — autonomous bug bounty with Ollama tool calling",
+        description=("ReAct hunting agent — autonomous bug bounty with native "
+                     "multi-provider tool calling (Ollama, NVIDIA NIM, OpenAI-"
+                     "compatible, Anthropic, Gemini)"),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -2228,13 +3101,22 @@ Examples:
   rhodawk-agent --target example.com --time 4 --max-steps 30
   rhodawk-agent --target example.com --cookie "JSESSIONID=abc123"
   rhodawk-agent --target example.com --scope-lock --max-urls 50
+  rhodawk-agent --target example.com --provider nvidia --model nvidia/nemotron-3-ultra-550b-a55b
+  rhodawk-agent --target example.com --scope acme-program --proxy http://127.0.0.1:8080 --sandbox
   rhodawk-agent --target example.com --langgraph
   rhodawk-agent --target example.com --resume SESSION_ID
   rhodawk-agent --list-models
+  rhodawk-agent --list-models --provider groq
 
-Scope (required before any tool that sends traffic will run):
+Scope (signed manifest or explicit domains — required before any tool that
+sends traffic will run):
+  rhodawk-agent --target example.com --scope acme-program
   rhodawk-agent --target example.com -d example.com -d '*.example.com'
   rhodawk-agent --target example.com -d '*.example.com' -x blog.example.com
+
+Token budget:
+  rhodawk-agent --target example.com --max-cost-usd 2.50   # default 5.00/day
+  RHODAWK_MAX_DAILY_COST_USD=2.50 rhodawk-agent --target example.com
 """
     )
     # v2.1.2 CLI polish: `rhodawk-agent --version` / `-V` prints
@@ -2266,30 +3148,80 @@ Scope (required before any tool that sends traffic will run):
     parser.add_argument("--exclude-domain", "-x", action="append", default=[],
                         help="Domain pattern excluded by the program despite matching "
                              "--domain, e.g. blog.target.com. Repeat or comma-separate.")
-    parser.add_argument("--model",       type=str,   default=None, help="Ollama model override")
+    # ── v2.3.0 Component 5: signed containment wiring ─────────────────────
+    parser.add_argument("--scope", type=str, default=None,
+                        help="Compiled scope authority: program handle or path to "
+                             "compiled_scope.json. Verified (SHA-256, require_valid_hash) "
+                             "BEFORE any session state is created; failures exit 3 with "
+                             "an audit row. Auto-populates allowlist, exclusions and "
+                             "max_rps.")
+    parser.add_argument("--proxy", type=str, default=None,
+                        help="Route scanner transport through the scope proxy "
+                             "(http://host:port). Propagated to every scanner via "
+                             "safe_scanner_env(); LLM API hosts bypass it via NO_PROXY.")
+    parser.add_argument("--sandbox", action="store_true",
+                        help="Execute scanner tools INSIDE the 3-plane Docker enclave "
+                             "(host-LLM / enclave-tool isolation: provider API keys never "
+                             "enter the container). Requires the [proxy] extra + Docker.")
+    # ── v2.3.0 Component 2: multi-provider flags ──────────────────────────
+    parser.add_argument("--provider", "-p", type=str, default=None,
+                        help="LLM provider (ollama, nvidia, openai, openrouter, groq, "
+                             "deepseek, grok, cerebras, mistral, litellm, orcarouter, "
+                             "requesty, claude, gemini, ...). Defaults to the persisted "
+                             "provider in $RHODAWK_CONFIG_FILE / RHODAWK_PROVIDER.")
+    parser.add_argument("--model", "-m", type=str, default=None,
+                        help="Model override (provider-native name)")
+    parser.add_argument("--base-url", type=str, default=None,
+                        help="Custom OpenAI-compatible base URL (e.g. http://localhost:4000/v1)")
+    parser.add_argument("--reasoning-model", type=str, default=None,
+                        help="Tier-2 model for high-signal hypothesis synthesis over "
+                             "<=4KB endpoint summaries (workhorse model handles routine turns)")
+    # ── v2.3.0 Component 3: token budget ──────────────────────────────────
+    parser.add_argument("--max-cost-usd", type=float,
+                        default=None,
+                        help="Hard daily token budget per target in USD (default 5.00; "
+                             "env RHODAWK_MAX_DAILY_COST_USD). The pre-turn circuit "
+                             "breaker halts with exit 4 BEFORE any over-budget LLM call.")
+    # ── v2.3.0 Component 4: ephemeral workers ─────────────────────────────
+    parser.add_argument("--endpoint-budget", type=int, default=8,
+                        help="Turns per ephemeral per-endpoint worker (default 8; 0 "
+                             "disables the per-endpoint sweep)")
     parser.add_argument("--langgraph",   action="store_true",     help="Use real LangGraph backend")
     parser.add_argument("--resume",      type=str,   default=None, help="Resume session ID")
-    parser.add_argument("--list-models", action="store_true",     help="List available Ollama models")
+    parser.add_argument("--list-models", action="store_true",
+                        help="List models for the resolved provider (REST — works for "
+                             "Ollama and every configured cloud provider)")
     parser.add_argument("--bump",        type=str,   default=None,
                         help="Inject operator guidance mid-run: --bump SESSION_DIR 'message'",
                         nargs=2, metavar=("SESSION_DIR", "MESSAGE"))
     args = parser.parse_args()
 
     if args.list_models:
-        if not _OLLAMA_OK:
-            print("Ollama not installed: pipx install "
-                  "'rhodawk-bounty-hunter[agent]' or pip install ollama")
-            return
-        client = _ollama_lib.Client(host=OLLAMA_HOST)
+        # v2.3.0: provider-aware listing over REST — preserves the Ollama
+        # listing behavior without requiring the ollama package.
         try:
-            models = [m.model for m in client.list().models]
-            print(f"\nAvailable Ollama models ({len(models)}):")
+            if _PROVIDERS_OK:
+                client = ToolCallingClient(provider=args.provider, model=args.model,
+                                           base_url=args.base_url)
+            else:
+                import requests as _rq  # noqa: PLC0415
+                resp = _rq.get(os.environ.get("OLLAMA_HOST", OLLAMA_HOST).rstrip("/")
+                               + "/api/tags", timeout=5)
+                models = [m.get("name", "") for m in resp.json().get("models", [])]
+                client = None
+        except ProviderError as exc:
+            print(f"{RED}[Agent] {exc}{NC}")
+            return
+        except Exception as e:
+            print(f"Cannot reach provider: {e}")
+            client = None
+        if client is not None:
+            models = client.list_models()
+            print(f"\nAvailable models via {client.provider} ({len(models)}):")
             for m in models:
                 marker = " ← recommended" if any(m.startswith(p.split(":")[0]) for p in
                          ["qwen3-coder", "qwen2.5", "qwen3"]) else ""
                 print(f"  {m}{marker}")
-        except Exception as e:
-            print(f"Cannot reach Ollama: {e}")
         print(f"\nLangGraph available: {_LANGGRAPH_OK}")
         print(f"Ollama available:    {_OLLAMA_OK}")
         return
@@ -2306,33 +3238,139 @@ Scope (required before any tool that sends traffic will run):
         parser.print_help()
         sys.exit(1)
 
-    # v2.1.4 Bug #10: check the backend BEFORE creating any session state —
-    # the old flow printed the fail-closed scope banner, created the session
-    # directory, then died with an unhandled RuntimeError
-    # ("Ollama Python package not installed") traceback. Startup failures now
-    # print ONE actionable line and exit 1, with no traceback and no session
-    # directory left behind.
-    _agent_preflight_backend(args)
+    # ── Fix 1 (v2.3.0): unconditional cloud-metadata pre-flight block ─────
+    # 169.254.0.0/16 / fe80::/10 / fd00:ec2::254 / metadata.google.internal
+    # are NEVER valid hunting targets. The check runs HERE — before provider
+    # resolution, the backend probe and any session directory — whether
+    # --scope / -d was passed or not (the scope-path check inside
+    # _load_scope_from_manifest alone left the no-scope path wide open).
+    # Refusal = audit row + SCOPE REFUSED line + exit 3.
+    if _is_metadata_target(args.target):
+        _audit_scope_event(args.target,
+                           "cloud metadata / link-local target blocked "
+                           "(pre-flight, scope-independent)")
+        print(f"{RED}[Agent] SCOPE REFUSED: cloud metadata target blocked "
+              f"({args.target}).{NC}")
+        print(f"{YELLOW}[Agent] Cloud metadata endpoints "
+              f"(169.254.0.0/16, fe80::/10, fd00:ec2::254, "
+              f"metadata.google.internal) are never valid hunting targets — "
+              f"refused before any session state was created.{NC}")
+        sys.exit(3)
 
-    domains = _split_patterns(args.domain)
-    if domains:
-        try:
-            scope_checker = ScopeChecker(
-                domains=domains,
-                excluded_domains=_split_patterns(args.exclude_domain),
-            )
-        except ScopeError as exc:
-            print(f"{RED}[Agent] Invalid scope configuration: {exc}{NC}")
-            print(f"{YELLOW}[Agent] Fix the --domain/--exclude-domain patterns and retry.{NC}")
-            sys.exit(2)
+    # ── v2.3.0: provider resolution + key validation BEFORE session state ─
+    if not _PROVIDERS_OK:
+        print(f"{RED}[Agent] agent_providers unavailable — `requests` is a core "
+              f"dependency; reinstall the package (pip install requests).{NC}")
+        sys.exit(1)
+    try:
+        provider_cfg = resolve_provider_config(args.provider, args.model, args.base_url)
+    except ProviderError as exc:
+        print(f"{RED}[Agent] {exc}{NC}")
+        sys.exit(1)
+    if args.model:
+        provider_cfg["model"] = args.model
+    if provider_cfg["provider"] == "ollama":
+        print(f"{DIM}[Agent] Provider: ollama @ {provider_cfg['base_url']} "
+              f"(model: {provider_cfg['model'] or 'auto'}){NC}", flush=True)
     else:
-        scope_checker = None
+        key_note = f"key={provider_cfg['key_env']}" if provider_cfg.get("key_env") else "key=oauth"
+        print(f"{DIM}[Agent] Provider: {provider_cfg['provider']} "
+              f"(model: {provider_cfg['model']}, {key_note}){NC}", flush=True)
 
-    if scope_checker is None:
-        print(f"{YELLOW}[Agent] No --domain given — every tool that sends traffic "
-              f"will be blocked (fail-closed).{NC}")
-        print(f"{YELLOW}[Agent] Pass scope explicitly, e.g.: "
-              f"-d {args.target} -d '*.{args.target}'{NC}")
+    # ── v2.3.0: budget default (env RHODAWK_MAX_DAILY_COST_USD) ───────────
+    try:
+        max_cost_usd = float(
+            args.max_cost_usd
+            if args.max_cost_usd is not None
+            else os.environ.get("RHODAWK_MAX_DAILY_COST_USD",
+                                str(DEFAULT_MAX_DAILY_COST_USD))
+        )
+        if max_cost_usd <= 0:
+            raise ValueError
+    except ValueError:
+        print(f"{RED}[Agent] Invalid --max-cost-usd / RHODAWK_MAX_DAILY_COST_USD "
+              f"(must be > 0).{NC}")
+        sys.exit(2)
+
+    # ── v2.3.0 Component 5: --scope / --proxy / --sandbox, fail-closed ────
+    # SECURITY GATES FIRST: signed-scope verification (exit 3 + audit row)
+    # and containment wiring run BEFORE the LLM backend reachability probe —
+    # a broken scope must surface as a scope refusal, never hide behind a
+    # backend error, and nothing below creates session state until the
+    # manifest is verified.
+    scope_checker = None
+    sandbox_ctx = None
+    sandbox_runner = None
+    try:
+        if args.scope:
+            # Signed manifest authority: verified BEFORE any session directory
+            # exists. Missing/tampered/OOS/metadata → _ScopeRefusal → exit 3.
+            scope_checker, manifest_path = _load_scope_from_manifest(args.scope,
+                                                                     args.target)
+            print(f"{GREEN}[Agent] Scope authority: compiled manifest "
+                  f"{manifest_path} (max_rps="
+                  f"{os.environ.get('RHODAWK_RATE_LIMIT', '5.0')}){NC}", flush=True)
+        else:
+            domains = _split_patterns(args.domain)
+            if domains:
+                try:
+                    scope_checker = ScopeChecker(
+                        domains=domains,
+                        excluded_domains=_split_patterns(args.exclude_domain),
+                    )
+                except ScopeError as exc:
+                    print(f"{RED}[Agent] Invalid scope configuration: {exc}{NC}")
+                    print(f"{YELLOW}[Agent] Fix the --domain/--exclude-domain patterns "
+                          f"and retry.{NC}")
+                    sys.exit(2)
+
+        if scope_checker is None:
+            print(f"{YELLOW}[Agent] No --scope / --domain given — every tool that "
+                  f"sends traffic will be blocked (fail-closed).{NC}")
+            print(f"{YELLOW}[Agent] Pass scope explicitly, e.g.: "
+                  f"--scope <handle>  or  -d {args.target} -d '*.{args.target}'{NC}")
+
+        _apply_proxy_flag(args.proxy)
+    except _ScopeRefusal as exc:
+        # exit 3: signed-scope / containment failures (engine uses 3 for
+        # scope-manifest failures; the agent matches that contract).
+        print(f"{RED}[Agent] SCOPE REFUSED: {exc}{NC}")
+        sys.exit(3)
+
+    # v2.1.4 Bug #10 (backend probe now AFTER the security gates): check the
+    # LLM backend BEFORE creating any session state — startup failures print
+    # ONE actionable line and exit 1, with no traceback and no session
+    # directory left behind.
+    _agent_preflight_backend(args, resolved_provider=provider_cfg["provider"])
+
+    # ── Fix 2 (v2.3.0): empty/unresolved Ollama model fails fast ──────────
+    # Auto-discovery via /api/tags; empty result → actionable error + exit 1
+    # BEFORE any session directory exists or Step 1 begins (the old behavior
+    # booted the loop with model="" and exited 0 after an HTTP 400).
+    if provider_cfg["provider"] == "ollama":
+        provider_cfg["model"] = _resolve_ollama_model_or_fail(provider_cfg)
+
+    if args.sandbox:
+        try:
+            sandbox_ctx = _start_sandbox_enclave(args.scope, args.target)
+            orch, handle = sandbox_ctx
+            sandbox_runner = EnclaveToolRunner(orch, handle)
+            print(f"{GREEN}[Agent] Sandbox: 3-plane enclave '{handle}' up — "
+                  f"LLM keys stay host-side, scanners run enclave-side.{NC}",
+                  flush=True)
+        except _ScopeRefusal as exc:
+            print(f"{RED}[Agent] SANDBOX REFUSED: {exc}{NC}")
+            sys.exit(1)
+
+    # ── v2.3.0 Component 3: token ledger for this target ──────────────────
+    telemetry_ledger = None
+    if _TELEMETRY_OK:
+        try:
+            # Fix 3: key the ledger bucket on the SAME shared slug as the
+            # recon/session tree (127.0.0.1:18080 → 127.0.0.1_18080).
+            telemetry_ledger = TokenLedger(_target_fs_slug(args.target))
+        except Exception:  # noqa: BLE001 - telemetry is best-effort
+            telemetry_ledger = None
 
     try:
         result = run_agent_hunt(
@@ -2342,11 +3380,27 @@ Scope (required before any tool that sends traffic will run):
             max_steps=args.max_steps,
             time_budget_hours=args.time,
             cookies=args.cookie,
-            model=args.model,
+            model=provider_cfg["model"] or None,
             resume_session_id=args.resume,
             use_langgraph=args.langgraph,
             scope_checker=scope_checker,
+            provider=provider_cfg["provider"],
+            base_url=provider_cfg["base_url"],
+            reasoning_model=args.reasoning_model,
+            telemetry_ledger=telemetry_ledger,
+            max_cost_usd=max_cost_usd,
+            endpoint_budget=args.endpoint_budget,
+            sandbox_runner=sandbox_runner,
         )
+    except BudgetExceededError as exc:
+        # v2.3.0 Component 3: the budget circuit breaker can fire from the
+        # ephemeral worker sweep before run() installs its own handler. The
+        # checkpoint is already on disk; halt with exit 4 — never send the
+        # over-budget LLM call.
+        print(f"{RED}[Agent] BUDGET HALT: {exc}{NC}")
+        print(f"{YELLOW}[Agent] Resume with --resume <session-id> once the "
+              f"24h window drains or raise --max-cost-usd.{NC}")
+        sys.exit(4)
     except (RuntimeError, ImportError, ConnectionError, OSError) as exc:
         # v2.1.4 Bug #10: backend/startup failures surface as ONE concise,
         # actionable line — never a raw Python traceback (exit 1).
@@ -2354,13 +3408,45 @@ Scope (required before any tool that sends traffic will run):
         print(f"{YELLOW}[Agent] Fix the backend and retry "
               f"(see `rhodawk-agent --help` for scope/backend options).{NC}")
         sys.exit(1)
+    finally:
+        # --sandbox clean teardown on exit AND on SIGINT (KeyboardInterrupt
+        # propagates through the call above); audit_chain.jsonl is preserved.
+        if sandbox_ctx is not None:
+            try:
+                sandbox_ctx[0].down(sandbox_ctx[1])
+            except Exception:  # noqa: BLE001
+                pass
+
+    if result.get("status") == "budget_halted":
+        # v2.3.0 Component 3: clean budget halt — exit 4, checkpoint already
+        # written (agent_session.json + findings_candidates.json).
+        # Fix 5 (v2.3.0): show the REAL rolling 24h spend from the budget
+        # breaker (never the run-scoped $0.0000), and format small non-zero
+        # thresholds with up to 6 decimals so 0.000001 doesn't print as 0.00.
+        spent = result.get("budget_spent_24h_usd")
+        if spent is None:
+            spent = result.get("run_cost_usd", 0.0)
+        limit = result.get("budget_limit_usd")
+        if limit is None:
+            limit = max_cost_usd
+        print(f"\n{BOLD}{'═'*60}{NC}")
+        print(f"{RED}Status: BUDGET_HALTED (exit 4) — 24h spend "
+              f"{_fmt_cost_usd(spent)} reached "
+              f"--max-cost-usd {_fmt_cost_usd(limit)}.{NC}")
+        print(f"{YELLOW}Resume with: rhodawk-agent --target {result['domain']} "
+              f"--resume {os.path.basename(os.path.dirname(result.get('session_file', 'x')))}{NC}")
+        print(f"{BOLD}{'═'*60}{NC}\n")
+        sys.exit(4)
 
     print(f"\n{BOLD}{'═'*60}{NC}")
     print(f"{BOLD}Hunt Result: {result['domain']}{NC}")
     print(f"  Backend:   {result.get('backend', 'unknown')}")
+    print(f"  Provider:  {result.get('provider', 'unknown')}")
     print(f"  Model:     {result.get('model', 'unknown')}")
     print(f"  Steps:     {result.get('steps', 0)}")
     print(f"  Findings:  {result.get('findings', 0)}")
+    print(f"  LLM spend: ${result.get('run_cost_usd', 0.0):.4f} (ledger: "
+          f"$RHODAWK_HOME/telemetry/){NC}")
     print(f"  Session:   {result.get('session_file', '')}")
     if result.get("trace_path"):
         print(f"  Trace:     {result['trace_path']}")

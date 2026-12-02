@@ -457,21 +457,46 @@ rhodawk proxy chaos-test --mode enclave --report chaos_report.json   # live prob
 sudo bash scripts/verify_zero_leakage.sh
 ```
 
-**🤖 Workflow 4 — Autonomous ReAct Agent (`rhodawk-agent`):**
+**🤖 Workflow 4 — Autonomous ReAct Agent (`rhodawk-agent`, v2.3.0 multi-provider):**
 ```bash
+# Ollama (local, default when no provider is configured):
 rhodawk-agent --target target.com -d target.com --time 2 --max-steps 20
-rhodawk-agent --target target.com -d target.com -x staging.target.com --langgraph
+# Any configured cloud provider (NVIDIA NIM, OpenAI-compatible, Anthropic, Gemini):
+rhodawk-agent --target target.com --scope acme-program -p nvidia \
+    -m nvidia/nemotron-3-ultra-550b-a55b
+# Signed scope + scope proxy + 3-plane enclave tool execution:
+rhodawk-agent --target target.com --scope acme-program \
+    --proxy http://127.0.0.1:8080 --sandbox --max-cost-usd 2.50
+rhodawk-agent --target target.com --endpoint-budget 6 --reasoning-model <tier2-model>
 rhodawk-agent --resume <session-id>
-rhodawk-agent --list-models
+rhodawk-agent --list-models                       # per resolved provider (REST)
+rhodawk-agent --list-models -p groq
 rhodawk-agent --bump <session-dir> "focus on the OAuth flow"   # inject guidance mid-run
+# Token spend visibility (agent + brain, per target):
+rhodawk telemetry --target target-com --days 1
 ```
-`-d/--domain` is **required** for any tool that sends traffic: without it the
-agent starts but blocks every such tool (fail-closed). `rhodawk-agent`
-currently uses **Ollama tool calling** (`--model` overrides the Ollama model;
-`--langgraph` selects the LangGraph backend, also Ollama-based) — it does not
-use the cloud provider chosen with `rhodawk setup`. It needs the `ollama`
-Python package: `pipx install 'rhodawk-bounty-hunter[agent]'` (or plain
-`pip install ollama`).
+Scope is **required** before any tool that sends traffic will run: pass a
+signed `--scope <handle|compiled_scope.json>` (SHA-256-verified before any
+session state exists — tampered/out-of-scope/metadata targets exit 3 with an
+audit row) or explicit `-d/--domain` patterns; with neither, the agent starts
+but blocks every traffic-sending tool (fail-closed).
+
+The agent now speaks **native tool calling with every provider configured via
+`rhodawk setup` / `$RHODAWK_CONFIG_FILE`** (Ollama over REST `/api/chat`,
+OpenAI-compatible `/chat/completions` incl. NVIDIA NIM / Groq / DeepSeek /
+OpenRouter / Cerebras / Mistral + custom `--base-url`, Anthropic
+`/v1/messages`, Gemini `generateContent`) and never blindly assumes Ollama
+when a cloud provider is configured. The `ollama` pip package is **no longer
+required** (only `--langgraph` still needs it). Every LLM turn is metered in
+`$RHODAWK_HOME/telemetry/<target>/token_ledger.jsonl` and the **pre-turn
+budget circuit breaker halts cleanly with exit 4** (no over-budget request is
+ever sent) when the rolling 24h spend per target reaches `--max-cost-usd`
+(default **$5.00/day**, `RHODAWK_MAX_DAILY_COST_USD`). When
+`recon_truth.json` exists, ephemeral `<=4 KB` per-endpoint workers (fresh
+history per endpoint, `--endpoint-budget` turns each) hunt the top endpoints
+using the repo's `skills/*/SKILL.md` playbooks, persisting only structured
+candidates. `--sandbox` keeps LLM reasoning + provider API keys host-side
+while scanners execute inside the 3-plane enclave.
 
 ---
 
@@ -487,7 +512,8 @@ Python package: `pipx install 'rhodawk-bounty-hunter[agent]'` (or plain
 | `rhodawk login [--no-browser\|--status\|--logout]` | `auth` | Google OAuth login (Gemini AI Pro) |
 | `rhodawk providers` | `p` | Show all providers + API key status |
 | `rhodawk models` | `m` | List models for the active provider |
-| `rhodawk status` | `s` | Show hunt pipeline status |
+| `rhodawk status` | `s` | Show hunt pipeline status (+ 24h token spend summary when telemetry exists) |
+| `rhodawk telemetry [--target T] [--days N] [--json]` | `telem` | Token/USD spend report per target — turns, tokens, estimated cost, avg cost/turn, WITHIN_BUDGET / OVER_BUDGET vs the $5.00/day default (v2.3.0) |
 | `rhodawk doctor [--strict] [-q/--quiet]` | | PASS/WARN/FAIL environment diagnostic |
 | `rhodawk chat` | `ask` | Interactive AI shell |
 | `rhodawk scope-compile <handle> [--output] [--h1scope-csv] [--huntdeck-db] [--bbscope-cache]` | `sc` | Compile a SHA-256 scope manifest (HackerOne REST/GraphQL today; Bugcrowd/Intigriti/YesWeHack URLs auto-detected for handle parsing) |
@@ -528,23 +554,31 @@ Global flags (before the subcommand): `-p/--provider <P>`, `-m/--model <M>`,
 `--model` after the subcommand. `rhodawk hunt` defaults to `--mode a`;
 `rhodawk recon` defaults to `--mode r`.
 
-### 🤖 `rhodawk-agent` (autonomous ReAct agent)
+### 🤖 `rhodawk-agent` (autonomous ReAct agent — multi-provider since v2.3.0)
 
 | Flag | Meaning |
 |---|---|
 | `--version` / `-V` | Print version and exit |
 | `--target` | Domain to hunt |
-| `-d/--domain` (repeatable) | In-scope domain(s) |
+| `--scope HANDLE\|PATH` | Compiled scope authority — SHA-256 verified BEFORE any session state; failures exit 3 with an audit row (v2.3.0) |
+| `-d/--domain` (repeatable) | In-scope domain(s) (alternative to `--scope`) |
 | `-x/--exclude-domain` (repeatable) | Explicitly excluded domain(s) |
+| `--proxy URL` | Route scanner transport through the scope proxy; LLM API hosts bypass via NO_PROXY (v2.3.0) |
+| `--sandbox` | Execute scanners inside the 3-plane enclave; LLM keys stay host-side (v2.3.0) |
+| `-p/--provider` | LLM provider (ollama, nvidia, openai, openrouter, groq, deepseek, grok, cerebras, mistral, litellm, orcarouter, requesty, claude, gemini, ...) — defaults to the persisted provider in `$RHODAWK_CONFIG_FILE` (v2.3.0) |
+| `-m/--model` | Model override (provider-native name) |
+| `--base-url` | Custom OpenAI-compatible base URL |
+| `--reasoning-model` | Tier-2 model for hypothesis synthesis over `<=4 KB` endpoint slices (v2.3.0) |
+| `--max-cost-usd` | Hard 24h token budget per target (default 5.00; over-budget halts with exit 4 BEFORE the next LLM call) (v2.3.0) |
+| `--endpoint-budget` | Turns per ephemeral `<=4 KB` per-endpoint worker (default 8; 0 disables) (v2.3.0) |
 | `--time` | Time budget in hours (default 2) |
 | `--max-steps` | Max ReAct iterations (default 20) |
 | `--cookie` | Session cookie for POST discovery |
 | `--scope-lock` | Stick to the exact target only |
 | `--max-urls` | Max URLs in recon (default 100) |
-| `--model` | Ollama model override |
-| `--langgraph` | Use the real LangGraph backend |
+| `--langgraph` | Use the real LangGraph backend (still Ollama-based; needs the `ollama` package) |
 | `--resume` | Resume a session by ID |
-| `--list-models` | List available Ollama models |
+| `--list-models` | List models for the resolved provider (REST) |
 | `--bump SESSION_DIR MESSAGE` | Inject operator guidance mid-run |
 
 ### ⚡ Slash Commands (Claude Code / OpenCode — 42 shipped)
@@ -874,9 +908,16 @@ a few caveats are structural.
   modification, not authorship: whoever can write `compiled_scope.json` (a
   `0700`/`0600` home) can authorize that scope. Protect your
   `$RHODAWK_HOME`.
-- **`rhodawk-agent` uses Ollama tool calling.** `--model` overrides the
-  Ollama model and `--langgraph` selects the (Ollama-based) LangGraph
-  backend; it does not use the cloud provider selected with `rhodawk setup`.
+- **`rhodawk-agent` is multi-provider with per-provider caveats (v2.3.0).**
+  Native tool calling is adapter-tested for Ollama (`/api/chat`), the
+  OpenAI-compatible `/chat/completions` family (incl. NVIDIA NIM reasoning
+  shapes), Anthropic (`/v1/messages`) and Gemini (`generateContent`) — but
+  provider tool-calling quality varies wildly by model: small local models
+  and free-tier endpoints frequently emit malformed tool calls, and the
+  ReAct loop degrades to its text fallback (or stalls) accordingly. The
+  `--langgraph` backend remains Ollama-based. Token/USD costs are
+  ESTIMATES from a built-in pricing table (`rhodawk telemetry`); override
+  `$RHODAWK_HOME/pricing_overrides.json` when your contract prices differ.
 - **The `PreToolUse` hook is a command-level guardrail, not a network
   security boundary.** It classifies command text; it does not inspect
   packets or constrain processes it fails to classify. Treat it as an audit
