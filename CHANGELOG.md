@@ -3,6 +3,102 @@
 All notable changes to RhodawkAI Bounty Hunter are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [2.2.2] — 2026-12-02
+
+Highlights: **live enclave allow-path hotfix** — both P0 defects that killed
+the in-scope HTTPS and SOCKS5 planes inside the Docker E2E audit are fixed
+with live regression tests, plus the confirmed P1/P2 audit-integrity defects.
+Zero-leakage deny gates are untouched: every fix either repairs an ALLOW path
+or makes a false green honest; no scope/SSRF check was weakened.
+
+### Fixed — P0 (live enclave allow-path)
+
+- **Plane 3 SOCKS5 relay killed every allowed session**
+  (`rhodawk/proxy/socks_server.py`): `_handle_client` never passed the
+  client `StreamReader` down, and `_relay` assigned the client
+  `StreamWriter` (which has no `.read()`) as the client->upstream pump
+  source — the first pump raised `AttributeError` the instant `L4_ALLOW`
+  fired, tearing the session down with `Broken pipe` for every
+  `proxychains4` tool inside the enclave. `client_reader` is now threaded
+  through `_connect_and_relay` into `_relay`, both directions pump cleanly,
+  and deterministic teardown closes BOTH ends. Regression test drives a real
+  loopback HTTP echo server through a real `ScopedSOCKS5Server` CONNECT
+  end-to-end and asserts an out-of-scope target is still refused
+  (`tests/test_scope_proxy.py`).
+- **Plane 1 in-scope HTTPS self-sabotage** (`rhodawk/proxy/addon.py`):
+  `server_connect` pins `server.address` to the verified IP while preserving
+  the original hostname as TLS SNI, but `_ctx_from_flow` then evaluated the
+  policy against `req.host` — the pinned IP — so every decrypted in-scope
+  HTTPS request died in Gate 0 with `403 SNI_HOST_MISMATCH:<sni>
+  host=<pinned-ip>`. The policy now resolves the logical target from
+  `req.pretty_host` (the Host/:authority header) when `req.host` is an IP
+  literal the client did not send itself. Genuine domain fronting
+  (`Host: != SNI`) and explicit raw-IP `Host:` smuggling still fail closed;
+  regression tests cover the allowed pinned-IP flow and both blocked
+  fronting shapes (`tests/test_scope_proxy.py`).
+
+### Fixed — P1 (operational integrity, no false greens)
+
+- **pipx installs could not start the proxy** (`rhodawk/proxy/addon.py`,
+  `rhodawk/proxy/supervisor.py`): `mitmdump` is resolved from the ACTIVE
+  interpreter's bin dir first (`Path(sys.executable).parent`), then `$PATH`;
+  a missing binary now fails closed at supervisor boot (before any socket
+  binds) with ONE actionable line and exit 1 — never a traceback, never a
+  half-open PEP.
+- **Unprivileged local-PEP plane ports** (`rhodawk/engine.py`):
+  `rhodawk proxy start` gains `--dns-port` / `--socks-port` (also honoring
+  `$RHODAWK_PROXY_DNS_PORT` / `$RHODAWK_PROXY_SOCKS_PORT`) so Plane 2/3 can
+  run on e.g. 5353 without root.
+- **Empty enclave/reconFTW runs no longer stamp `status: OK`**
+  (`rhodawk/tools/recon_fusion.py`): a fusion with 0 live HTTP hosts AND 0
+  unique URLs records an explicit `EMPTY_SURFACE` `tool_health` row and
+  degrades the truth document (`fuse()` degrades when candidates existed;
+  the reconFTW path degrades unconditionally). The host-PATH-only
+  `_missing_core_tools()` green-light no longer masks vacuous runs.
+- **Wildcard allow-pattern echo no longer quarantined as OOS**
+  (`rhodawk/tools/recon_fusion.py`): literal `*.example.com` lines echoed
+  into reconFTW outputs are ignored cleanly instead of being written to
+  `scope/rtw_dropped_oos.txt` as out-of-scope.
+- **`rhodawk report` gate rejections are honest** (`rhodawk/engine.py`):
+  a report-gate block (`NO_REPORTS` / unverified findings) no longer prints
+  `[+] Report written.` and exits 0 — it prints the gate rejection note
+  (clearly labeled as diagnostic, not a submission report) and exits 1; a
+  missing/empty report output also exits 1.
+- **`::ffff:127.0.0.1` classification is interpreter-independent**
+  (`rhodawk/proxy/dns_guard.py`): IPv4-mapped IPv6 candidates are classified
+  by their unwrapped IPv4 form, so `allow_loopback` / `allow_doc_ranges`
+  behave identically on Python 3.10–3.12.3 and 3.12.4+
+  (`test_loopback_relaxed_only_programmatically` no longer depends on the
+  interpreter's `IPv6Address` quirks).
+
+### Fixed — P2 (audit parity across both E2E reports)
+
+- `$RHODAWK_CONFIG_FILE` parity (`rhodawk/engine.py`): `load_config` /
+  `save_config` / `rhodawk setup` honor the override, matching
+  `brain.py`'s provider loader — both modules now agree on ONE config path.
+- Python-side scope blocks (exit 3) append a `SCOPE_BLOCK` row to
+  `$RHODAWK_HOME/hunt-memory/audit.jsonl` (`rhodawk/engine.py`), the same
+  trace shell-side blocks leave, across recon/hunt/agent pre-flight gates.
+- `scope_compiler.py` and `rhodawk scope-compile` print the upstream fetch
+  failure reason to STDERR before the non-zero exit — never a silent stop
+  after `[*] Compiling scope...`.
+- `install.sh --project` anchors to the invocation CWD (`INVOKED_CWD`
+  captured before `cd "$SCRIPT_DIR"`): `.claude` (and `.opencode`/`.pi`/
+  `.codex`/`.agents`) project installs land in the operator's project, not
+  the repo checkout.
+- `uninstall_tools.sh` gains `-h|--help` (exit 0) and rejects unknown flags
+  with usage on STDERR + exit 2 (mirroring `install_tools.sh`, whose unknown
+  flags already exit 2 — verified).
+- README MCP tool parity: **5 active-testing tools + `rhodawk_validate`
+  approval-gated** now matches `rhodawk mcp tools` metadata exactly (29
+  tools total).
+- `uninstall.sh --agent mcp --yes` `.bak` residue cleanup verified working
+  (fixed in v2.1.4 Bug #14; covered by its regression test).
+- `TestBug10AgentStartupFailure` is environment-resilient: a stub `ollama.py`
+  on `PYTHONPATH` (subprocess) and a `_OLLAMA_OK` monkeypatch (in-process)
+  force the package-missing state, so `pytest tests/ -q` passes with 0
+  failures whether or not `[agent]` (ollama) is installed in the active venv.
+
 ## [2.2.1] — 2026-12-02
 
 Highlights: **all 11 live-inspection defects (D1–D11) resolved with

@@ -769,11 +769,13 @@ only. See `docker/enclave/.env.example` and
 
 The bundled `rhodawk-mcp` server exposes the engine as **29 typed MCP tools**
 (`rhodawk mcp tools` prints the live catalog with scope / approval / active /
-read-only metadata). **6 tools are active** and require a scope source plus
-`approve=true` — `rhodawk_recon`, `rhodawk_hunt`, `rhodawk_hunt_class`,
-`rhodawk_research`, `rhodawk_validate` and the legacy-engine
-`rhodawk_run_rtw_capability`; without scope they return `SCOPE_REQUIRED`. The
-other 23 are read-only or state tools that never touch the target — including
+read-only metadata). **5 tools are active-testing** and require a scope source
+plus `approve=true` — `rhodawk_recon`, `rhodawk_hunt`, `rhodawk_hunt_class`,
+`rhodawk_research` and the legacy-engine `rhodawk_run_rtw_capability`; without
+scope they return `SCOPE_REQUIRED`. `rhodawk_validate` is additionally
+**approval-gated** (it also demands scope + `approve=true`) but only returns
+stored verification results — it never touches the target. The other 23 are
+read-only or state tools that never touch the target — including
 `rhodawk_compile_scope`, `rhodawk_scope_check`, `rhodawk_generate_report`,
 `rhodawk_attack_surface`, `rhodawk_list_findings`,
 `rhodawk_prioritized_surface` and `rhodawk_inspect_endpoint_slice`, which

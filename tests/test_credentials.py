@@ -565,7 +565,10 @@ class TestEngineWiring:
         monkeypatch.setattr(credentials.getpass, "getpass",
                             _answers({"H1_API_TOKEN": SECRET_TOKEN}))
         monkeypatch.setattr(credentials, "_http_request", lambda *a, **k: 200)
-        monkeypatch.setattr(engine, "CONFIG", vault_home / "config.json")
+        # v2.2.2: save_config honors $RHODAWK_CONFIG_FILE (engine/brain path
+        # parity) — point the override at the vault fixture path.
+        monkeypatch.setenv("RHODAWK_CONFIG_FILE",
+                           str(vault_home / "config.json"))
         monkeypatch.setattr(engine, "_import_brain",
                             lambda: (object, _FakeOllamaClient))
         monkeypatch.setattr(engine, "_print_banner", lambda: None)

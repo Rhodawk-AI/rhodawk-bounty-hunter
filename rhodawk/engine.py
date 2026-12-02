@@ -99,6 +99,7 @@ REPORTS  = DATA_HOME / "reports"
 # isolated RHODAWK_HOME runs still read/write ~/.rhodawk/config.json.
 CONFIG   = DATA_HOME / "config.json"
 
+
 # ── Colors ─────────────────────────────────────────────────────────────────────
 GREEN  = "\033[0;32m"
 CYAN   = "\033[0;36m"
@@ -122,14 +123,24 @@ def header(title: str):
     print(f"{BOLD}{'═' * width}{NC}\n")
 
 
+def _config_file_path() -> Path:
+    """v2.2.2 P2 parity: $RHODAWK_CONFIG_FILE overrides the config.json path
+    for BOTH engine.py reads/writes (load_config / save_config / `rhodawk
+    setup`) and brain.py's provider loader, which already honored it — the
+    two modules now always agree on ONE config path."""
+    env = os.environ.get("RHODAWK_CONFIG_FILE", "").strip()
+    return Path(env).expanduser() if env else CONFIG
+
+
 def load_config() -> dict:
-    if CONFIG.exists():
+    cfg_path = _config_file_path()
+    if cfg_path.exists():
         try:
-            return json.loads(CONFIG.read_text())
+            return json.loads(cfg_path.read_text())
         except json.JSONDecodeError as e:
-            warn(f"Corrupted config file {CONFIG}, using defaults: {e}")
+            warn(f"Corrupted config file {cfg_path}, using defaults: {e}")
         except OSError as e:
-            warn(f"Could not read config file {CONFIG}: {e}")
+            warn(f"Could not read config file {cfg_path}: {e}")
     return {}
 
 
@@ -138,15 +149,16 @@ def save_config(cfg: dict):
     # the process umask (often 0o644) and only chmod afterward, leaving a brief
     # world-readable window on a multi-user host. Create it 0o600 from the
     # start (and tighten the dir), then chmod in case it pre-existed.
-    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path = _config_file_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        os.chmod(CONFIG.parent, 0o700)
+        os.chmod(cfg_path.parent, 0o700)
     except OSError:
         pass
-    fd = os.open(str(CONFIG), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(str(cfg_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(json.dumps(cfg, indent=2))
-    os.chmod(CONFIG, 0o600)
+    os.chmod(cfg_path, 0o600)
 
 
 COMMAND_ALIASES = {
@@ -1109,6 +1121,30 @@ def _manifest_membership_block(manifest_path: str, target: str) -> str:
             f"{manifest_path}")
 
 
+def _audit_scope_block(target: str, reason: str,
+                       manifest_path: str = "") -> None:
+    """v2.2.2 P2: Python-side scope blocks (exit 3) now leave the SAME
+    $RHODAWK_HOME/hunt-memory/audit.jsonl trace shell-side blocks do, so
+    hunt_dashboard / doctor see engine-refused targets too. Best-effort:
+    auditing must never soften or delay the block itself."""
+    try:
+        from datetime import datetime, timezone
+        hm = DATA_HOME / "hunt-memory"
+        hm.mkdir(parents=True, exist_ok=True)
+        row = {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "event": "SCOPE_BLOCK",
+            "source": "engine",
+            "target": str(target)[:255],
+            "reason": str(reason)[:500],
+            "manifest": str(manifest_path or ""),
+        }
+        with open(hm / "audit.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+    except Exception:
+        pass  # the refusal already happened; audit is best-effort
+
+
 def cmd_recon(args):
     """Run recon pipeline then AI surface analysis."""
     from tools.target_normalize import recon_dirname
@@ -1154,6 +1190,7 @@ def cmd_recon(args):
     manifest_path, manifest_block = _resolve_scope_manifest_for(args, target)
     if manifest_block:
         err(f"SCOPE BLOCK: {manifest_block}")
+        _audit_scope_block(target, manifest_block, manifest_path or "")
         sys.exit(3)
 
     # v2.1.4 Bug #3: the resolved manifest (explicit flag, $RHODAWK_SCOPE_MANIFEST,
@@ -1167,6 +1204,7 @@ def cmd_recon(args):
         membership_block = _manifest_membership_block(manifest_path, target)
         if membership_block:
             err(f"SCOPE BLOCK: {membership_block}")
+            _audit_scope_block(target, membership_block, manifest_path)
             sys.exit(3)
 
     # v2.1.4 Bug #1: explicit scope authority (--scope-domain /
@@ -1279,6 +1317,7 @@ def cmd_hunt(args):
     manifest_path, manifest_block = _resolve_scope_manifest_for(args, target)
     if manifest_block:
         err(f"SCOPE BLOCK: {manifest_block}")
+        _audit_scope_block(target, manifest_block, manifest_path or "")
         sys.exit(3)
 
     no_scope_opt_out = getattr(args, "no_scope_check", False)
@@ -1295,6 +1334,7 @@ def cmd_hunt(args):
         membership_block = _manifest_membership_block(manifest_path, target)
         if membership_block:
             err(f"SCOPE BLOCK: {membership_block}")
+            _audit_scope_block(target, membership_block, manifest_path)
             sys.exit(3)
 
     # v2.1.4 Bug #4: enforce the vuln-scan scope/manifest requirement
@@ -1564,11 +1604,26 @@ def cmd_report(args):
         recon_dir = str(candidate)
 
     result = brain.write_report(findings_dir, recon_dir)
+    # v2.2.2 P1-3: a report-gate rejection (NO_REPORTS / unverified findings
+    # / missing evidence) used to be printed as a normal report and closed
+    # with "[+] Report written." + exit 0 — a false green. A gate note is a
+    # diagnostic, never a submission report: print it honestly and exit 1.
     if result:
+        gate_blocked = (result.startswith("NO_REPORTS")
+                        or "Report gate blocked" in result)
+        if gate_blocked:
+            err("Report generation BLOCKED by the report gate — no report "
+                "was written. Gate rejection note (diagnostic, NOT a "
+                "submission report):")
+            print(f"\n{result}")
+            sys.exit(1)
         print(f"\n{result}")
         ok("Report written.")
     else:
+        # No report was produced (AI disabled / provider unavailable): an
+        # honest exit 1, never a silent success.
         warn("No report output — ensure findings directory has data")
+        sys.exit(1)
 
 
 def cmd_chain(args):
@@ -2056,7 +2111,10 @@ def cmd_scope_compile(args):
     except SystemExit:
         raise
     except Exception as exc:  # noqa: BLE001 — surface a clean CLI error
-        err(f"scope compile failed: {exc}")
+        # v2.2.2 P2: the failure reason goes to STDERR (never silently lost
+        # after "[*] Compiling scope...") before the exit-2.
+        print(f"{RED}{BOLD}[-]{NC} scope compile failed: {exc}",
+              file=sys.stderr)
         sys.exit(2)
 
     # v2.0.1: an authenticated-REST -> keyless_public fallback must never be
@@ -2136,6 +2194,23 @@ def _parse_listen_spec(spec: str) -> "tuple[str, int]":
     return spec, 8080
 
 
+def _resolve_plane_port(cli_value, env_name: str, default: int) -> int:
+    """v2.2.2 P1-1: plane-port resolution for `rhodawk proxy start` —
+    explicit --dns-port/--socks-port flag first, then the RHODAWK_PROXY_*_PORT
+    env var (parity with supervisor.main / ProxyConfig.from_env), then the
+    built-in default (53 / 1080)."""
+    if cli_value:
+        return int(cli_value)
+    raw = (os.environ.get(env_name) or "").strip()
+    if not raw:
+        return int(default)
+    try:
+        return int(raw)
+    except ValueError:
+        err(f"invalid {env_name}={raw!r} — expected an integer port")
+        sys.exit(2)
+
+
 def _proxy_start(args):
     config_mod = _import_proxy_module("config")
     addon_mod = _import_proxy_module("addon")
@@ -2144,6 +2219,13 @@ def _proxy_start(args):
     # v2.2.0: --enable-dns / --enable-socks run the unified 3-Plane
     # supervisor (HTTP :8080 + Scoped DNS :53 + SOCKS5 :1080) instead of a
     # bare mitmdump. All three planes stay on the ONE audit ledger.
+    # v2.2.2 P1-1: --dns-port / --socks-port (and their RHODAWK_PROXY_*_PORT
+    # env vars) let unprivileged local-PEP runs enable Plane 2/3 on
+    # non-default ports (e.g. 5353) without PermissionError.
+    dns_port = _resolve_plane_port(getattr(args, "dns_port", 0),
+                                   "RHODAWK_PROXY_DNS_PORT", 53)
+    socks_port = _resolve_plane_port(getattr(args, "socks_port", 0),
+                                     "RHODAWK_PROXY_SOCKS_PORT", 1080)
     enable_dns = bool(getattr(args, "enable_dns", False))
     enable_socks = bool(getattr(args, "enable_socks", False))
     if enable_dns or enable_socks:
@@ -2152,7 +2234,8 @@ def _proxy_start(args):
             manifest_path=manifest,
             policy_path=args.policy or None,
             audit_log_path=args.audit_log or None,
-            listen_host=host, listen_port=port)
+            listen_host=host, listen_port=port,
+            dns_listen_port=dns_port, socks_listen_port=socks_port)
         supervisor = supervisor_mod.Supervisor(
             config, enable_dns=enable_dns, enable_socks=enable_socks)
         try:
@@ -2165,7 +2248,8 @@ def _proxy_start(args):
         manifest_path=manifest,
         policy_path=args.policy or None,
         audit_log_path=args.audit_log or None,
-        listen_host=host, listen_port=port)
+        listen_host=host, listen_port=port,
+        dns_listen_port=dns_port, socks_listen_port=socks_port)
     try:
         addon_mod.run_local_proxy(config)
     except RuntimeError as exc:                    # mitmproxy not installed
@@ -2380,6 +2464,7 @@ def _run_reconftw_in_sandbox(args, target: str, phase: str) -> None:
     manifest_path, manifest_block = _resolve_scope_manifest_for(args, target)
     if manifest_block:
         err(f"SCOPE BLOCK: {manifest_block}")
+        _audit_scope_block(target, manifest_block, manifest_path or "")
         sys.exit(3)
     try:
         enclave_mod = _import_proxy_module("enclave")
@@ -2477,6 +2562,7 @@ def _run_pipeline_in_sandbox(args, target: str, phase: str) -> None:
     manifest_path, manifest_block = _resolve_scope_manifest_for(args, target)
     if manifest_block:
         err(f"SCOPE BLOCK: {manifest_block}")
+        _audit_scope_block(target, manifest_block, manifest_path or "")
         sys.exit(3)
     try:
         enclave_mod = _import_proxy_module("enclave")
@@ -2811,6 +2897,17 @@ def main():
                                help="Also run Plane 3 (Scoped SOCKS5 "
                                     "forwarder on :1080) under the 3-plane "
                                     "supervisor")
+    # v2.2.2 P1-1: unprivileged local-PEP runs can move Plane 2/3 to
+    # non-default ports (e.g. 5353) instead of privileged 53/1080.
+    p_proxy_start.add_argument("--dns-port", dest="dns_port", type=int,
+                               default=0,
+                               help="Plane 2 port with --enable-dns (default "
+                                    "$RHODAWK_PROXY_DNS_PORT or 53)")
+    p_proxy_start.add_argument("--socks-port", dest="socks_port", type=int,
+                               default=0,
+                               help="Plane 3 port with --enable-socks "
+                                    "(default $RHODAWK_PROXY_SOCKS_PORT "
+                                    "or 1080)")
 
     p_proxy_up = proxy_sub.add_parser(
         "up", help="Bring up the Docker enclave (scope-proxy + rhodawk-runner "

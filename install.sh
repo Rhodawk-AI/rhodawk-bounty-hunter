@@ -22,6 +22,12 @@ DONE_BANNER=0
 # directory. Without this, running `~/tools/rhodawk-bounty-hunter/install.sh`
 # from an unrelated cwd silently copies nothing.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# v2.2.2 P2 (--project CWD anchor): remember WHERE the operator invoked the
+# installer BEFORE cd'ing away. --project installs must anchor to the
+# project the operator is IN ($INVOKED_CWD/.claude, .opencode, ...), never
+# to the repo checkout; when invoked from inside the repo, $INVOKED_CWD
+# already equals $SCRIPT_DIR, which is the documented fallback.
+INVOKED_CWD="$PWD"
 cd "$SCRIPT_DIR"
 
 # ── v2.0.0 data-directory migration: pre-2.0 home -> ~/.rhodawk ──────────
@@ -375,7 +381,9 @@ PYGUARD
 install_claude() {
     local root
     if [ "$SCOPE" = "project" ]; then
-        root=".claude"
+        # v2.2.2 P2: anchor --project installs to the invocation CWD (the
+        # operator's project), not the repo checkout (cd "$SCRIPT_DIR").
+        root="$INVOKED_CWD/.claude"
     else
         root="$HOME/.claude"
     fi
@@ -458,7 +466,7 @@ install_claude() {
 install_opencode() {
     local root
     if [ "$SCOPE" = "project" ]; then
-        root=".opencode"
+        root="$INVOKED_CWD/.opencode"
     else
         root="${OPENCODE_CONFIG_DIR:-$HOME/.config/opencode}"
     fi
@@ -480,7 +488,7 @@ install_opencode() {
 install_pi() {
     local root
     if [ "$SCOPE" = "project" ]; then
-        root=".pi"
+        root="$INVOKED_CWD/.pi"
     else
         root="$HOME/.pi/agent"
     fi
@@ -501,7 +509,7 @@ install_pi() {
 install_codex() {
     local root
     if [ "$SCOPE" = "project" ]; then
-        root=".codex"
+        root="$INVOKED_CWD/.codex"
     else
         root="${CODEX_HOME:-$HOME/.codex}"
     fi
@@ -515,7 +523,7 @@ install_codex() {
 install_agents() {
     local root
     if [ "$SCOPE" = "project" ]; then
-        root=".agents"
+        root="$INVOKED_CWD/.agents"
     else
         root="$HOME/.agents"
     fi
@@ -529,7 +537,7 @@ install_agents() {
 install_antigravity() {
     local root
     if [ "$SCOPE" = "project" ]; then
-        root=".agents"
+        root="$INVOKED_CWD/.agents"
     else
         root="${ANTIGRAVITY_CONFIG_DIR:-$HOME/.gemini/config}"
     fi

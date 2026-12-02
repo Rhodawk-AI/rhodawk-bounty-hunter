@@ -163,7 +163,13 @@ class ScopedSOCKS5Server:
                 self.stats["bad_request"] += 1
                 await self._reply(writer, REP_GENERAL_FAILURE, ATYP_IPV4)
                 return
-            await self._connect_and_relay(writer, host, port, client_addr)
+            # P0-1 (v2.2.2): thread the client's StreamReader through to the
+            # relay — the StreamWriter passed here before has NO .read(), so
+            # the client->upstream pump raised AttributeError the instant
+            # L4_ALLOW fired and every allowed session died with a broken
+            # pipe before a single payload byte was forwarded.
+            await self._connect_and_relay(reader, writer, host, port,
+                                          client_addr)
         except (asyncio.TimeoutError, asyncio.IncompleteReadError,
                 ConnectionError, OSError):
             try:
@@ -237,7 +243,8 @@ class ScopedSOCKS5Server:
 
     # ── the policy gate + relay ──────────────────────────────────────────
 
-    async def _connect_and_relay(self, writer, host: str, port: int,
+    async def _connect_and_relay(self, client_reader, client_writer,
+                                 host: str, port: int,
                                  client_addr: str) -> None:
         decision = self.engine.evaluate_l4_connect(host, port,
                                                    client_ip=client_addr)
@@ -246,7 +253,7 @@ class ScopedSOCKS5Server:
             self._audit_event("BLOCK", decision.reason, "L4_BLOCK",
                               host, port, decision.pinned_ip, client_addr,
                               extra=dict(decision.extra or {}))
-            await self._reply(writer, REP_NOT_ALLOWED, ATYP_IPV4)
+            await self._reply(client_writer, REP_NOT_ALLOWED, ATYP_IPV4)
             return
         self.stats["allowed"] += 1
         self._audit_event("ALLOW", decision.reason, "L4_ALLOW",
@@ -266,15 +273,16 @@ class ScopedSOCKS5Server:
                               "L4_CONNECT_FAILED", host, port,
                               target_ip, client_addr)
             try:
-                await self._reply(writer, REP_NET_UNREACH, ATYP_IPV4)
+                await self._reply(client_writer, REP_NET_UNREACH, ATYP_IPV4)
             except Exception:
                 pass
             return
-        await self._reply(writer, REP_GRANTED, ATYP_IPV4)
-        await self._relay(writer, upstream_reader, upstream_writer)
+        await self._reply(client_writer, REP_GRANTED, ATYP_IPV4)
+        await self._relay(client_reader, client_writer,
+                          upstream_reader, upstream_writer)
 
-    async def _relay(self, client_writer, upstream_reader,
-                     upstream_writer) -> None:
+    async def _relay(self, client_reader, client_writer,
+                     upstream_reader, upstream_writer) -> None:
         """Bidirectional relay until EOF/timeout. Deterministic teardown:
         whichever direction finishes first closes both sockets."""
         async def _pump(src, dst):
@@ -288,9 +296,7 @@ class ScopedSOCKS5Server:
             except (ConnectionError, OSError, asyncio.TimeoutError):
                 return
 
-        client_r = client_writer
-        up_w = upstream_writer
-        t1 = asyncio.ensure_future(_pump(client_r, up_w))
+        t1 = asyncio.ensure_future(_pump(client_reader, upstream_writer))
         t2 = asyncio.ensure_future(_pump(upstream_reader, client_writer))
         try:
             await asyncio.wait({t1, t2},
@@ -299,7 +305,14 @@ class ScopedSOCKS5Server:
         finally:
             for task in (t1, t2):
                 task.cancel()
-            try:
-                up_w.close()
-            except Exception:
-                pass
+            # P0-1 (v2.2.2): deterministic teardown closes BOTH ends — the
+            # client socket was previously left open on this path, and the
+            # pump sources were never the real client StreamReader.
+            for w in (client_writer, upstream_writer):
+                try:
+                    w.close()
+                except Exception:
+                    pass
+            await asyncio.gather(
+                *(w.wait_closed() for w in (client_writer, upstream_writer)),
+                return_exceptions=True)

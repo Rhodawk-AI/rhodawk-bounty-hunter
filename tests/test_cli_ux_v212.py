@@ -69,6 +69,10 @@ def _run_engine(args, home: Path, extra_env: dict | None = None,
     env["HOME"] = str(home)
     env["RHODAWK_HOME"] = str(home / ".rhodawk")
     env.pop("RHODAWK_ENCLAVE_DIR", None)
+    # v2.2.2: engine.py honors $RHODAWK_CONFIG_FILE (parity with brain.py) —
+    # clear the conftest-wide override so these tests exercise the
+    # documented default path ($RHODAWK_HOME/config.json) they seed.
+    env.pop("RHODAWK_CONFIG_FILE", None)
     env.update(extra_env or {})
     return subprocess.run(
         [sys.executable, str(ENGINE_PY), *args],
@@ -348,12 +352,12 @@ class TestVersionMetadata:
 
     def test_all_release_files_carry_214(self):
         import rhodawk
-        assert rhodawk.__version__ == "2.2.1"
+        assert rhodawk.__version__ == "2.2.2"
         pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        assert 'version = "2.2.1"' in pyproject
+        assert 'version = "2.2.2"' in pyproject
         npm = json.loads(
             (REPO_ROOT / "npm" / "package.json").read_text(encoding="utf-8"))
-        assert npm["version"] == "2.2.1"
+        assert npm["version"] == "2.2.2"
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json")
                             .read_text(encoding="utf-8"))
-        assert plugin["version"] == "2.2.1"
+        assert plugin["version"] == "2.2.2"

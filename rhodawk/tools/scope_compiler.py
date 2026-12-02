@@ -1155,6 +1155,12 @@ def main(argv: list[str] | None = None) -> int:
             h1scope_csv=args.h1scope_csv, huntdeck_db=args.huntdeck_db,
             bbscope_cache=args.bbscope_cache)
     except (ScopeCompilerError, ValueError) as exc:
+        # v2.2.2 P2: an upstream platform fetch failure (offline host, HTTP
+        # 5xx, rate limit) must never fail silently after "[*] Compiling
+        # scope..." — the human-readable reason goes to STDERR before the
+        # non-zero exit; the machine-readable JSON stays on stdout for
+        # existing consumers.
+        print(f"scope compile failed: {exc}", file=sys.stderr)
         print(json.dumps({"error": str(exc)}))
         return 1
     print(json.dumps(summary, indent=2, sort_keys=True))
