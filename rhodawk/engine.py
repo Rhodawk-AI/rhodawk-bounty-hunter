@@ -872,12 +872,14 @@ def _add_scope_args(parser) -> None:
     enforces them fail-closed: reconFTW delegation never runs without explicit
     scope patterns or --no-scope-check."""
     parser.add_argument("--scope-domain", action="append", default=[],
-                        help="In-scope pattern for reconFTW gap-fill (repeat or comma-separate). "
-                             "Without it, gap-fill delegation fails closed.")
+                        help="In-scope pattern (repeat or comma-separate). The explicit "
+                             "scope authority for recon/hunt when no compiled manifest "
+                             "exists; delegated reconFTW phases fail closed without a "
+                             "scope authority.")
     parser.add_argument("--scope-exclude", action="append", default=[],
-                        help="Out-of-scope pattern for reconFTW gap-fill (repeat or comma-separate).")
+                        help="Out-of-scope pattern (repeat or comma-separate).")
     parser.add_argument("--no-scope-check", action="store_true",
-                        help="Opt out of the gap-fill scope gate (local demo testing only).")
+                        help="Opt out of the scope gate (local demo testing only).")
     parser.add_argument("--scope-manifest", dest="scope_manifest", default="",
                         help="Path to a compiled_scope.json manifest (v2.0.7): the "
                              "explicit scope authority, forwarded to recon_engine.sh "
@@ -1131,6 +1133,12 @@ def cmd_recon(args):
     # passed via a scope flag or manifest.
     _metadata_target_preflight(args, target)
 
+    # D4 (v2.2.1) fail-closed: an explicit --engine reconftw WITHOUT the
+    # enclave used to be silently ignored (native pipeline ran, exit 0).
+    # The operator asked for the contained engine — refusing beats running
+    # something they did not ask for.
+    _reconftw_requires_sandbox(args)
+
     # v2.1.0 enclave: --sandbox / $RHODAWK_SANDBOX=1 runs the whole pipeline
     # inside the air-gapped Docker enclave (fail-closed manifest resolution
     # BEFORE Docker is ever touched). --proxy stamps the transport vars onto
@@ -1255,6 +1263,10 @@ def cmd_hunt(args):
     # spawn (0 packets, 0 tools) — even on the local-target path and even when
     # passed via --scope-domain 169.254.169.254.
     _metadata_target_preflight(args, target)
+
+    # D4 (v2.2.1) fail-closed (same contract as cmd_recon): explicit
+    # --engine reconftw without the enclave aborts with exit 2, 0 packets.
+    _reconftw_requires_sandbox(args)
 
     # v2.1.0 enclave: --sandbox / $RHODAWK_SANDBOX=1 (same contract as recon).
     if _sandbox_requested(args):
@@ -1434,6 +1446,34 @@ def cmd_hunt(args):
             ephemeral_scope_dir.cleanup()
 
 
+def _persist_validate_verdict(decision: str, explanation: str, finding: str,
+                              enabled: bool = True,
+                              allow_unverified: bool = False) -> None:
+    """D8 (v2.2.1): append every STANDALONE validate/triage verdict to
+    $RHODAWK_HOME/findings/validate_history.jsonl — one JSON object per
+    line — so the "parsed and persisted in code" claim is 100% true for
+    standalone CLI runs (hunt auto-triage already persists its own
+    worksheet in brain/gate_workings.md). Never raises: a broken
+    persistence layer must not crash the validation gate itself."""
+    from datetime import datetime, timezone  # noqa: PLC0415
+    try:
+        entry = {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "decision": decision,
+            "finding_excerpt": (finding or "")[:200],
+            "explanation_excerpt": (explanation or "")[:400],
+            "llm_enabled": bool(enabled),
+            "allow_unverified": bool(allow_unverified),
+            "source": "cli",
+        }
+        FINDINGS.mkdir(parents=True, exist_ok=True)
+        with open(FINDINGS / "validate_history.jsonl", "a",
+                  encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def cmd_validate(args):
     """Run 7-Question Gate on a finding description."""
     finding = getattr(args, "finding", "") or ""
@@ -1457,6 +1497,15 @@ def cmd_validate(args):
             line for line in explanation.splitlines()
             if not line.strip().startswith("DECISION:")
         ).strip()
+
+    # D8 (v2.2.1): persist the standalone verdict BEFORE any exit path —
+    # including the offline UNKNOWN fail-closed exit below — so the README
+    # claim ("parsed and persisted in code") holds for standalone
+    # `rhodawk validate` / `triage` runs, not only hunt auto-triage.
+    _persist_validate_verdict(
+        decision, explanation, finding,
+        enabled=getattr(brain, "enabled", True),
+        allow_unverified=getattr(args, "allow_unverified", False))
 
     # v2.1.4 Bug #8: an unverified finding must never exit 0. Offline (no LLM
     # provider) triage returns UNKNOWN, and the old exit 0 let unverified
@@ -1722,7 +1771,7 @@ def cmd_doctor(args):
     rtw = check_rtw_repo()
     if not Path(rtw["rtw_home"]).is_dir():
         record("WARN", "reconFTW checkout",
-               f"not found at {rtw['rtw_home']} (RTW_HOME) — 7 delegated capabilities disabled (native recon unaffected)",
+               f"not found at {rtw['rtw_home']} (RTW_HOME) — delegated reconFTW capabilities disabled (native recon unaffected)",
                "bash install.sh   # repo checkout — clones reconFTW + persists rtw_home")
     elif not rtw["executable"]:
         record("WARN", "reconFTW checkout", f"{rtw['script']} is not executable — delegation disabled (native recon unaffected)",
@@ -1765,7 +1814,7 @@ def cmd_doctor(args):
             record("WARN", "reconFTW capabilities",
                    f"{_rtw_ready}/{_rtw_total} ready — delegated phases "
                    "silently skip (RTW_MISSING_DEPS)",
-                   "bash install_tools.sh --rtw-deps   # repo checkout")
+                   "bash install_tools.sh --rtw-deps   # repo checkout — install delegated-capability backing binaries")
     except Exception as _rtw_exc:  # noqa: BLE001 — diagnostic only, never fails doctor
         record("WARN", "reconFTW capabilities",
                f"readiness unknown: {_rtw_exc}",
@@ -2244,6 +2293,25 @@ def _sandbox_requested(args) -> bool:
     if getattr(args, "sandbox", False):
         return True
     return str(get_env("RHODAWK_SANDBOX") or "").strip() == "1"
+
+
+def _reconftw_requires_sandbox(args) -> None:
+    """D4 (v2.2.1) fail-closed gate for cmd_recon / cmd_hunt: an EXPLICIT
+    --engine reconftw outside the air-gapped enclave used to be silently
+    ignored (the native pipeline ran and exited 0 — the opposite of what
+    the operator asked for). Refuse instead: exit 2, 0 packets, before any
+    scope resolution or spawn. --fast/--engine native and the auto default
+    are unaffected; $RHODAWK_SANDBOX=1 satisfies the enclave requirement."""
+    if (getattr(args, "engine", "") or "").strip().lower() != "reconftw":
+        return
+    if _sandbox_requested(args):
+        return
+    # Explicit stderr (not err()'s stdout print): D4 requires the remediation
+    # line on stderr so piped/CI invocations surface it.
+    print(f"{RED}{BOLD}[-]{NC} --engine reconftw requires --sandbox "
+          "(air-gapped 3-plane enclave); pass --sandbox or use "
+          "--fast / --engine native", file=sys.stderr)
+    sys.exit(2)
 
 
 def _proxy_url_from_args(args) -> str:

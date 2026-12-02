@@ -23,8 +23,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
+import socket
+import ssl
 import sys
 import urllib.error
 import urllib.request
@@ -35,7 +38,7 @@ from urllib.parse import urlparse, urlunparse
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
-from tools.safe_http import safe_urlopen  # noqa: E402
+from tools.safe_http import initial_host_blocked, safe_urlopen  # noqa: E402
 
 USER_AGENT = "rhodawk-bounty-hunter/crlf_scanner"
 CANARY = "crlftest"
@@ -110,19 +113,89 @@ def _inject_into_path(url: str, payload: str) -> str:
     return urlunparse((p.scheme, p.netloc, new_path, p.params, p.query, ""))
 
 
+def _raw_request(url: str, extra_headers: dict[str, str] | None,
+                 timeout: int) -> dict[str, str]:
+    """Raw TCP/TLS HTTP/1.1 GET for URLs carrying CR/LF control characters.
+
+    http.client refuses control characters in the request line
+    (InvalidURL on py3.12+, ValueError on older interpreters) — that is the
+    library protecting its own framing, NOT the target. A CRLF-injection
+    probe whose whole point is a raw CR/LF in the request line must
+    therefore bypass urllib and go out over a plain socket. Never raises:
+    any failure yields {} so scan() keeps running. The SSRF hop-0 gate
+    (initial_host_blocked) is applied BEFORE any socket is opened."""
+    try:
+        if initial_host_blocked(url):
+            return {}
+        p = urlparse(url)
+        host = p.hostname
+        if not host or p.scheme not in ("http", "https"):
+            return {}
+        port = p.port or (443 if p.scheme == "https" else 80)
+        path = p.path or "/"
+        if p.query:
+            path += "?" + p.query
+        headers = {"Host": p.netloc, "User-Agent": USER_AGENT,
+                   "Connection": "close"}
+        if extra_headers:
+            headers.update(extra_headers)
+        req = (f"GET {path} HTTP/1.1\r\n"
+               + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+               + "\r\n")
+        conn = socket.create_connection((host, port), timeout=timeout)
+        try:
+            if p.scheme == "https":
+                conn = ssl.create_default_context().wrap_socket(
+                    conn, server_hostname=host)
+            conn.sendall(req.encode("latin-1", "replace"))
+            chunks = []
+            while True:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if sum(len(c) for c in chunks) > 1_000_000:  # 1 MB cap
+                    break
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        head = b"".join(chunks).decode("latin-1", "replace").split(
+            "\r\n\r\n", 1)[0]
+        out: dict[str, str] = {}
+        for line in head.split("\r\n")[1:]:
+            if ":" not in line:
+                continue
+            k, _, v = line.partition(":")
+            k, v = k.strip(), v.strip()
+            out[k] = f"{out[k]}, {v}" if k in out else v  # keep dup headers
+        return out
+    except (OSError, ValueError, http.client.HTTPException):
+        return {}
+
+
 def _send(url: str, extra_headers: dict[str, str] | None, timeout: int) -> dict[str, str]:
     headers = {"User-Agent": USER_AGENT}
     if extra_headers:
         headers.update(extra_headers)
+    # D3 (v2.2.1): a URL with raw CR/LF must go out over a raw socket —
+    # http.client raises InvalidURL on py3.12+ (and ValueError before),
+    # which used to crash scan() because InvalidURL inherits from
+    # HTTPException, not ValueError, so the except-clause below missed it.
+    if "\r" in url or "\n" in url:
+        return _raw_request(url, extra_headers, timeout)
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
         with safe_urlopen(req, timeout=timeout) as resp:
             return dict(resp.headers.items())
     except urllib.error.HTTPError as e:
         return dict(e.headers.items()) if e.headers else {}
-    except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError):
-        # ValueError: urllib refuses raw \r\n in URL — that's the lib protecting
-        # us; the encoded variants still go out.
+    except (urllib.error.URLError, http.client.HTTPException,
+            TimeoutError, ConnectionError, ValueError):
+        # http.client.HTTPException: InvalidURL ("URL can't contain control
+        # characters"), BadStatusLine, RemoteDisconnected — library-level
+        # failures mean "no usable response", not a crash.
         return {}
 
 

@@ -342,7 +342,8 @@ class TestFuse:
         assert truth["unattributed_ports"] == []
         assert delta["has_previous_run"] is False
 
-    def test_tool_health_from_manifest(self, recon_dir, isolated_home):
+    def test_tool_health_from_manifest(self, recon_dir, isolated_home,
+                                       monkeypatch):
         manifest_dir = isolated_home / "recon" / "t.example.com"
         manifest_dir.mkdir(parents=True)
         (manifest_dir / "rtw_manifest.json").write_text(json.dumps({
@@ -353,6 +354,9 @@ class TestFuse:
                  "net_new_count": 0,
                  "reason": "function completed, no net-new output lines"},
             ]}))
+        # isolate from the host: D5 appends MISSING_TOOL rows for core
+        # binaries absent from PATH (CI runners have none of them)
+        monkeypatch.setattr(rf, "_missing_core_tools", lambda: [])
         truth, _ = rf.fuse(recon_dir, "t.example.com")
         assert truth["tool_health"] == [{
             "capability_id": "CAP_CDN_ISOLATE", "rtw_function": "cdnprovider",
@@ -577,7 +581,9 @@ class TestInputIntegrity:
         assert truth["status"] == rf.STATUS_DEGRADED
 
     def test_empty_and_missing_inputs_are_not_degraded(self, recon_dir,
-                                                       isolated_home):
+                                                       isolated_home,
+                                                       monkeypatch):
+        monkeypatch.setattr(rf, "_missing_core_tools", lambda: [])
         (recon_dir / "urls" / "all.txt").write_text("")
         (recon_dir / "ports" / "nmap_greppable.txt").unlink()
         rf.main(["fuse", "--recon-dir", str(recon_dir),
@@ -587,7 +593,9 @@ class TestInputIntegrity:
         assert truth["input_integrity"]["ports/nmap_greppable.txt"] == "missing"
         assert truth["status"] == rf.STATUS_OK
 
-    def test_clean_inputs_report_ok(self, recon_dir, isolated_home):
+    def test_clean_inputs_report_ok(self, recon_dir, isolated_home,
+                                    monkeypatch):
+        monkeypatch.setattr(rf, "_missing_core_tools", lambda: [])
         rf.main(["fuse", "--recon-dir", str(recon_dir),
                  "--target", "t.example.com"])
         truth = json.loads((recon_dir / "recon_truth.json").read_text())

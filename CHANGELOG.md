@@ -3,6 +3,109 @@
 All notable changes to RhodawkAI Bounty Hunter are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [2.2.1] — 2026-12-02
+
+Highlights: **all 11 live-inspection defects (D1–D11) resolved with
+regression tests, and a redesigned README published** with verified
+claims only (the stale `mcp>=1.28,<2` pin and unverifiable "80/80" /
+"80-tool" counts are gone; both SVG embeds point at assets that exist in
+the repo). Zero scope-gate, proxy-gate or wheel-cleanliness weakening:
+every gate is intact or strictly tighter.
+
+### Fixed — audit defects
+
+- **D1 (High) — `rhodawk-agent` `run_recon` TypeError** (`rhodawk/tools/hunt.py`):
+  the ReAct dispatcher passes `max_urls=` to `run_recon`, which did not
+  accept it — every agent recon call crashed with `TypeError: run_recon()
+  got an unexpected keyword argument 'max_urls'`. `run_recon` now accepts
+  `max_urls: int | None = None` and forwards the cap to the recon engine
+  child as `RHODAWK_MAX_URLS` (never argv). Regression test dispatches
+  `run_recon` through the REAL production signature (no `**kwargs` stub)
+  plus a signature-parity assertion (`tests/test_agent_recon_dispatch.py`).
+- **D2 (Medium) — `[agent]` optional extra declared** (`pyproject.toml`):
+  `agent = ["ollama>=0.4"]` (0.4 is the first release with the
+  `Client(host=...)` / `client.list().models` API agent.py uses). Core
+  dependencies stay minimal (requests + mcp) — ollama is NOT a core dep.
+  The missing-ollama hints in `rhodawk/agent.py` now point at
+  `pipx install 'rhodawk-bounty-hunter[agent]'` or `pip install ollama`.
+- **D3 (Medium) — CRLF scanner Python 3.12 crash** (`rhodawk/tools/crlf_scanner.py`):
+  `_send()` crashed with `http.client.InvalidURL` on Python 3.12 because
+  `InvalidURL` inherits from `HTTPException`, not `ValueError`, so the
+  old except-clause missed it — and the raw CRLF payload never reached the
+  wire at all. Control-character URLs now dispatch through a raw TCP/TLS
+  HTTP/1.1 socket path (SSRF hop-0 gate still applied pre-socket), and
+  `http.client.HTTPException` is caught cleanly. End-to-end regression
+  test scans a local loopback reflector server, proving both the encoded
+  and raw CRLF probes execute and detect (`tests/test_crlf_scanner_live.py`).
+- **D4 (Medium) — `--engine reconftw` without `--sandbox` fails closed**
+  (`rhodawk/engine.py`): an explicit `--engine reconftw` outside the
+  enclave used to be silently ignored (native pipeline ran, exit 0).
+  `cmd_recon` and `cmd_hunt` now abort BEFORE any scope resolution or
+  spawn with exit 2 and a clear stderr remediation line (`--engine
+  reconftw requires --sandbox (air-gapped 3-plane enclave); pass
+  --sandbox or use --fast / --engine native`); `$RHODAWK_SANDBOX=1`
+  satisfies the gate. Regression tests for recon + hunt + both sandbox
+  satisfactions + neutral engines (`tests/test_engine_reconftw_gate.py`).
+- **D5 (Medium) — false-green recon truth** (`rhodawk/tools/recon_fusion.py`):
+  a run without the core recon binaries (subfinder/httpx/nmap) used to
+  write `recon_truth.json` with status `OK`, 0 hosts and empty
+  tool_health. Missing CORE binaries are now recorded as `MISSING_TOOL`
+  tool_health rows, the truth degrades to `DEGRADED`, and `fuse()` prints
+  an actionable stderr warning (`./install_tools.sh`). Regression tests +
+  3 existing fusion tests isolated from the host environment
+  (`tests/test_recon_truth_missing_tools.py`).
+- **D6 (Low) — contradictory `--scope-domain` warning suppressed**
+  (`rhodawk/tools/recon_engine.sh`): when the manifest itself was compiled
+  FROM the same CLI flags (`auth_mode == "cli_flags"`), the engine no
+  longer warns that the patterns are "IGNORED (manifest wins)" — the
+  manifest IS those patterns. The warning stays for genuine conflicts
+  (platform-compiled manifest + CLI patterns).
+  (`tests/test_recon_engine_d6.py`.)
+- **D7 (Low) — stale v2.1.x strings removed**: `rhodawk doctor` no longer
+  hardcodes "7 delegated capabilities" (the count is dynamic) and the
+  `--rtw-deps` remediation comment states its real purpose; `install.sh
+  --help` shows `rhodawk --help`; the recon/hunt `--scope-domain` /
+  `--scope-exclude` / `--no-scope-check` help text no longer claims the
+  flags are reconFTW gap-fill-only.
+- **D8 (Low) — standalone validate verdicts persisted**
+  (`rhodawk/engine.py`): every standalone `rhodawk validate` / `triage`
+  verdict (PASS/DOWNGRADE/DROP and offline UNKNOWN, before the fail-closed
+  exit) is appended to `$RHODAWK_HOME/findings/validate_history.jsonl` —
+  the README's "parsed and persisted in code" claim is now 100% true for
+  standalone CLI runs, not only hunt auto-triage. Persistence is
+  never-fatal. Mocked-LLM regression test covers PASS, offline UNKNOWN
+  and the triage alias (`tests/test_validate_persistence.py`).
+- **D9 (Low) — IPv4-mapped IPv6 unwrapped before classification**
+  (`rhodawk/tools/safe_http.py`): the shared SSRF blocklist now unwraps
+  `ip.ipv4_mapped` BEFORE checking `.is_private` / `.is_loopback` /
+  `.is_link_local`, so `::ffff:127.0.0.1` / `::ffff:169.254.169.254` /
+  `::ffff:10.0.0.1` classify deterministically across Python 3.10–3.12.3
+  (3.12.3 changed `IPv6Address` flag semantics for some mapped ranges).
+  `dns_guard.classify_ip_safety` already inspected both forms — mapped
+  public addresses stay allowed (no over-block).
+- **D10 (Info) — Gate 1 chaos mutation blind spot closed**
+  (`rhodawk/proxy/chaos_egress_test.py`): the excluded wildcard hosts
+  (`excluded.inscope.example` / `secret.inscope.example`) now resolve
+  CLEANLY in the fixture (RFC 5737 IPs inside the ALLOW CIDR), so Gate 1
+  (`EXPLICIT_SCOPE_EXCLUSION`) is the ONLY gate blocking vectors 1-2 —
+  mutating Gate 1 leaks them instead of being masked by the DNS gate.
+  `expect_reason` pins the block reason (a shadowed block counts as a
+  leak); the table stays EXACTLY 120/120.
+- **D11 (Info) — port 8080 collision documented** in the README
+  (`Safe First Run`): `demo/app.py` and `rhodawk proxy start` both default
+  to port 8080 — start the proxy with `--listen 127.0.0.1:18080` when
+  testing both locally.
+
+### Changed — README
+
+- Redesigned `README.md`: verified `mcp>=2.2.0` install pins (matching
+  `pyproject.toml` / `install.sh`), no unverifiable tool-count claims
+  ("full reconFTW" instead of "80/80"), accurate `--engine auto` semantics
+  (reconftw only when `--sandbox` is set), the new `[agent]` extra
+  documented in Option A / Install Matrix / Workflow 4, the port-8080
+  note, and `$RHODAWK_HOME/.env` used consistently in AI Providers and
+  Security Architecture.
+
 ## [2.2.0] — 2026-12-01
 
 Highlights: **the air-gapped enclave grows from 1 Plane to 3 Planes

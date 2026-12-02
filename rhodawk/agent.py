@@ -1604,7 +1604,9 @@ class ReActAgent:
         self._race_models: list[str] = []
 
         if not _OLLAMA_OK:
-            raise RuntimeError("Ollama Python package not installed: pip install ollama")
+            raise RuntimeError("Ollama Python package not installed: "
+                               "pipx install 'rhodawk-bounty-hunter[agent]' "
+                               "or pip install ollama")
 
         self.client = _ollama_lib.Client(host=OLLAMA_HOST)
         requested_model = model or os.environ.get("BRAIN_MODEL") or None
@@ -2185,14 +2187,16 @@ def _agent_preflight_backend(args) -> None:
             sys.exit(1)
         if not _OLLAMA_OK:
             print(f"{RED}[Agent] The LangGraph backend still needs the ollama package.{NC}")
-            print(f"{YELLOW}[Agent] Fix: pip install ollama{NC}")
+            print(f"{YELLOW}[Agent] Fix: pipx install 'rhodawk-bounty-hunter[agent]'"
+                  f"   # or: pip install ollama{NC}")
             sys.exit(1)
         _probe_ollama_server()
         return
     if not _OLLAMA_OK:
         print(f"{RED}[Agent] Ollama Python package not installed — the ReAct "
               f"agent cannot start (no traceback, fail-closed).{NC}")
-        print(f"{YELLOW}[Agent] Fix: pip install ollama   # or: pip install "
+        print(f"{YELLOW}[Agent] Fix: pipx install 'rhodawk-bounty-hunter[agent]'"
+              f"   # or: pip install ollama   # or: pip install "
               f"langgraph langchain-ollama, then run with --langgraph{NC}")
         sys.exit(1)
     _probe_ollama_server()
@@ -2273,7 +2277,8 @@ Scope (required before any tool that sends traffic will run):
 
     if args.list_models:
         if not _OLLAMA_OK:
-            print("Ollama not installed: pip install ollama")
+            print("Ollama not installed: pipx install "
+                  "'rhodawk-bounty-hunter[agent]' or pip install ollama")
             return
         client = _ollama_lib.Client(host=OLLAMA_HOST)
         try:

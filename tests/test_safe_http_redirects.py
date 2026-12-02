@@ -35,6 +35,24 @@ class TestIsBlockedRedirectTarget:
         assert _is_blocked_redirect_target("example.com") is False
         assert _is_blocked_redirect_target("8.8.8.8") is False
 
+    def test_blocks_ipv4_mapped_variants_deterministically(self):
+        """D9 (v2.2.1): ::ffff:a.b.c.d must classify via its UNWRAPPED
+        IPv4 form — Python 3.12.3 changed IPv6Address flag semantics for
+        some mapped ranges, so the flags on the mapped object directly are
+        interpreter-dependent. Every supported Python (3.10-3.12+) must
+        agree on these."""
+        assert _is_blocked_redirect_target("::ffff:127.0.0.1") is True
+        assert _is_blocked_redirect_target("::ffff:169.254.169.254") is True
+        assert _is_blocked_redirect_target("::ffff:10.0.0.1") is True
+        assert _is_blocked_redirect_target("::ffff:192.168.1.1") is True
+        # bracketed form is normalized by callers (urlparse().hostname)
+        # before this helper — bare-hostname inputs only here.
+
+    def test_mapped_public_ip_stays_allowed(self):
+        """A mapped PUBLIC address is not private — the unwrap must not
+        over-block (fail-closed only for genuinely private forms)."""
+        assert _is_blocked_redirect_target("::ffff:8.8.8.8") is False
+
 
 class TestSafeUrlopenRejectsRedirectToBlockedHost:
     def test_redirect_to_metadata_ip_raises(self):

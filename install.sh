@@ -94,7 +94,7 @@ Standalone (no subscription needed):
                                   system commands (isolated venv, PEP 668-safe)
   ./install.sh --agent mcp        Print MCP client config + install mcp Python SDK hint
                                   After install, type from anywhere:
-                                    rhodawk help
+                                    rhodawk --help
                                     rhodawk setup
                                     rhodawk login
                                     rhodawk recon target.com
