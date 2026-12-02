@@ -133,17 +133,21 @@ except ImportError:
         ProviderError = RuntimeError
 
 try:
-    from telemetry import TokenLedger, BudgetExceededError, DEFAULT_MAX_DAILY_COST_USD
+    from telemetry import (TokenLedger, BudgetExceededError,
+                           DEFAULT_MAX_DAILY_COST_USD)
     try:
         from telemetry import target_slug as _ledger_target_slug
+        from telemetry import format_cost_usd as _fmt_cost_usd
     except ImportError:
         from rhodawk.telemetry import target_slug as _ledger_target_slug
+        from rhodawk.telemetry import format_cost_usd as _fmt_cost_usd
     _TELEMETRY_OK = True
 except ImportError:
     try:
         from rhodawk.telemetry import (
             TokenLedger, BudgetExceededError, DEFAULT_MAX_DAILY_COST_USD,
             target_slug as _ledger_target_slug,
+            format_cost_usd as _fmt_cost_usd,
         )
         _TELEMETRY_OK = True
     except ImportError:
@@ -154,6 +158,10 @@ except ImportError:
 
         def _ledger_target_slug(target: str) -> str:
             return re.sub(r"[^A-Za-z0-9._-]+", "_", str(target or "unknown"))[:120]
+
+        def _fmt_cost_usd(value) -> str:
+            """Degraded fallback (telemetry module missing): 2 decimals."""
+            return f"${float(value or 0.0):.2f}"
 
 try:
     import skills_loader as _skills
@@ -1613,8 +1621,19 @@ class ToolDispatcher:
         findings — the main false-positive source. Now a match becomes an
         unverified candidate lead (and is pushed to the lead board) so nothing
         is 'a finding' until a deterministic verifier confirms it.
+
+        Fix 4 (v2.3.0): the <untrusted_target_data ...> / </...> envelope
+        framing is stripped BEFORE keyword matching. The open tag contains
+        `source=` — and "sou-rce-" matches the `rce` keyword — so the
+        framing line itself used to be filed as a hunt-rce lead
+        (`[+] added lb-... hunt-rce <untrusted_target_data source="...">`)
+        whenever run_recon / read_recon_summary output was classified.
         """
-        obs_l = obs.lower()
+        envelope_line_re = re.compile(r"</?untrusted_target_data\b",
+                                      re.IGNORECASE)
+        content_lines = [ln for ln in str(obs).splitlines()
+                         if not envelope_line_re.search(ln)]
+        obs_l = "\n".join(content_lines).lower()
         matched = next(((sev, skill) for kw, sev, skill in self._CANDIDATE_SKILL
                         if kw in obs_l), None)
         if not matched:
@@ -1625,7 +1644,7 @@ class ToolDispatcher:
 
         sev_hint, skill = matched
         summary = ""
-        for ln in obs.splitlines():
+        for ln in content_lines:
             if any(kw in ln.lower() for kw in
                    ("critical", "high", "injectable", "rce", "exposed", "found",
                     "medium", "sql", "ssrf", "idor", "xss", "cors", "redirect")):
@@ -1885,6 +1904,10 @@ class ReActAgent:
         # "running" | "budget_halted" — surfaced in the hunt result + exit code
         self.status     = "running"
         self._run_cost  = 0.0
+        # Fix 5 (v2.3.0): the REAL rolling 24h spend + budget limit captured
+        # from BudgetExceededError when the breaker fires (None otherwise).
+        self._budget_spent_24h: float | None = None
+        self._budget_limit: float | None = None
 
         # ctf-agent techniques
         self.loop_detector = LoopDetector()
@@ -2070,6 +2093,15 @@ class ReActAgent:
             raise
         except Exception as e:
             print(f"{RED}[Agent] LLM call failed: {e}{NC}", flush=True)
+            # Fix 2 (v2.3.0): a provider failure on the FIRST turn (zero
+            # completed tools, zero telemetry turns) is FATAL. Swallowing it
+            # as an observation used to burn the remaining steps, print
+            # "Steps executed: 0" and still exit 0.
+            if self.memory.step_count == 0 and not self.memory.completed_steps:
+                raise RuntimeError(
+                    f"provider '{self.provider}' failed on the first LLM call "
+                    f"(model '{self.model or ''}' unresolved or rejected): {e}"
+                ) from e
             return f"LLM error: {e}"
 
         self._log_turn_telemetry(response, tier="workhorse")
@@ -2233,10 +2265,14 @@ class ReActAgent:
                 # LLM call was NOT sent. Halt cleanly, persist the resume
                 # checkpoint (the session file already carries working memory,
                 # findings and candidates; add the halt marker), and surface
-                # status=budget_halted so main() exits 4.
+                # status=budget_halted so main() exits 4. Fix 5: carry the
+                # REAL rolling 24h spend/limit so the final banner shows them
+                # (run_cost_usd is $0.0000 when prior 24h spend halted us).
                 self.done = True
                 self.status = "budget_halted"
                 self.verdict = f"Budget halted: {exc}"
+                self._budget_spent_24h = getattr(exc, "spent_24h", None)
+                self._budget_limit = getattr(exc, "budget_limit", None)
                 print(f"{RED}[Agent] BUDGET HALT: {exc}{NC}", flush=True)
                 if self.tracer:
                     self.tracer.bump(f"budget_halted: {exc}", self.memory.step_count)
@@ -2275,6 +2311,10 @@ class ReActAgent:
             "model":            self.model,
             "provider":         self.provider,
             "run_cost_usd":     self._run_cost,
+            # Fix 5: real rolling 24h spend + limit for the BUDGET_HALTED
+            # banner (None → main() falls back to run_cost / --max-cost-usd).
+            "budget_spent_24h_usd": self._budget_spent_24h,
+            "budget_limit_usd":     self._budget_limit,
             "steps":            self.memory.step_count,
             "completed_steps":  list(dict.fromkeys(self.memory.completed_steps)),
             "reports":          len(self.memory.findings_log),
@@ -2299,6 +2339,26 @@ class ReActAgent:
 #  die with the worker instead of bloating one monolithic transcript.
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _target_fs_slug(target: str) -> str:
+    """Fix 3 (v2.3.0): ONE shared filesystem slug for a target.
+
+    Mirrors tools.target_normalize.recon_dirname (the recon_engine.sh /
+    telemetry.py contract: 127.0.0.1:18080 → 127.0.0.1_18080; ':', '/',
+    '\\\\' and other unsafe chars → '_') and falls back to the telemetry
+    slug normalizer. Agent session paths, recon_truth.json lookups and
+    read_recon_summary must all key the SAME directory — the raw host:port
+    string used to fragment `rhodawk status` into three entries for one
+    target and broke recon_truth lookups."""
+    try:
+        from tools.target_normalize import recon_dirname  # noqa: PLC0415
+        slug = recon_dirname(target)
+        if slug:
+            return slug
+    except Exception:  # noqa: BLE001 - fall through to the ledger normalizer
+        pass
+    return _ledger_target_slug(target)
+
+
 def _load_recon_truth(domain: str) -> dict | None:
     """Best-effort load of recon_truth.json for a target (session dir first,
     then the fused mirror at $RHODAWK_HOME/recon/<slug>/recon_truth.json)."""
@@ -2307,7 +2367,8 @@ def _load_recon_truth(domain: str) -> dict | None:
         recon_dir = h._resolve_recon_dir(domain)
     except Exception:  # noqa: BLE001
         recon_dir = os.path.join(os.environ.get("RHODAWK_HOME",
-                                  os.path.expanduser("~/.rhodawk")), "recon", domain)
+                                  os.path.expanduser("~/.rhodawk")),
+                                  "recon", _target_fs_slug(domain))
     for candidate in (os.path.join(recon_dir, "recon_truth.json"),):
         try:
             if os.path.isfile(candidate):
@@ -2319,7 +2380,8 @@ def _load_recon_truth(domain: str) -> dict | None:
             continue
     try:
         from rhodawk.tools.recon_fusion import data_home  # noqa: PLC0415
-        mirror = os.path.join(str(data_home()), "recon", domain, "recon_truth.json")
+        mirror = os.path.join(str(data_home()), "recon",
+                              _target_fs_slug(domain), "recon_truth.json")
         if os.path.isfile(mirror):
             with open(mirror, encoding="utf-8") as fh:
                 data = json.load(fh)
@@ -2758,6 +2820,49 @@ def _probe_ollama_server() -> None:
         sys.exit(1)
 
 
+def _resolve_ollama_model_or_fail(provider_cfg: dict) -> str:
+    """Fix 2 (v2.3.0): an unresolved/empty Ollama model must fail fast.
+
+    When no model came from -m/--model, BRAIN_MODEL, or the saved config,
+    auto-discover one via GET /api/tags. An EMPTY result used to flow into
+    the loop as model="" → Ollama answered HTTP 400 {"error": "model is
+    required"} while the run still exited 0. Now: no models → ONE actionable
+    line (`ollama pull <model>` / `rhodawk setup`) and exit 1 BEFORE any
+    session directory exists. Returns the picked model on success."""
+    model = str(provider_cfg.get("model") or "").strip()
+    if model:
+        return model
+    host = (provider_cfg.get("base_url")
+            or os.environ.get("OLLAMA_HOST", OLLAMA_HOST)).rstrip("/")
+    models: list[str] = []
+    try:
+        import requests as _rq  # noqa: PLC0415 - core dep, always present
+        resp = _rq.get(host + "/api/tags", timeout=5)
+        models = [str(m.get("name", "")).strip()
+                  for m in (resp.json() or {}).get("models", [])
+                  if isinstance(m, dict) and str(m.get("name", "")).strip()]
+    except Exception as exc:  # noqa: BLE001 — model resolution is load-bearing
+        print(f"{RED}[Agent] Cannot resolve an Ollama model: listing models "
+              f"at {host}/api/tags failed: {exc}{NC}")
+        print(f"{YELLOW}[Agent] Fix: pass -m/--model explicitly, or pull a "
+              f"model (`ollama pull qwen2.5:32b`) and run `rhodawk setup`.{NC}")
+        sys.exit(1)
+    if not models:
+        print(f"{RED}[Agent] Ollama is reachable at {host} but has NO pulled "
+              f"models — the agent cannot start with an empty model "
+              f"(Ollama would reject every request with HTTP 400 "
+              f"'model is required').{NC}")
+        print(f"{YELLOW}[Agent] Fix: `ollama pull <model>` (e.g. a "
+              f"tool-calling model like qwen2.5:32b) or run `rhodawk setup`, "
+              f"or pass -m/--model explicitly.{NC}")
+        sys.exit(1)
+    picked = models[0]
+    print(f"{GREEN}[Agent] No model configured — auto-discovered "
+          f"{len(models)} Ollama model(s); using '{picked}'. "
+          f"Pass -m/--model to override.{NC}", flush=True)
+    return picked
+
+
 # ── v2.3.0 Component 5: signed --scope / --proxy / --sandbox helpers ─────────
 
 _METADATA_HOSTS = ("169.254.169.254", "metadata.google.internal",
@@ -2788,17 +2893,35 @@ def _audit_scope_event(target: str, reason: str, manifest_path: str = "") -> Non
         pass  # the refusal already happened; audit is best-effort
 
 
-def _is_metadata_target(target: str) -> bool:
-    """Cloud-metadata / link-local targets are ALWAYS refused, scope or not."""
+def _strip_target_hostport(target: str) -> str:
+    """Reduce a target to its bare host: strip a URL scheme, optional
+    surrounding brackets ([v6]):port and a trailing :port. Bare IPv6
+    (multiple colons, no brackets) is returned untouched so `fd00:ec2::254`
+    survives intact."""
     t = str(target or "").strip().lower()
     if not t:
-        return True
-    if t.startswith(("http://", "https://")):
+        return ""
+    if "://" in t:
         try:
             from urllib.parse import urlparse  # noqa: PLC0415
             t = urlparse(t).hostname or ""
         except Exception:  # noqa: BLE001
             pass
+    if t.startswith("["):  # [169.254.169.254]:8080 / [fd00:ec2::254]:443
+        end = t.find("]")
+        t = t[1:end] if end != -1 else t.lstrip("[")
+    elif t.count(":") == 1:  # host:port (single colon ⇒ not bare IPv6)
+        host, _, port = t.partition(":")
+        if port.isdigit():
+            t = host
+    return t
+
+
+def _is_metadata_target(target: str) -> bool:
+    """Cloud-metadata / link-local targets are ALWAYS refused, scope or not."""
+    t = _strip_target_hostport(target)
+    if not t:
+        return True
     for bad in _METADATA_HOSTS:
         if t == bad or t.startswith(bad) or bad in t:
             return True
@@ -3115,6 +3238,25 @@ Token budget:
         parser.print_help()
         sys.exit(1)
 
+    # ── Fix 1 (v2.3.0): unconditional cloud-metadata pre-flight block ─────
+    # 169.254.0.0/16 / fe80::/10 / fd00:ec2::254 / metadata.google.internal
+    # are NEVER valid hunting targets. The check runs HERE — before provider
+    # resolution, the backend probe and any session directory — whether
+    # --scope / -d was passed or not (the scope-path check inside
+    # _load_scope_from_manifest alone left the no-scope path wide open).
+    # Refusal = audit row + SCOPE REFUSED line + exit 3.
+    if _is_metadata_target(args.target):
+        _audit_scope_event(args.target,
+                           "cloud metadata / link-local target blocked "
+                           "(pre-flight, scope-independent)")
+        print(f"{RED}[Agent] SCOPE REFUSED: cloud metadata target blocked "
+              f"({args.target}).{NC}")
+        print(f"{YELLOW}[Agent] Cloud metadata endpoints "
+              f"(169.254.0.0/16, fe80::/10, fd00:ec2::254, "
+              f"metadata.google.internal) are never valid hunting targets — "
+              f"refused before any session state was created.{NC}")
+        sys.exit(3)
+
     # ── v2.3.0: provider resolution + key validation BEFORE session state ─
     if not _PROVIDERS_OK:
         print(f"{RED}[Agent] agent_providers unavailable — `requests` is a core "
@@ -3201,6 +3343,13 @@ Token budget:
     # directory left behind.
     _agent_preflight_backend(args, resolved_provider=provider_cfg["provider"])
 
+    # ── Fix 2 (v2.3.0): empty/unresolved Ollama model fails fast ──────────
+    # Auto-discovery via /api/tags; empty result → actionable error + exit 1
+    # BEFORE any session directory exists or Step 1 begins (the old behavior
+    # booted the loop with model="" and exited 0 after an HTTP 400).
+    if provider_cfg["provider"] == "ollama":
+        provider_cfg["model"] = _resolve_ollama_model_or_fail(provider_cfg)
+
     if args.sandbox:
         try:
             sandbox_ctx = _start_sandbox_enclave(args.scope, args.target)
@@ -3217,7 +3366,9 @@ Token budget:
     telemetry_ledger = None
     if _TELEMETRY_OK:
         try:
-            telemetry_ledger = TokenLedger(_ledger_target_slug(args.target))
+            # Fix 3: key the ledger bucket on the SAME shared slug as the
+            # recon/session tree (127.0.0.1:18080 → 127.0.0.1_18080).
+            telemetry_ledger = TokenLedger(_target_fs_slug(args.target))
         except Exception:  # noqa: BLE001 - telemetry is best-effort
             telemetry_ledger = None
 
@@ -3269,10 +3420,19 @@ Token budget:
     if result.get("status") == "budget_halted":
         # v2.3.0 Component 3: clean budget halt — exit 4, checkpoint already
         # written (agent_session.json + findings_candidates.json).
+        # Fix 5 (v2.3.0): show the REAL rolling 24h spend from the budget
+        # breaker (never the run-scoped $0.0000), and format small non-zero
+        # thresholds with up to 6 decimals so 0.000001 doesn't print as 0.00.
+        spent = result.get("budget_spent_24h_usd")
+        if spent is None:
+            spent = result.get("run_cost_usd", 0.0)
+        limit = result.get("budget_limit_usd")
+        if limit is None:
+            limit = max_cost_usd
         print(f"\n{BOLD}{'═'*60}{NC}")
         print(f"{RED}Status: BUDGET_HALTED (exit 4) — 24h spend "
-              f"${result.get('run_cost_usd', 0.0):.4f} reached "
-              f"--max-cost-usd {max_cost_usd:.2f}.{NC}")
+              f"{_fmt_cost_usd(spent)} reached "
+              f"--max-cost-usd {_fmt_cost_usd(limit)}.{NC}")
         print(f"{YELLOW}Resume with: rhodawk-agent --target {result['domain']} "
               f"--resume {os.path.basename(os.path.dirname(result.get('session_file', 'x')))}{NC}")
         print(f"{BOLD}{'═'*60}{NC}\n")

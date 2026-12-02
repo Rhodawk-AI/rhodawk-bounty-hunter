@@ -100,6 +100,26 @@ def estimate_tokens(text: str) -> int:
     return math.ceil(len(str(text)) / 4)
 
 
+def format_cost_usd(value: float) -> str:
+    """Human USD amount for banners/reports: 2 decimals normally, but small
+    non-zero costs (< $0.01) get up to 6 decimals so a tiny spend or a
+    micro-budget (--max-cost-usd 0.000001) never renders as $0.00.
+
+    Fix 5 (v2.3.0): the BUDGET_HALTED banner used ``:.4f`` / ``:.2f`` and
+    showed $0.0000 / $0.00 for a real $0.0063 spend against a $0.000001
+    threshold."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        v = 0.0
+    if 0 < abs(v) < 0.01:
+        text = f"{v:.6f}".rstrip("0")
+        if text.endswith("."):
+            text += "00"
+        return f"${text}"
+    return f"${v:.2f}"
+
+
 def data_home() -> Path:
     """``$RHODAWK_HOME`` (default ``~/.rhodawk``) — the ONLY state root."""
     env = (get_env("RHODAWK_HOME") or "").strip()
@@ -328,11 +348,20 @@ class TokenLedger:
         """Raise BudgetExceededError when over budget; return spent_24h."""
         ok, spent = self.check_budget(max_cost_usd, current_run_cost, now)
         if not ok:
-            raise BudgetExceededError(
-                f"24h spend for '{self.slug}' is ${spent:.4f} — budget "
-                f"${max_cost_usd:.2f} reached. Halting BEFORE the next LLM call "
-                f"(no over-budget request was sent). Raise --max-cost-usd or wait "
-                f"for the rolling 24h window to drain.")
+            err = BudgetExceededError(
+                f"24h spend for '{self.slug}' is {format_cost_usd(spent)} — "
+                f"budget {format_cost_usd(max_cost_usd)} reached. Halting "
+                f"BEFORE the next LLM call (no over-budget request was sent). "
+                f"Raise --max-cost-usd or wait for the rolling 24h window "
+                f"to drain.")
+            # Fix 5 (v2.3.0): carry the REAL rolling 24h numbers on the
+            # exception so the BUDGET_HALTED banner can print them — the
+            # run-scoped run_cost_usd is $0.0000 when prior 24h spend (not
+            # this run) tripped the breaker.
+            err.spent_24h = spent
+            err.budget_limit = float(max_cost_usd)
+            err.target_slug = self.slug
+            raise err
         return spent
 
     def summary(self, days: int = 1, now: datetime | None = None) -> dict:

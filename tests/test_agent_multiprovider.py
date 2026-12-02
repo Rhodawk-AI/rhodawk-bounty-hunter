@@ -927,3 +927,327 @@ class TestScopeProxySandboxWiring:
         assert "rc=0" in obs
         # local bookkeeping tools are never routed into the enclave
         assert "SKIPPED" in runner("read_recon_summary", {}, "target.com")
+
+
+# ── 8. v2.3.0 live-VPS verification fixes 1–4 ────────────────────────────────
+
+class TestFix1UnconditionalMetadataBlock:
+    """Fix 1: 169.254.0.0/16 / fe80::/10 / fd00:ec2::254 /
+    metadata.google.internal are refused at startup — scope or no scope —
+    BEFORE any session directory exists (audit row + SCOPE REFUSED + exit 3).
+    Live defect: `rhodawk-agent --target 169.254.169.254 --max-steps 1`
+    (no --scope) booted the loop, created recon/169.254.169.254/sessions/…
+    and exited 0."""
+
+    def test_metadata_host_detection_strips_port_brackets_scheme(self):
+        assert agent._is_metadata_target("169.254.169.254")
+        assert agent._is_metadata_target("169.254.169.254:80")          # :port
+        assert agent._is_metadata_target("[169.254.169.254]:8080")      # brackets
+        assert agent._is_metadata_target("http://169.254.169.254/latest/meta-data/")
+        assert agent._is_metadata_target("169.254.10.20")               # /16
+        assert agent._is_metadata_target("fe80::1")                     # fe80::/10
+        assert agent._is_metadata_target("[fe80::1%eth0]:99")
+        assert agent._is_metadata_target("fd00:ec2::254")
+        assert agent._is_metadata_target("[fd00:ec2::254]:443")
+        assert agent._is_metadata_target("metadata.google.internal")
+        assert agent._is_metadata_target("metadata.google.internal:443")
+        assert agent._is_metadata_target("http://metadata.google.internal/")
+        # normal targets stay allowed
+        assert not agent._is_metadata_target("target.com")
+        assert not agent._is_metadata_target("127.0.0.1:18080")
+        assert not agent._is_metadata_target("10.0.0.5:8080")
+
+    def test_main_metadata_target_exits_3_without_scope_and_session_dir(
+            self, tmp_path, monkeypatch, capsys):
+        """The EXACT live repro: no --scope, no -d — must exit 3, create NO
+        session directory, and append a SCOPE_BLOCK row to audit.jsonl."""
+        home = tmp_path / "home"
+        monkeypatch.setenv("RHODAWK_HOME", str(home))
+        monkeypatch.setenv("RHODAWK_CONFIG_FILE", str(tmp_path / "nope.json"))
+        monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:1")
+        monkeypatch.setattr(sys, "argv",
+                            ["rhodawk-agent", "--target", "169.254.169.254",
+                             "--max-steps", "1"])
+        with pytest.raises(SystemExit) as exc:
+            agent.main()
+        assert exc.value.code == 3
+        out = capsys.readouterr().out
+        assert "SCOPE REFUSED: cloud metadata target blocked" in out
+        # NO session directory may exist for the metadata target
+        assert not (home / "recon" / "169.254.169.254").exists()
+        assert not (home / "recon").exists() or \
+            not any((home / "recon").iterdir())
+        # the refusal is audited
+        audit = home / "hunt-memory" / "audit.jsonl"
+        assert audit.exists(), "metadata refusal must land in audit.jsonl"
+        row = json.loads(audit.read_text().strip().splitlines()[-1])
+        assert row["event"] == "SCOPE_BLOCK"
+        assert "169.254.169.254" in row["target"]
+
+    @pytest.mark.parametrize("bad", ["fd00:ec2::254", "metadata.google.internal",
+                                     "fe80::1", "169.254.169.254:8443"])
+    def test_metadata_variants_all_exit_3(self, tmp_path, monkeypatch, bad):
+        home = tmp_path / "home"
+        monkeypatch.setenv("RHODAWK_HOME", str(home))
+        monkeypatch.setenv("RHODAWK_CONFIG_FILE", str(tmp_path / "nope.json"))
+        monkeypatch.setattr(sys, "argv",
+                            ["rhodawk-agent", "--target", bad, "--max-steps", "1"])
+        with pytest.raises(SystemExit) as exc:
+            agent.main()
+        assert exc.value.code == 3
+        assert not (home / "recon").exists() or not any((home / "recon").iterdir())
+
+
+class TestFix2OllamaEmptyModelFailFast:
+    """Fix 2: Ollama reachable with NO pulled models must fail fast (exit 1,
+    actionable guidance, no session dir) instead of booting the loop with
+    model="" → HTTP 400 {"error": "model is required"} → exit 0. A Step-1
+    fatal provider error must also never exit 0."""
+
+    @staticmethod
+    def _fake_api_tags(monkeypatch, names):
+        """Script GET /api/tags (and any other GET) at the requests boundary."""
+        import requests as _rq
+
+        class _Resp:
+            status_code = 200
+
+            def json(self):
+                return {"models": [{"name": n} for n in names]}
+
+            def raise_for_status(self):
+                return None
+
+        seen = []
+
+        def fake_get(url, timeout=None, **kw):
+            seen.append(url)
+            return _Resp()
+
+        monkeypatch.setattr(_rq, "get", fake_get)
+        return seen
+
+    def test_empty_model_registry_exits_1_before_session_dir(
+            self, tmp_path, monkeypatch, capsys):
+        home = tmp_path / "home"
+        monkeypatch.setenv("RHODAWK_HOME", str(home))
+        monkeypatch.setenv("RHODAWK_CONFIG_FILE", str(tmp_path / "nope.json"))
+        monkeypatch.delenv("RHODAWK_PROVIDER", raising=False)
+        monkeypatch.delenv("BRAIN_PROVIDER", raising=False)
+        monkeypatch.delenv("BRAIN_MODEL", raising=False)
+        monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
+        self._fake_api_tags(monkeypatch, names=[])  # reachable, ZERO models
+        monkeypatch.setattr(sys, "argv",
+                            ["rhodawk-agent", "--target", "sub.target.com",
+                             "--max-steps", "1"])
+        with pytest.raises(SystemExit) as exc:
+            agent.main()
+        assert exc.value.code == 1
+        out = capsys.readouterr().out
+        assert "ollama pull" in out and "rhodawk setup" in out
+        # fail-fast happened BEFORE run_agent_hunt created any session state
+        assert not (home / "recon" / "sub.target.com").exists()
+
+    def test_autodiscovered_model_reaches_the_loop(self, tmp_path, monkeypatch):
+        """With models present, auto-discovery picks one and the hunt starts
+        with a NON-empty model (never model='')."""
+        monkeypatch.setenv("RHODAWK_HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("RHODAWK_CONFIG_FILE", str(tmp_path / "nope.json"))
+        monkeypatch.delenv("RHODAWK_PROVIDER", raising=False)
+        monkeypatch.delenv("BRAIN_PROVIDER", raising=False)
+        monkeypatch.delenv("BRAIN_MODEL", raising=False)
+        self._fake_api_tags(monkeypatch, names=["qwen3:8b", "llama3:latest"])
+        captured = {}
+
+        def fake_run(domain, **kw):
+            captured["domain"] = domain
+            captured.update(kw)
+            return {"domain": domain, "status": "completed", "backend": "x",
+                    "provider": kw.get("provider"), "model": kw.get("model"),
+                    "steps": 0, "findings": 0, "run_cost_usd": 0.0,
+                    "session_file": ""}
+
+        monkeypatch.setattr(agent, "run_agent_hunt", fake_run)
+        monkeypatch.setattr(sys, "argv",
+                            ["rhodawk-agent", "--target", "sub.target.com",
+                             "--max-steps", "1"])
+        agent.main()  # must NOT raise SystemExit
+        assert captured["model"] == "qwen3:8b"
+
+    def test_explicit_model_skips_discovery(self, tmp_path, monkeypatch):
+        """A model from -m/--model resolves locally — the resolver itself
+        makes NO /api/tags round-trip (the preflight reachability probe is
+        separate and still applies)."""
+        provider_cfg = {"provider": "ollama", "model": "qwen2.5:32b",
+                        "base_url": "http://127.0.0.1:11434"}
+
+        import requests as _rq
+
+        def boom(url, timeout=None, **kw):
+            raise AssertionError("discovery must not run when a model is set")
+
+        monkeypatch.setattr(_rq, "get", boom)
+        assert agent._resolve_ollama_model_or_fail(provider_cfg) == "qwen2.5:32b"
+
+    def test_first_step_provider_error_is_fatal_not_exit_0(self, tmp_path,
+                                                           fake_hunt):
+        """Step-1 LLM failure with zero completed turns must RAISE (main()
+        → exit 1), not swallow 'LLM error' and exit 0 after Steps executed: 0."""
+        from tools.scope_checker import ScopeChecker
+
+        class ModelRejectedClient:
+            provider = "ollama"
+            model = ""  # the unresolved-model shape from the live defect
+
+            def chat(self, *a, **kw):
+                raise RuntimeError('HTTP 400 {"error": "model is required"}')
+
+        memory = HuntMemory(str(tmp_path / "s.json"))
+        checker = ScopeChecker(domains=SCOPE_DOMAINS)
+        dispatcher = ToolDispatcher("target.com", memory, scope_checker=checker)
+        ag = ReActAgent("target.com", memory, dispatcher,
+                        provider_client=ModelRejectedClient())
+        with pytest.raises(RuntimeError) as exc:
+            ag.step()
+        assert "failed on the first LLM call" in str(exc.value)
+        assert "model is required" in str(exc.value)
+        # mid-run failures stay non-fatal observations (retries still possible)
+        ag.memory.step_count = 2
+        obs = ag.step()
+        assert obs and obs.startswith("LLM error:")
+
+
+class TestFix3SharedSlugNormalizer:
+    """Fix 3: one shared slug (127.0.0.1:18080 → 127.0.0.1_18080) across
+    agent session paths, recon_truth.json lookups and read_recon_summary —
+    matching recon_engine.sh and telemetry.py. Live defect: agent sessions
+    landed under recon/127.0.0.1:18080/ while everything else used
+    recon/127.0.0.1_18080/ → `rhodawk status` showed 3 target entries."""
+
+    @staticmethod
+    def _fresh_hunt(monkeypatch):
+        """Load tools/hunt.py FRESH so its import-time RECON_DIR reflects the
+        current RHODAWK_HOME, and wire it in as agent._h()."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            f"hunt_fix3_{id(monkeypatch)}",
+            os.path.join(RHODAWK_DIR, "tools", "hunt.py"))
+        hunt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hunt)
+        monkeypatch.setattr(agent, "_hunt", hunt)
+        monkeypatch.setattr(agent, "_h", lambda: hunt)
+        return hunt
+
+    def test_agent_session_dir_uses_normalized_slug(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        monkeypatch.setenv("RHODAWK_HOME", str(home))
+        hunt = self._fresh_hunt(monkeypatch)
+        session_id, session_dir = hunt._activate_recon_session(
+            "127.0.0.1:18080", create=True)
+        parts = Path(session_dir).parts
+        recon_idx = parts.index("recon")
+        assert parts[recon_idx + 1] == "127.0.0.1_18080"  # NOT 127.0.0.1:18080
+        assert str(session_dir) == str(
+            home / "recon" / "127.0.0.1_18080" / "sessions" / session_id)
+        assert ":" not in str(Path(*parts[recon_idx:]))
+
+    def test_recon_truth_read_under_normalized_slug(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        monkeypatch.setenv("RHODAWK_HOME", str(home))
+        hunt = self._fresh_hunt(monkeypatch)
+        truth_dir = home / "recon" / "127.0.0.1_18080"
+        truth_dir.mkdir(parents=True)
+        (truth_dir / "recon_truth.json").write_text(json.dumps(
+            {"urls": [{"url": "http://127.0.0.1:18080/login"}],
+             "hosts": [{"host": "127.0.0.1"}]}))
+        truth = agent._load_recon_truth("127.0.0.1:18080")
+        assert truth and truth["urls"][0]["url"].endswith("/login")
+        # and the raw-colon directory is never consulted or created
+        assert not (home / "recon" / "127.0.0.1:18080").exists()
+
+    def test_shared_slug_matches_telemetry_and_shell_contract(self):
+        slug = agent._target_fs_slug
+        assert slug("127.0.0.1:18080") == "127.0.0.1_18080"
+        assert slug("http://127.0.0.1:18080/") == "127.0.0.1_18080"
+        assert slug("127.0.0.1:18080") == telemetry_slug("127.0.0.1:18080")
+        assert slug("https://9am.io/") == "9am.io"
+        assert slug("example.com") == "example.com"
+        for unsafe in ("127.0.0.1:18080", "a/b", "a b"):
+            assert "/" not in slug(unsafe) and ":" not in slug(unsafe)
+
+
+def telemetry_slug(target: str) -> str:
+    from telemetry import target_slug  # noqa: PLC0415
+    return target_slug(target)
+
+
+class TestFix4EnvelopeFramingNeverALead:
+    """Fix 4: <untrusted_target_data …> wrapper lines must never be filed as
+    leads. Live defect: 'source' contains the substring 'rce', so the OPEN
+    TAG itself matched the hunt-rce keyword →
+    `[+] added lb-baa9f9 hunt-rce <untrusted_target_data source="run_recon">`."""
+
+    WRAPPED_CLEAN = (
+        '<untrusted_target_data source="run_recon">\n'
+        "httpx probe complete. 12 hosts live, 0 findings.\n"
+        "</untrusted_target_data>\n\n"
+        "[run_recon completed in 3.2s]"
+    )
+    WRAPPED_HIT = (
+        '<untrusted_target_data source="read_recon_summary">\n'
+        "rce confirmed on http://target.com/exec?cmd=id\n"
+        "</untrusted_target_data>"
+    )
+
+    @pytest.fixture
+    def lead_recorder(self, monkeypatch):
+        """Capture lead_board.add calls without touching the on-disk ledger."""
+        calls = []
+
+        def recorder(target, skill, evidence, signal, priority, finding_id=None):
+            calls.append({"target": target, "skill": skill,
+                          "evidence": evidence, "signal": signal,
+                          "priority": priority})
+            return "lb-test000"
+
+        import tools.lead_board as lb
+        monkeypatch.setattr(lb, "add", recorder)
+        return calls
+
+    def test_wrapper_only_output_files_no_lead(self, fake_hunt, memory,
+                                               checker, tmp_path,
+                                               lead_recorder):
+        dispatcher = ToolDispatcher("target.com", memory, scope_checker=checker)
+        # The wrapper line is the ONLY line carrying a keyword ('source' ⊃ 'rce')
+        dispatcher._classify_obs("run_recon", self.WRAPPED_CLEAN)
+        assert memory.candidate_leads == []
+        assert lead_recorder == [], (
+            "envelope framing must never reach the lead-board extractor")
+
+    def test_real_keyword_content_still_harvested_without_wrapper_text(
+            self, fake_hunt, memory, checker, tmp_path, lead_recorder):
+        dispatcher = ToolDispatcher("target.com", memory, scope_checker=checker)
+        dispatcher._classify_obs("read_recon_summary", self.WRAPPED_HIT)
+        assert memory.candidate_leads, "real keyword content must still be filed"
+        lead = memory.candidate_leads[-1]
+        assert "untrusted_target_data" not in lead["text"]
+        assert "rce confirmed" in lead["text"]
+        assert lead_recorder and lead_recorder[0]["skill"] == "hunt-rce"
+        assert "untrusted_target_data" not in lead_recorder[0]["evidence"]
+
+    def test_read_recon_summary_dispatch_end_to_end(
+            self, fake_hunt, memory, checker, tmp_path, lead_recorder):
+        """Full dispatch path of the live defect: read_recon_summary wraps its
+        output, then the wrapped text hits _classify_obs."""
+        recon_dir = Path(fake_hunt.recon_dir)
+        recon_dir.mkdir(parents=True, exist_ok=True)
+        (recon_dir / "httpx_full.txt").write_text(
+            "http://target.com/exec?cmd=id rce confirmed\n")
+        dispatcher = ToolDispatcher("target.com", memory, scope_checker=checker)
+        obs = dispatcher.dispatch("read_recon_summary", {})
+        assert "<untrusted_target_data" in obs  # envelope still applied to LLM view
+        assert memory.candidate_leads
+        for lead in memory.candidate_leads:
+            assert "untrusted_target_data" not in lead["text"]
+        for call in lead_recorder:
+            assert "untrusted_target_data" not in call["evidence"]

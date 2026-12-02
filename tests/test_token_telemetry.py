@@ -355,3 +355,138 @@ class TestTargetSlug:
         assert target_slug("http://127.0.0.1:8082") == "127.0.0.1_8082"
         assert target_slug("") == "unknown"
         assert "/" not in target_slug("a/b/c")
+
+
+# ── Fix 5: BUDGET_HALTED banner shows the REAL rolling 24h spend ─────────────
+
+class TestFix5BudgetBannerRealSpend:
+    """Fix 5 live defect: the final banner printed '24h spend $0.0000 reached
+    --max-cost-usd 0.00' while the breaker's own message correctly said
+    '24h spend for 127.0.0.1_18080 is $0.0063 against --max-cost-usd
+    0.000001'. The banner must carry the REAL rolling 24h spend, and small
+    non-zero thresholds must keep up to 6 decimals."""
+
+    def test_format_cost_usd_small_nonzero_thresholds(self):
+        from telemetry import format_cost_usd
+        assert format_cost_usd(0.000001) == "$0.000001"
+        assert format_cost_usd(0.0063) == "$0.0063"
+        assert format_cost_usd(0.009) == "$0.009"
+        assert format_cost_usd(2.5) == "$2.50"
+        assert format_cost_usd(0) == "$0.00"
+        # the agent's banner path uses the same formatter (telemetry present)
+        import agent as agent_mod
+        assert agent_mod._fmt_cost_usd(0.000001) == "$0.000001"
+        assert agent_mod._fmt_cost_usd(0.0063) == "$0.0063"
+
+    def test_budget_error_carries_real_spend_and_micro_limit(self, tmp_path):
+        ledger = TokenLedger("127.0.0.1_18080", home=tmp_path)
+        # deepseek input rate $0.27/1M → 23,334 tokens ≈ $0.0063 (the live number)
+        ledger.append(run_id="r", target="127.0.0.1:18080", component="agent",
+                      provider="deepseek", model="m",
+                      prompt_tokens=23_334, completion_tokens=0)
+        with pytest.raises(BudgetExceededError) as exc:
+            ledger.assert_budget(0.000001)
+        spent = getattr(exc.value, "spent_24h", None)
+        assert spent is not None and spent > 0
+        assert spent == pytest.approx(0.0063, rel=1e-3)
+        assert getattr(exc.value, "budget_limit", None) == pytest.approx(0.000001)
+        assert getattr(exc.value, "target_slug", "") == "127.0.0.1_18080"
+
+    def test_run_result_carries_real_spend_not_run_cost(self, tmp_path):
+        """ReActAgent.run() must surface budget_spent_24h_usd ($0.0063 > 0)
+        alongside the run-scoped run_cost_usd ($0.0)."""
+        import agent
+        from agent import HuntMemory, ToolDispatcher, ReActAgent
+        from tools.scope_checker import ScopeChecker
+
+        ledger = TokenLedger("target.com", home=tmp_path)
+        ledger.append(run_id="r", target="target.com", component="agent",
+                      provider="deepseek", model="m",
+                      prompt_tokens=23_334, completion_tokens=0)
+        memory = HuntMemory(str(tmp_path / "s.json"))
+        checker = ScopeChecker(domains=["target.com"])
+        dispatcher = ToolDispatcher("target.com", memory, scope_checker=checker)
+
+        class NeverCalledClient:
+            provider = "deepseek"
+            model = "m"
+
+            def chat(self, *a, **kw):  # pragma: no cover - must never run
+                raise AssertionError("over-budget LLM call was SENT")
+
+        ag = ReActAgent("target.com", memory, dispatcher,
+                        provider_client=NeverCalledClient(),
+                        telemetry_ledger=ledger, max_cost_usd=0.000001)
+        result = ag.run()
+        assert result["status"] == "budget_halted"
+        assert result["run_cost_usd"] == 0.0          # run-scoped, the old bug
+        assert result["budget_spent_24h_usd"] == pytest.approx(0.0063, rel=1e-3)
+        assert result["budget_spent_24h_usd"] > 0     # the REAL rolling spend
+        assert result["budget_limit_usd"] == pytest.approx(0.000001)
+
+    def test_budget_halted_banner_prints_real_spend(self, tmp_path, monkeypatch,
+                                                    capsys):
+        """Full main() path: the banner must print $0.0063 / $0.000001 —
+        never the run-scoped $0.0000 / rounded 0.00 threshold."""
+        import agent
+        home = tmp_path / "home"
+        monkeypatch.setenv("RHODAWK_HOME", str(home))
+        monkeypatch.setenv("RHODAWK_CONFIG_FILE", str(tmp_path / "nope.json"))
+        monkeypatch.delenv("RHODAWK_PROVIDER", raising=False)
+        monkeypatch.delenv("BRAIN_PROVIDER", raising=False)
+        monkeypatch.delenv("BRAIN_MODEL", raising=False)
+
+        # Ollama auto-discovery returns exactly one model (Fix 2 wiring)
+        import requests as _rq
+
+        class _Resp:
+            status_code = 200
+
+            def json(self):
+                return {"models": [{"name": "qwen3:8b"}]}
+
+            def raise_for_status(self):
+                return None
+
+        monkeypatch.setattr(_rq, "get", lambda url, timeout=None, **kw: _Resp())
+
+        session_file = (home / "recon" / "127.0.0.1_18080" / "sessions" /
+                        "20261202T000000-abc" / "agent_session.json")
+        fake_result = {
+            "domain": "127.0.0.1:18080", "status": "budget_halted",
+            "backend": "builtin-react", "provider": "ollama",
+            "model": "qwen3:8b", "steps": 3, "findings": 0,
+            "run_cost_usd": 0.0,                 # what the old banner printed
+            "budget_spent_24h_usd": 0.0063,      # the REAL rolling 24h spend
+            "budget_limit_usd": 0.000001,
+            "session_file": str(session_file),
+        }
+        monkeypatch.setattr(agent, "run_agent_hunt", lambda *a, **kw: fake_result)
+        monkeypatch.setattr(sys, "argv",
+                            ["rhodawk-agent", "--target", "127.0.0.1:18080",
+                             "--max-cost-usd", "0.000001", "--max-steps", "1"])
+        with pytest.raises(SystemExit) as exc:
+            agent.main()
+        assert exc.value.code == 4
+        out = capsys.readouterr().out
+        assert "24h spend $0.0063 reached --max-cost-usd $0.000001" in out
+        assert "$0.0000 " not in out and "$0.0000." not in out  # old banner bug
+        assert "--max-cost-usd $0.00." not in out  # threshold never rounds to 0.00
+
+
+# ── Fix 6: `rhodawk status` prints Token spend exactly once ──────────────────
+
+class TestFix6StatusSpendPrefixOnce:
+    def test_status_prints_token_spend_once(self, iso_home, monkeypatch, capsys):
+        """Live defect: 'Token spend: Token spend (last 1d): $0.0063 …'."""
+        ledger = TokenLedger("target-com", home=iso_home)
+        ledger.append(run_id="r", target="target.com", component="agent",
+                      provider="deepseek", model="m", prompt_tokens=23_334,
+                      completion_tokens=0)
+        _run_cli(["--no-banner", "status"], iso_home, monkeypatch)
+        out = capsys.readouterr().out
+        assert "Token spend: Token spend" not in out
+        assert out.count("Token spend") == 1, (
+            f"'Token spend' appears {out.count('Token spend')} times:\n{out}")
+        assert "Token spend (last 1d):" in out
+        assert "WITHIN_BUDGET" in out or "OVER_BUDGET" in out

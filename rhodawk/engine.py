@@ -1749,12 +1749,15 @@ def cmd_status(args):
 
     # v2.3.0 Component 3: one-line 24h token spend summary when telemetry
     # exists (ledger under $RHODAWK_HOME/telemetry/<slug>/token_ledger.jsonl).
+    # Fix 6 (v2.3.0): format_spend_line already begins with "Token spend
+    # (last 1d): ..." — do not prefix it again (the old output read
+    # "Token spend: Token spend (last 1d): ...").
     try:
         sys.path.insert(0, str(HERE))
         from telemetry import format_spend_line  # noqa: PLC0415
         spend_line = format_spend_line(days=1, home=DATA_HOME)
         if spend_line:
-            print(f"\n  {BOLD}Token spend:{NC} {spend_line}")
+            print(f"\n  {spend_line}")
     except Exception:  # noqa: BLE001 - telemetry is best-effort
         pass
 

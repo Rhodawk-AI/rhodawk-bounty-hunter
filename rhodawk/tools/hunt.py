@@ -278,7 +278,13 @@ def _activate_recon_session(
     support. Session IDs sort lexicographically by creation time (ISO
     timestamp prefix), so 'latest' is just the last directory name."""
     domain = _validate_domain_for_path(domain)
-    sessions_dir = os.path.join(RECON_DIR, domain, "sessions")
+    # Fix 3 (v2.3.0): key session dirs under the SAME normalized directory as
+    # every other artifact (_resolve_recon_dir: 127.0.0.1:18080 →
+    # 127.0.0.1_18080, matching recon_engine.sh and telemetry.py). The raw
+    # host:port path used to fragment `rhodawk status` into three entries
+    # (127.0.0.1 / 127.0.0.1:18080 / 127.0.0.1_18080) for one run and broke
+    # recon_truth.json lookups from the agent.
+    sessions_dir = os.path.join(_resolve_recon_dir(domain), "sessions")
 
     if create and requested_session_id in (None, "latest", ""):
         session_id = f"{datetime.now().strftime('%Y%m%dT%H%M%S%f')}-{_uuid.uuid4().hex[:8]}"
