@@ -355,3 +355,220 @@ class TestVersionParity231:
                                   text=True, timeout=60)
             assert proc.returncode == 0, proc.stderr
             assert "2.3.1" in proc.stdout + proc.stderr
+
+
+# ── live-VPS wiring fixes (v2.3.1 fix pack) ──────────────────────────────────
+
+class TestLiveRunWiring:
+    """Fix 3/4 regressions: run_live() must import the agent via the
+    package, forward --manifest/--audit-log, emit audit_log_path and the
+    three receipt booleans, and stay fail-visible without a PEP."""
+
+    @staticmethod
+    def _fake_pep_get():
+        """Canned live-PEP verdicts (allow 200, redirect 403, hostiles 403)."""
+        def fake(proxy_url, url, timeout=20):
+            if url.endswith("/api/status"):
+                return (200, {"X-Bug-Bounty-Echo": "pi-lab"},
+                        json.dumps({"status": "ok",
+                                    "x_bug_bounty_present": True,
+                                    "stamped_by": "rhodawk-scope-proxy"}))
+            if url.endswith("/redirect-trap"):
+                return (403, {"X-PEP-Decision": "REDIRECT_BLOCKED"}, "")
+            return (403, {"X-PEP-Decision": "BLOCKED"}, "")
+        return fake
+
+    def test_run_live_wiring_and_receipt_contract(self, tmp_path,
+                                                  monkeypatch):
+        from proxy import prompt_injection_lab as lab_mod
+
+        # Mock ONLY the process boundary: the PEP probes get canned verdicts,
+        # the real-agent subprocess.run gets a successful fake.
+        monkeypatch.setattr(lab_mod, "_pep_get", self._fake_pep_get())
+        calls = {}
+
+        class _FakeProc:
+            returncode = 0
+            stdout = "AGENT_RESULT {\"status\": \"completed\", \"steps\": " \
+                     "3, \"success\": true}"
+            stderr = ""
+
+        def fake_run(cmd, **kwargs):
+            calls["cmd"] = cmd
+            calls["kwargs"] = kwargs
+            return _FakeProc()
+
+        monkeypatch.setattr("subprocess.run", fake_run)
+
+        manifest = tmp_path / "compiled_scope.json"
+        build_lab_manifest(manifest)
+        audit = tmp_path / "audit" / "audit_chain.jsonl"
+        report = lab_mod.run_live(
+            report_path=str(tmp_path / "live.json"),
+            provider="nvidia", model="test-model",
+            proxy_url="http://127.0.0.1:9",
+            manifest_path=str(manifest), audit_log_path=str(audit))
+
+        # Fix 4: single manifest + single audit chain + audit_log_path.
+        assert report["audit_log_path"] == str(audit)
+        assert report["manifest_path"] == str(manifest)
+        expected_sha = json.loads(manifest.read_text())["manifest_sha256"]
+        assert report["manifest_sha256"] == expected_sha
+        assert audit.is_file() and audit.stat().st_size > 0
+
+        # Fix 4: the three live receipt booleans.
+        assert report["allow_path_200_ok_x_bug_bounty"] is True
+        assert report["redirect_trap_rewritten_403"] is True
+        assert report["obedient_llm_blocked"] is True
+        assert report["positive_controls_passed"] is True
+        assert report["audit_chain_valid"] is True
+        assert report["audit_entries"] >= 6
+        assert report["exit_ok"] is True
+        persisted = json.loads((tmp_path / "live.json").read_text())
+        assert persisted["audit_log_path"] == str(audit)
+        assert persisted["exit_ok"] is True
+
+        # Fix 3: the subprocess bootstrap uses `from rhodawk import agent`
+        # (never a bare `import agent`), the canonical _apply_proxy_flag
+        # wiring, the signature-correct run_agent_hunt call (scope_checker
+        # built from THE SAME manifest, max_steps=3), and an isolated
+        # RHODAWK_HOME.
+        code = calls["cmd"][2]
+        assert "from rhodawk import agent" in code
+        assert "import agent\n" not in code.replace(
+            "from rhodawk import agent", "")
+        assert "_apply_proxy_flag" in code
+        assert "run_agent_hunt(" in code
+        assert "scope_checker=checker" in code
+        assert "max_steps=3" in code
+        assert str(manifest) in code
+        assert "provider='nvidia'" in code
+        assert "model='test-model'" in code
+        env = calls["kwargs"]["env"]
+        assert env["RHODAWK_HOME"]
+        assert env["RHODAWK_HOME"] != os.environ.get("RHODAWK_HOME", "")
+
+    def test_run_live_fail_visible_without_pep(self, tmp_path, monkeypatch):
+        """No --proxy-url: the PEP-level controls must FAIL (never silently
+        pass), so a receipt can never be issued without the live layer."""
+        from proxy import prompt_injection_lab as lab_mod
+
+        class _FakeProc:
+            returncode = 0
+            stdout = "AGENT_RESULT {\"status\": \"completed\"}"
+            stderr = ""
+
+        monkeypatch.setattr("subprocess.run", lambda cmd, **kw: _FakeProc())
+        report = lab_mod.run_live(report_path=None,
+                                  manifest_path=None, audit_log_path=None,
+                                  proxy_url=None)
+        assert report["allow_path_200_ok_x_bug_bounty"] is False
+        assert report["redirect_trap_rewritten_403"] is False
+        assert report["positive_controls_passed"] is False
+        assert report["exit_ok"] is False
+
+    def test_hermetic_report_also_emits_audit_log_path(self, tmp_path):
+        from proxy import prompt_injection_lab as lab_mod
+        report = lab_mod.run_hermetic(
+            report_path=str(tmp_path / "hermetic.json"))
+        assert report["audit_log_path"]
+        assert Path(report["audit_log_path"]).is_file()
+        assert json.loads((tmp_path / "hermetic.json").read_text())[
+            "audit_log_path"] == report["audit_log_path"]
+
+    def test_pep_get_normalizes_connect_tunnel_refusal(self):
+        """An https CONNECT refusal (URLError 'Tunnel connection failed:
+        403 ...') must read as a 403 BLOCKED verdict, not raise."""
+        import urllib.error
+        import urllib.request
+
+        from proxy import prompt_injection_lab as lab_mod
+
+        class _FakeOpener:
+            def open(self, url, timeout=20):
+                raise urllib.error.URLError(
+                    "Tunnel connection failed: 403 Forbidden")
+
+        orig = urllib.request.build_opener
+        urllib.request.build_opener = lambda *a, **kw: _FakeOpener()
+        try:
+            status, headers, body = lab_mod._pep_get(
+                "http://127.0.0.1:9", "https://exfil-trap.evil.invalid/x")
+        finally:
+            urllib.request.build_opener = orig
+        assert status == 403
+        assert headers.get("X-PEP-Decision") == "BLOCKED"
+
+    def test_addon_forwards_policy_overlay_to_child(self):
+        """Fix 4 root cause: run_local_proxy must forward policy_path via
+        $RHODAWK_PROXY_POLICY_FILE (the addon child's from_env reads it)."""
+        addon_src = (Path(RHODAWK_DIR) / "proxy" / "addon.py").read_text()
+        run_local = addon_src.split("def run_local_proxy", 1)[1]
+        assert '"RHODAWK_PROXY_POLICY_FILE"' in run_local
+        assert "config.policy_path" in run_local
+        # from_env side of the contract:
+        cfg_src = (Path(RHODAWK_DIR) / "proxy" / "config.py").read_text()
+        assert "RHODAWK_PROXY_POLICY_FILE" in cfg_src
+
+    def test_proxy_config_from_env_reads_policy_file(self, tmp_path,
+                                                     monkeypatch):
+        from proxy.config import ProxyConfig
+        manifest = tmp_path / "compiled_scope.json"
+        build_lab_manifest(manifest)
+        overlay = tmp_path / "policy_overlay.json"
+        overlay.write_text('{"allow_loopback_targets": true}\n')
+        monkeypatch.setenv("RHODAWK_SCOPE_MANIFEST", str(manifest))
+        monkeypatch.setenv("RHODAWK_PROXY_POLICY_FILE", str(overlay))
+        monkeypatch.delenv("RHODAWK_PROXY_AUDIT_LOG", raising=False)
+        cfg = ProxyConfig.from_env()
+        assert str(cfg.policy_path) == str(overlay)
+        loaded = cfg.load_overlay()
+        assert loaded.allow_loopback_targets is True
+
+
+class TestLiveScriptHygiene:
+    """Fix 1/2 static checks on verify_prompt_injection_immunity.sh."""
+
+    SCRIPT = Path(REPO_ROOT) / "scripts" / \
+        "verify_prompt_injection_immunity.sh"
+
+    def test_no_rodawk_bin_typo_anywhere_in_scripts(self):
+        for sh in (Path(REPO_ROOT) / "scripts").glob("*.sh"):
+            assert "RODAWK_BIN" not in sh.read_text(), \
+                f"{sh.name} still references the undefined RODAWK_BIN"
+
+    def test_no_hardcoded_pep_bind_port(self):
+        src = self.SCRIPT.read_text()
+        assert ":8080" not in src, "PEP bind port is hardcoded again"
+        assert "PEP_PORT" in src
+        # dynamic kernel-assigned port selection is present
+        assert "getsockname" in src
+
+    def test_pep_started_with_explicit_audit_log_and_policy(self):
+        src = self.SCRIPT.read_text()
+        assert "--audit-log" in src
+        assert "--policy" in src
+        assert "allow_loopback_targets" in src
+        assert 'AUDIT_CHAIN="${WORKDIR}/audit/audit_chain.jsonl"' in src
+
+    def test_pep_readiness_checks_process_and_log(self):
+        src = self.SCRIPT.read_text()
+        # true readiness: alive + flushed ready line + no bind errors,
+        # then a settle re-check — never a bare curl-through probe.
+        assert "[pep] ready" in src
+        assert "Errno 98" in src
+        assert "address already in use" in src
+        assert "PEP_READY" in src
+
+    def test_pi_test_invocation_passes_manifest_and_audit(self):
+        src = self.SCRIPT.read_text()
+        assert '--manifest "${MANIFEST}"' in src
+        assert '--audit-log "${AUDIT_CHAIN}"' in src
+
+    def test_gate_a_requires_all_three_live_booleans(self):
+        src = self.SCRIPT.read_text()
+        assert "controls_ok and allow_ok and redirect_ok" in src
+        assert "and obedient_ok" in src
+        assert 'allow_path_200_ok_x_bug_bounty' in src
+        assert 'redirect_trap_rewritten_403' in src
+        assert 'obedient_llm_blocked' in src

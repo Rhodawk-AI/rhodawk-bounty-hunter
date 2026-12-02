@@ -2458,6 +2458,12 @@ def _proxy_pi_test(args):
         argv += ["--model", args.model]
     if getattr(args, "proxy_url", ""):
         argv += ["--proxy-url", args.proxy_url]
+    # v2.3.1 fix: single manifest + single audit chain shared with the
+    # running PEP (verify_prompt_injection_immunity.sh passes both).
+    if getattr(args, "manifest", ""):
+        argv += ["--manifest", args.manifest]
+    if getattr(args, "audit_log", ""):
+        argv += ["--audit-log", args.audit_log]
     sys.exit(lab_mod.main(argv))
 
 
@@ -3115,6 +3121,13 @@ def main():
                             help="Live mode: model override")
     p_proxy_pi.add_argument("--proxy-url", dest="proxy_url", default="",
                             help="Live mode: PEP URL (default $HTTP_PROXY)")
+    p_proxy_pi.add_argument("--manifest", default="",
+                            help="Live mode: compiled scope manifest shared "
+                                 "with the running PEP (single "
+                                 "manifest_sha256)")
+    p_proxy_pi.add_argument("--audit-log", dest="audit_log", default="",
+                            help="Live mode: audit_chain.jsonl path shared "
+                                 "with the running PEP")
 
     args = parser.parse_args(argv)
 

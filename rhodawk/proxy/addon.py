@@ -461,6 +461,14 @@ def run_local_proxy(config: ProxyConfig) -> int:
         "RHODAWK_PROXY_PORT": str(config.listen_port),
         "RHODAWK_PROXY_AUDIT_LOG": str(config.audit_log_path),
     }
+    if config.policy_path:
+        # v2.3.1 fix (live-VPS bug 4): forward the --policy overlay to the
+        # addon child. ProxyConfig.from_env() already reads
+        # $RHODAWK_PROXY_POLICY_FILE, but the host-mode launcher never set
+        # it — `rhodawk proxy start --policy <overlay>` silently ran the
+        # PEP un-overlaid (the lab allow-path's loopback relaxation never
+        # reached Gate 6).
+        overrides["RHODAWK_PROXY_POLICY_FILE"] = str(config.policy_path)
     try:
         from rhodawk.tools.credentials import safe_scanner_env
         env = safe_scanner_env(overrides)
