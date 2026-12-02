@@ -790,6 +790,15 @@ class TestScopeProxySandboxWiring:
     def test_valid_manifest_loads_and_populates_checker(self, tmp_path,
                                                         monkeypatch):
         monkeypatch.setenv("RHODAWK_HOME", str(tmp_path))
+        monkeypatch.delenv("RHODAWK_RATE_LIMIT", raising=False)
+        saved_env = dict(os.environ)
+        try:
+            self._manifest_assertions(tmp_path)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+
+    def _manifest_assertions(self, tmp_path):
         path = _write_manifest(tmp_path, "acme", ["*.target.com"],
                                exclude=["blog.target.com"], max_rps=2.5)
         checker, manifest_path = agent._load_scope_from_manifest(
@@ -867,6 +876,18 @@ class TestScopeProxySandboxWiring:
         from tools.credentials import safe_scanner_env
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-do-not-leak")
+        # _apply_proxy_flag writes os.environ directly (it is process-global
+        # by design for scanner children). Snapshot + restore so the proxy
+        # vars cannot leak into sibling tests (a leaked dead HTTP_PROXY makes
+        # later pip subprocesses fail — order-dependence CI hit).
+        saved_env = dict(os.environ)
+        try:
+            self._proxy_env_assertions(safe_scanner_env, monkeypatch)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+
+    def _proxy_env_assertions(self, safe_scanner_env, monkeypatch):
         agent._apply_proxy_flag("http://127.0.0.1:8080")
         env = safe_scanner_env()
         # transport vars pass through ...
