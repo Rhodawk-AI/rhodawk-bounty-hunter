@@ -3233,6 +3233,15 @@ Token budget:
             endpoint_budget=args.endpoint_budget,
             sandbox_runner=sandbox_runner,
         )
+    except BudgetExceededError as exc:
+        # v2.3.0 Component 3: the budget circuit breaker can fire from the
+        # ephemeral worker sweep before run() installs its own handler. The
+        # checkpoint is already on disk; halt with exit 4 — never send the
+        # over-budget LLM call.
+        print(f"{RED}[Agent] BUDGET HALT: {exc}{NC}")
+        print(f"{YELLOW}[Agent] Resume with --resume <session-id> once the "
+              f"24h window drains or raise --max-cost-usd.{NC}")
+        sys.exit(4)
     except (RuntimeError, ImportError, ConnectionError, OSError) as exc:
         # v2.1.4 Bug #10: backend/startup failures surface as ONE concise,
         # actionable line — never a raw Python traceback (exit 1).

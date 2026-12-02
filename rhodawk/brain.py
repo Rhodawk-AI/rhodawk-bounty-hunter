@@ -279,12 +279,18 @@ def build_recon_truth_slice(truth: dict | None,
     if not isinstance(truth, dict):
         return ""
 
+    def _rows(key: str) -> list:
+        value = truth.get(key)
+        return value if isinstance(value, list) else []
+
     def _route(url_row) -> str:
+        if not isinstance(url_row, dict):
+            return ""
         return str(url_row.get("url") or url_row.get("endpoint") or "")
 
-    urls = [_route(u) for u in truth.get("urls", []) if _route(u)]
-    js_paths = [str(e.get("endpoint")) for e in truth.get("js_endpoints", [])
-                if e.get("endpoint")]
+    urls = [_route(u) for u in _rows("urls") if _route(u)]
+    js_paths = [str(e.get("endpoint")) for e in _rows("js_endpoints")
+                if isinstance(e, dict) and e.get("endpoint")]
 
     def _interesting(route: str) -> bool:
         low = route.lower()
@@ -294,19 +300,26 @@ def build_recon_truth_slice(truth: dict | None,
                                           "/v1", "/v2", "/v3", "admin")))
 
     param_api_routes = [u for u in urls if _interesting(u)]
+
+    def _url_host(url: str) -> str:
+        # Full URLs ("https://api.x.com/v1?y") → host; bare hosts pass through.
+        return url.split("//")[-1].split("/")[0].split(":")[0].lower()
+
     status_by_url: dict[str, int] = {}
-    for host in truth.get("hosts", []):
+    for host in _rows("hosts"):
+        if not isinstance(host, dict):
+            continue
         code = host.get("status_code")
         if code:
             status_by_url[str(host.get("host", "")).lower()] = int(code)
-    hits_200 = [u for u in urls
-                if status_by_url.get(u.split("/")[0].split(":")[0].lower()) == 200]
+    hits_200 = [u for u in urls if status_by_url.get(_url_host(u)) == 200]
     hits_401_403 = [u for u in urls
-                    if status_by_url.get(u.split("/")[0].split(":")[0].lower()) in (401, 403)]
+                    if status_by_url.get(_url_host(u)) in (401, 403)]
 
     origin_hosts = []
-    for host in truth.get("hosts", []):
-        if host.get("asset_class") == "FIRST_PARTY_ORIGIN":
+    for host in _rows("hosts"):
+        if isinstance(host, dict) \
+                and host.get("asset_class") == "FIRST_PARTY_ORIGIN":
             origin_hosts.append({
                 "host": host.get("host"),
                 "status": host.get("status_code"),
@@ -314,6 +327,11 @@ def build_recon_truth_slice(truth: dict | None,
                 "tech": (host.get("tech") or [])[:6],
             })
 
+    # Nothing concrete to ground on → empty slice (the prompt falls back to
+    # "(grounded slice not available)" instead of an empty JSON object).
+    if not (js_paths or param_api_routes or origin_hosts
+            or hits_200 or hits_401_403 or _rows("ports")):
+        return ""
     slice_obj = {
         "counts": truth.get("counts", {}),
         "top_js_endpoints": js_paths[:25],
@@ -323,7 +341,7 @@ def build_recon_truth_slice(truth: dict | None,
         "first_party_origins": origin_hosts[:10],
         "open_ports": [
             {"host": p.get("host"), "port": p.get("port"), "service": p.get("service")}
-            for p in (truth.get("ports") or [])[:15]
+            for p in _rows("ports")[:15] if isinstance(p, dict)
         ],
         "schema_version": "1.0",
     }

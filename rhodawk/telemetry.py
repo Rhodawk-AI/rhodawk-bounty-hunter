@@ -87,6 +87,19 @@ class BudgetExceededError(RuntimeError):
     mid-call, never after the over-budget request was sent."""
 
 
+def estimate_tokens(text: str) -> int:
+    """Deterministic token estimate: ceil(len(chars) / 4).
+
+    The single fallback estimator used across the ledger, the agent loop and
+    brain.py when a provider omits usage data (flagged
+    ``usage_estimated=True`` downstream). Mirrored in
+    agent_providers.estimate_tokens so the provider adapter stays
+    dependency-free."""
+    if not text:
+        return 0
+    return math.ceil(len(str(text)) / 4)
+
+
 def data_home() -> Path:
     """``$RHODAWK_HOME`` (default ``~/.rhodawk``) — the ONLY state root."""
     env = (get_env("RHODAWK_HOME") or "").strip()
@@ -98,8 +111,8 @@ def target_slug(target: str) -> str:
     raw = str(target or "unknown").strip()
     if not raw:
         return "unknown"
-    raw = re.split(r"[/?#]", raw, maxsplit=1)[0]
     raw = raw.removeprefix("http://").removeprefix("https://")
+    raw = re.split(r"[/?#]", raw, maxsplit=1)[0]
     raw = raw.split("@")[-1]
     slug = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._") or "unknown"
     return slug[:120]
@@ -183,7 +196,9 @@ class TokenLedger:
 
     def _ensure_file(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
+        # 0700 on BOTH the telemetry root and the per-target bucket.
         try:
+            os.chmod(self.dir.parent, 0o700)
             os.chmod(self.dir, 0o700)
         except OSError:
             pass

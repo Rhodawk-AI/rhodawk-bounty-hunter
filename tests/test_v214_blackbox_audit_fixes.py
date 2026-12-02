@@ -383,13 +383,13 @@ class TestBug9SingleDecisionBanner:
 class TestBug10AgentStartupFailure:
     def test_missing_ollama_clean_exit_1_no_traceback(self, iso_home,
                                                       tmp_path):
-        # Environment-resilient (v2.2.2 P2): the test previously assumed the
-        # `ollama` PACKAGE was absent — but a venv with `[agent]` installed
-        # (or any runner where the package is importable) flipped
-        # agent._OLLAMA_OK to True and the subprocess hit the (different)
-        # unreachable-server branch instead, failing the assertion. A stub
-        # `ollama.py` that raises on import deterministically forces the
-        # package-missing state regardless of what the active venv carries.
+        # v2.3.0 CONTRACT UPDATE: the builtin ReAct agent no longer needs the
+        # `ollama` pip package at all (REST /api/chat via agent_providers).
+        # The startup failure that remains is an UNREACHABLE OLLAMA SERVER:
+        # this test stubs the package as un-importable anyway (proving the
+        # package is truly optional) and pins OLLAMA_HOST to a dead port via
+        # the iso_home fixture, so the REST preflight probe fails HERE —
+        # ONE actionable line, exit 1, no traceback, no session directory.
         stub_dir = tmp_path / "no-ollama-stub"
         stub_dir.mkdir()
         (stub_dir / "ollama.py").write_text(
@@ -405,7 +405,8 @@ class TestBug10AgentStartupFailure:
                  "PYTHONDONTWRITEBYTECODE": "1"})
         assert proc.returncode == 1
         assert "Traceback" not in proc.stderr
-        assert "not installed" in (proc.stdout + proc.stderr)
+        combined = proc.stdout + proc.stderr
+        assert "Cannot reach the Ollama server" in combined
         # No session directory may be created before the backend check.
         assert not (iso_home / "recon" / "target.local" / "agent_session.json").exists()
 
@@ -416,7 +417,11 @@ class TestBug10AgentStartupFailure:
 
         # v2.2.2 P2: force the package-missing state in-process too — the
         # active venv may legitimately have `ollama` installed.
+        # v2.3.0: with the builtin REST loop the package is optional, so the
+        # preflight for an UNNAMED provider still probes the Ollama server
+        # (unreachable here via OLLAMA_HOST) and exits 1 with the fix line.
         monkeypatch.setattr(agent, "_OLLAMA_OK", False)
+        monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:1")
 
         class A:  # minimal args namespace
             langgraph = False
