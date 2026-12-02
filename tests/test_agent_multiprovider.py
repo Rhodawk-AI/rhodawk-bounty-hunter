@@ -763,3 +763,146 @@ class TestWorkersAndEnvelope:
         first_user = [m for m in captured[0] if m["role"] == "user"][0]
         slice_part = first_user["content"].split("<endpoint_slice>")[1]
         assert len(slice_part.encode()) <= ENDPOINT_SLICE_MAX_BYTES + 64
+
+
+# ── 7. signed --scope / --proxy / --sandbox wiring (Component 5) ─────────────
+
+def _write_manifest(home: Path, handle: str, allow, exclude=None,
+                    max_rps=5.0) -> Path:
+    """Build a REAL SHA-256-sealed CompiledScopeManifest (same pattern as
+    tests/test_audit_sweep.py) and save it to the scope mirror location."""
+    from contracts.scope import CompiledScopeManifest
+    manifest = CompiledScopeManifest(
+        program_handle=handle,
+        program_name=handle,
+        allow_patterns=list(allow),
+        exclude_patterns=list(exclude or []),
+        max_rps=max_rps,
+    )
+    out_dir = home / "scope"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"{handle}_compiled_scope.json"
+    manifest.save(path)
+    return path
+
+
+class TestScopeProxySandboxWiring:
+    def test_valid_manifest_loads_and_populates_checker(self, tmp_path,
+                                                        monkeypatch):
+        monkeypatch.setenv("RHODAWK_HOME", str(tmp_path))
+        path = _write_manifest(tmp_path, "acme", ["*.target.com"],
+                               exclude=["blog.target.com"], max_rps=2.5)
+        checker, manifest_path = agent._load_scope_from_manifest(
+            "acme", "sub.target.com")
+        assert manifest_path == str(path)
+        assert checker.is_in_scope("https://sub.target.com")
+        assert not checker.is_in_scope("https://blog.target.com")
+        assert checker.manifest_sha256  # attached by from_manifest
+        # manifest max_rps auto-populated for child scanners
+        assert os.environ.get("RHODAWK_RATE_LIMIT") == "2.5"
+
+    def test_missing_manifest_refused_with_audit_row(self, tmp_path,
+                                                     monkeypatch):
+        monkeypatch.setenv("RHODAWK_HOME", str(tmp_path))
+        audit = tmp_path / "hunt-memory" / "audit.jsonl"
+        with pytest.raises(agent._ScopeRefusal):
+            agent._load_scope_from_manifest("ghost-handle", "target.com")
+        rows = audit.read_text().strip().splitlines()
+        assert rows, "refusal must land in $RHODAWK_HOME/hunt-memory/audit.jsonl"
+        row = json.loads(rows[-1])
+        assert row["event"] == "SCOPE_BLOCK"
+        assert row["source"] == "agent"
+        assert "not found" in row["reason"]
+
+    def test_tampered_manifest_refused(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("RHODAWK_HOME", str(tmp_path))
+        path = _write_manifest(tmp_path, "acme", ["*.target.com"])
+        # Tamper with the allowlist AFTER the SHA-256 seal was computed.
+        data = json.loads(path.read_text())
+        data["allow_patterns"] = ["*.evil.com"]
+        path.write_text(json.dumps(data))
+        audit = tmp_path / "hunt-memory" / "audit.jsonl"
+        with pytest.raises(agent._ScopeRefusal) as exc:
+            agent._load_scope_from_manifest("acme", "sub.target.com")
+        assert "verification" in str(exc.value)
+        row = json.loads(audit.read_text().strip().splitlines()[-1])
+        assert row["event"] == "SCOPE_BLOCK"
+
+    def test_out_of_scope_target_refused(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("RHODAWK_HOME", str(tmp_path))
+        _write_manifest(tmp_path, "acme", ["*.other-program.com"])
+        with pytest.raises(agent._ScopeRefusal) as exc:
+            agent._load_scope_from_manifest("acme", "target.com")
+        assert "NOT in the compiled scope allowlist" in str(exc.value)
+
+    def test_metadata_target_refused_even_if_scoped(self, tmp_path,
+                                                    monkeypatch):
+        monkeypatch.setenv("RHODAWK_HOME", str(tmp_path))
+        _write_manifest(tmp_path, "meta", ["169.254.169.254",
+                                           "metadata.google.internal"])
+        for bad in ("169.254.169.254", "metadata.google.internal"):
+            with pytest.raises(agent._ScopeRefusal):
+                agent._load_scope_from_manifest("meta", bad)
+        audit = tmp_path / "hunt-memory" / "audit.jsonl"
+        assert "link-local target refused" in audit.read_text()
+
+    def test_main_scope_failure_exits_3_before_probe(self, tmp_path,
+                                                     monkeypatch):
+        """Full main() path: a broken --scope must exit 3 even when the LLM
+        backend is unreachable (security gates run BEFORE the backend probe),
+        and no session directory may exist."""
+        import agent
+        monkeypatch.setenv("RHODAWK_HOME", str(tmp_path))
+        monkeypatch.setenv("RHODAWK_CONFIG_FILE", str(tmp_path / "nope.json"))
+        monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:1")
+        monkeypatch.setattr(sys, "argv",
+                            ["rhodawk-agent", "--target", "sub.target.com",
+                             "--scope", "ghost-handle", "--max-steps", "1"])
+        with pytest.raises(SystemExit) as exc:
+            agent.main()
+        assert exc.value.code == 3
+        assert not (tmp_path / "recon" / "sub.target.com").exists()
+
+    def test_proxy_flag_propagates_via_safe_scanner_env(self, monkeypatch):
+        from tools.credentials import safe_scanner_env
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-do-not-leak")
+        agent._apply_proxy_flag("http://127.0.0.1:8080")
+        env = safe_scanner_env()
+        # transport vars pass through ...
+        assert env["HTTP_PROXY"] == "http://127.0.0.1:8080"
+        assert env["HTTPS_PROXY"] == "http://127.0.0.1:8080"
+        assert "localhost" in env["NO_PROXY"]
+        assert "api.openai.com" in env["NO_PROXY"]  # LLM traffic bypasses PEP
+        # ... while LLM/vault/cloud keys are stripped
+        assert "OPENAI_API_KEY" not in env
+        assert "sk-secret-do-not-leak" not in json.dumps(env)
+
+    def test_proxy_bad_scheme_refused(self):
+        with pytest.raises(agent._ScopeRefusal):
+            agent._apply_proxy_flag("ftp://127.0.0.1:21")
+
+    def test_enclave_runner_executes_without_host_env(self):
+        """--sandbox: exec_in_runner receives extra_env=None — provider API
+        keys can never enter the untrusted container."""
+        class FakeOrch:
+            def __init__(self):
+                self.executed = []
+
+            def exec_in_runner(self, handle, cmd, extra_env=None):
+                self.executed.append((handle, cmd, extra_env))
+                return 0
+
+            def sync_runner_outputs(self, handle):
+                return None
+
+        orch = FakeOrch()
+        runner = agent.EnclaveToolRunner(orch, "handle-1")
+        obs = runner("run_vuln_scan", {}, "target.com")
+        handle, cmd, extra_env = orch.executed[0]
+        assert extra_env is None  # NO host env → NO LLM/vault/cloud keys
+        assert cmd[0] == "rhodawk" and cmd[1] == "hunt"
+        assert "--scope-manifest" in cmd
+        assert "rc=0" in obs
+        # local bookkeeping tools are never routed into the enclave
+        assert "SKIPPED" in runner("read_recon_summary", {}, "target.com")

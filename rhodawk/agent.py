@@ -3150,14 +3150,12 @@ Token budget:
               f"(must be > 0).{NC}")
         sys.exit(2)
 
-    # v2.1.4 Bug #10: check the backend BEFORE creating any session state —
-    # the old flow printed the fail-closed scope banner, created the session
-    # directory, then died with an unhandled RuntimeError traceback. Startup
-    # failures now print ONE actionable line and exit 1, with no traceback
-    # and no session directory left behind.
-    _agent_preflight_backend(args, resolved_provider=provider_cfg["provider"])
-
     # ── v2.3.0 Component 5: --scope / --proxy / --sandbox, fail-closed ────
+    # SECURITY GATES FIRST: signed-scope verification (exit 3 + audit row)
+    # and containment wiring run BEFORE the LLM backend reachability probe —
+    # a broken scope must surface as a scope refusal, never hide behind a
+    # backend error, and nothing below creates session state until the
+    # manifest is verified.
     scope_checker = None
     sandbox_ctx = None
     sandbox_runner = None
@@ -3191,19 +3189,29 @@ Token budget:
                   f"--scope <handle>  or  -d {args.target} -d '*.{args.target}'{NC}")
 
         _apply_proxy_flag(args.proxy)
+    except _ScopeRefusal as exc:
+        # exit 3: signed-scope / containment failures (engine uses 3 for
+        # scope-manifest failures; the agent matches that contract).
+        print(f"{RED}[Agent] SCOPE REFUSED: {exc}{NC}")
+        sys.exit(3)
 
-        if args.sandbox:
+    # v2.1.4 Bug #10 (backend probe now AFTER the security gates): check the
+    # LLM backend BEFORE creating any session state — startup failures print
+    # ONE actionable line and exit 1, with no traceback and no session
+    # directory left behind.
+    _agent_preflight_backend(args, resolved_provider=provider_cfg["provider"])
+
+    if args.sandbox:
+        try:
             sandbox_ctx = _start_sandbox_enclave(args.scope, args.target)
             orch, handle = sandbox_ctx
             sandbox_runner = EnclaveToolRunner(orch, handle)
             print(f"{GREEN}[Agent] Sandbox: 3-plane enclave '{handle}' up — "
                   f"LLM keys stay host-side, scanners run enclave-side.{NC}",
                   flush=True)
-    except _ScopeRefusal as exc:
-        # exit 3: signed-scope / containment failures (engine uses 3 for
-        # scope-manifest failures; the agent matches that contract).
-        print(f"{RED}[Agent] SCOPE REFUSED: {exc}{NC}")
-        sys.exit(3)
+        except _ScopeRefusal as exc:
+            print(f"{RED}[Agent] SANDBOX REFUSED: {exc}{NC}")
+            sys.exit(1)
 
     # ── v2.3.0 Component 3: token ledger for this target ──────────────────
     telemetry_ledger = None
