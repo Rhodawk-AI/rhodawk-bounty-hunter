@@ -3,6 +3,109 @@
 All notable changes to RhodawkAI Bounty Hunter are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [2.3.0] — 2026-12-02
+
+Highlights: **Pillar A — the agent becomes real.** All 12 broken/ghost agent
+tools now dispatch against real, scope-gated scanners; `rhodawk-agent` speaks
+native tool calling with every configured provider (Ollama REST, NVIDIA NIM +
+OpenAI-compatible, Anthropic, Gemini — no `ollama` pip package required);
+append-only token telemetry with a hard **<$5/day pre-turn budget circuit
+breaker**; ephemeral `<=4 KB` per-endpoint workers sharing the repo's
+SKILL.md playbooks; signed `--scope` / `--proxy` / `--sandbox` wiring on the
+agent; and grounded `<=4 KB` recon slices + a clean `chain` completion prompt
+in `brain.py`.
+
+### Added
+
+- **Multi-provider tool-calling adapter** (`rhodawk/agent_providers.py`):
+  one `requests`-based `ToolCallingClient` for OpenAI-compatible providers
+  (nvidia, openai, openrouter, groq, deepseek, grok, cerebras, mistral,
+  litellm, orcarouter, requesty, together, perplexity, kimi + custom
+  `--base-url`), native Ollama `POST /api/chat`, native Anthropic
+  `/v1/messages` (`tool_use`/`tool_result`), and native Gemini
+  `generateContent` (`functionDeclarations`/`functionCall`/
+  `functionResponse`). Reasoning-model shapes (`content: null` +
+  `reasoning_content` + `tool_calls`) normalize safely; 429/502/503/504 back
+  off with jitter honoring `Retry-After`. New CLI flags: `-p/--provider`,
+  `-m/--model`, `--base-url`, `--reasoning-model`; `--list-models` now works
+  per provider over REST.
+- **Token telemetry + budget gate** (`rhodawk/telemetry.py`): append-only
+  `$RHODAWK_HOME/telemetry/<target>/token_ledger.jsonl` (0700 dir, 0600
+  file, `fcntl.flock` appends) records ts/run/target/component
+  (agent|brain|validate|chain)/provider/model/tier/turn/tokens/`usage_estimated`/
+  cost/cumulatives/latency per LLM call; deterministic `ceil(len/4)`
+  estimation when a provider omits usage; built-in
+  `MODEL_PRICING_PER_1M` + `$RHODAWK_HOME/pricing_overrides.json` overrides.
+  Pre-turn circuit breaker raises `BudgetExceededError` → clean halt
+  (`status: budget_halted`), resume checkpoint written, **exit 4** — the
+  over-budget request is never sent. New `rhodawk telemetry
+  [--target T] [--days N] [--json]` CLI and a 24h spend line in
+  `rhodawk status`. `--max-cost-usd` (default 5.00,
+  `RHODAWK_MAX_DAILY_COST_USD`).
+- **Ephemeral per-endpoint workers + SKILL.md loader**
+  (`rhodawk/skills_loader.py`): repo `skills/*/SKILL.md` playbooks are routed
+  to endpoints by signal (graphql, JWT/auth, .js, params, cloud...) and
+  delivered as redacted `<=2048`-byte excerpts; `recon_truth.json` endpoints
+  render as `<=4096`-byte structured slices (minified noise stripped) and
+  each endpoint hunts in a FRESH message history (`--endpoint-budget`, default
+  8 turns/endpoint), persisting only structured candidates.
+- **`record_finding_candidate` agent tool**: persists structured unverified
+  hypotheses (id/title/vuln_class/endpoint/method/parameter/evidence_refs/
+  repro_request/confidence/severity_hint/ts_utc) into BOTH
+  `HuntMemory.add_finding()` (findings_log is no longer permanently empty)
+  AND `$RHODAWK_HOME/recon/<slug>/sessions/<run_id>/findings_candidates.json`
+  — the clean handoff queue for the v2.4.0 Verification Oracle.
+- **Signed containment wiring on `rhodawk-agent`**: `--scope
+  <handle|manifest.json>` verifies `CompiledScopeManifest.load(...,
+  require_valid_hash=True)` BEFORE any session directory exists (fail-closed
+  exit 3 + `$RHODAWK_HOME/hunt-memory/audit.jsonl` row on missing/tampered/
+  out-of-scope/metadata targets; auto-populates ScopeChecker, exclusions,
+  max_rps); `--proxy` validates the scheme and propagates the transport vars
+  through `safe_scanner_env()` (LLM API hosts bypass via NO_PROXY);
+  `--sandbox` boots the 3-plane enclave and executes network tools via
+  `EnclaveOrchestrator.exec_in_runner` (host-LLM / enclave-tool isolation:
+  provider API keys never enter the container; clean teardown on exit/SIGINT).
+
+### Fixed
+
+- **All 12 broken/ghost agent tools** (`rhodawk/tools/hunt.py`):
+  `run_vuln_scan` now accepts the `full` kwarg its schema always advertised
+  (was `TypeError: unexpected keyword argument 'full'`) and passes
+  `--full` through to `vuln_scanner.sh`; the 11 missing wrappers are real
+  implementations backed by the repo's own scanners — `run_js_analysis`
+  (js_crawl.py), `run_secret_hunt` (secrets_hunter.sh --js-bundle),
+  `run_param_discovery` / `run_post_param_discovery` (param_discovery.sh,
+  incl. post_params.json bridge), `run_api_fuzz` / `run_rce_scan`
+  (zero_day_fuzzer.py, fail-closed on the scope manifest), `run_cors_check`
+  (cors_scanner.py -l), `run_cms_exploit` (cve_scan.sh), `run_sqlmap_targeted`
+  / `run_sqlmap_request_file` (sqlmap batch mode), `run_jwt_audit`
+  (jwt_scanner.py over harvested recon tokens). Every wrapper is
+  `_scope_blocks_target()`-gated and spawns via `safe_scanner_env()`.
+- **Grounded `brain.py` recon analysis** (`rhodawk/brain.py`):
+  `build_recon_truth_slice()` feeds a redacted `<=4096`-byte concrete slice
+  (top JS paths, 200/401/403 hits, parameterized API/GraphQL/auth routes,
+  non-CDN origin hosts, tech fingerprints, ports) into the recon prompt
+  instead of aggregate counts.
+- **Clean `rhodawk chain` completion** (`rhodawk/brain.py`): the chain
+  builder now uses a completion-only system prompt with an explicit plain-
+  text output contract — no more agentic persona on a plain completion.
+- **Brain telemetry**: analyze_recon / interpret_scan / build_chains /
+  write_report LLM calls record `component="brain"` (chain → `"chain"`,
+  triage/validate → `"validate"`) in the token ledger.
+- **Observation envelope truncation visibility**: every
+  `<untrusted_target_data>` cap event is recorded (`TRUNCATION_EVENTS` +
+  tracer), across all providers.
+- **`rhodawk-agent --list-models`** no longer crashes without the `ollama`
+  package; listing works over REST for Ollama and every configured cloud
+  provider.
+
+### Changed
+
+- `rhodawk-agent` no longer requires the `ollama` pip package (REST
+  /api/chat); the package is only mandatory for `--langgraph`.
+- Version parity bumped 2.2.2 → 2.3.0 across `pyproject.toml`,
+  `rhodawk/__init__.py`, `npm/package.json`, `.claude-plugin/plugin.json`.
+
 ## [2.2.2] — 2026-12-02
 
 Highlights: **live enclave allow-path hotfix** — both P0 defects that killed

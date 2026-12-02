@@ -177,6 +177,177 @@ if _ollama_lib is None:
 
     _ollama_lib = _OllamaHTTPModule()
 
+# ── v2.3.0 (Pillar A, Component 6): brain-phase token telemetry ────────────────
+# Every brain.py LLM call (analyze_recon, interpret_scan, chain, report,
+# triage) appends ONE row to $RHODAWK_HOME/telemetry/<target>/token_ledger.jsonl
+# with component="brain" (or "chain" for the chain builder) — the <$5/day
+# budget gate sees brain spend, not just agent spend. Best-effort: a ledger
+# failure must never break an analysis.
+_BRAIN_TELEMETRY: dict = {"ledger": None, "target": "", "run_id": "brain"}
+
+
+def configure_brain_telemetry(target: str, ledger=None, home=None) -> None:
+    """Attach the token ledger for brain-phase LLM calls (engine.py / hunt.py
+    call this once per run). No-op when telemetry is unavailable."""
+    try:
+        if ledger is None:
+            try:
+                from telemetry import TokenLedger, target_slug  # noqa: PLC0415
+            except ImportError:
+                from rhodawk.telemetry import TokenLedger, target_slug  # noqa: PLC0415
+            ledger = TokenLedger(target_slug(target), home=home)
+        _BRAIN_TELEMETRY["ledger"] = ledger
+        _BRAIN_TELEMETRY["target"] = target
+        _BRAIN_TELEMETRY["run_id"] = f"brain-{datetime.utcnow().strftime('%Y%m%dT%H%M%S')}"
+    except Exception:  # noqa: BLE001 - telemetry is best-effort
+        _BRAIN_TELEMETRY["ledger"] = None
+
+
+def _brain_component_for_label(label: str) -> str:
+    """Ledger component from the phase label: chain → 'chain', triage /
+    validation → 'validate', everything else → 'brain'."""
+    low = str(label or "").lower()
+    if "chain" in low:
+        return "chain"
+    if "triage" in low or "validat" in low:
+        return "validate"
+    return "brain"
+
+
+def _log_brain_llm_call(label: str, prompt: str, response: str,
+                        provider: str, model: str,
+                        prompt_tokens: int | None = None,
+                        completion_tokens: int | None = None,
+                        latency_ms: int = 0) -> None:
+    """Append one component='brain' telemetry row for an LLM call.
+
+    Usage estimation: providers that report counts (cloud /api responses,
+    Ollama's prompt_eval_count/eval_count) are used verbatim; otherwise the
+    deterministic ceil(len/4) fallback applies with usage_estimated=True."""
+    try:
+        ledger = _BRAIN_TELEMETRY.get("ledger")
+        if ledger is None:
+            return
+        try:
+            from telemetry import estimate_tokens  # noqa: PLC0415
+        except ImportError:
+            from rhodawk.telemetry import estimate_tokens  # noqa: PLC0415
+        estimated = False
+        p_tokens = prompt_tokens
+        c_tokens = completion_tokens
+        if not p_tokens:
+            p_tokens = estimate_tokens(prompt)
+            estimated = True
+        if not c_tokens:
+            c_tokens = estimate_tokens(response)
+            estimated = True
+        ledger.append(
+            run_id=_BRAIN_TELEMETRY.get("run_id") or "brain",
+            target=_BRAIN_TELEMETRY.get("target") or "unknown",
+            component=_brain_component_for_label(label),
+            provider=provider or "unknown",
+            model=model or "unknown",
+            tier="workhorse",
+            turn=0,
+            prompt_tokens=p_tokens,
+            completion_tokens=c_tokens,
+            cached_tokens=0,
+            usage_estimated=estimated,
+            latency_ms=latency_ms,
+        )
+    except Exception:  # noqa: BLE001 - telemetry must never break analysis
+        pass
+
+
+# ── v2.3.0 (Pillar A, Component 6): grounded <=4 KB recon truth slice ─────────
+# The recon-analysis prompt previously fed mostly AGGREGATE counts ("42 urls,
+# 12 hosts") — the model hallucinated around numbers. This renders the
+# CONCRETE, deduplicated, redacted artifacts (top JS paths, 200/401/403 hits,
+# parameterized API/GraphQL/auth routes, non-CDN origin hosts, tech
+# fingerprints) capped at a hard 4096 bytes.
+_GROUNDED_SLICE_MAX_BYTES = 4096
+
+
+def build_recon_truth_slice(truth: dict | None,
+                            max_bytes: int = _GROUNDED_SLICE_MAX_BYTES) -> str:
+    """Render a concrete <=4 KB JSON slice from a recon_truth.json dict.
+
+    Grounded content (never aggregates): top JS endpoints, notable URL hits
+    with status codes (200/401/403 first), parameterized API / GraphQL / auth
+    routes, non-CDN origin hosts with tech fingerprints. Falls back to an
+    empty string when the truth dict is unusable."""
+    if not isinstance(truth, dict):
+        return ""
+
+    def _route(url_row) -> str:
+        return str(url_row.get("url") or url_row.get("endpoint") or "")
+
+    urls = [_route(u) for u in truth.get("urls", []) if _route(u)]
+    js_paths = [str(e.get("endpoint")) for e in truth.get("js_endpoints", [])
+                if e.get("endpoint")]
+
+    def _interesting(route: str) -> bool:
+        low = route.lower()
+        return ("=" in route or "?" in route
+                or any(k in low for k in ("api", "graphql", "gql", "auth",
+                                          "login", "token", "jwt", "session",
+                                          "/v1", "/v2", "/v3", "admin")))
+
+    param_api_routes = [u for u in urls if _interesting(u)]
+    status_by_url: dict[str, int] = {}
+    for host in truth.get("hosts", []):
+        code = host.get("status_code")
+        if code:
+            status_by_url[str(host.get("host", "")).lower()] = int(code)
+    hits_200 = [u for u in urls
+                if status_by_url.get(u.split("/")[0].split(":")[0].lower()) == 200]
+    hits_401_403 = [u for u in urls
+                    if status_by_url.get(u.split("/")[0].split(":")[0].lower()) in (401, 403)]
+
+    origin_hosts = []
+    for host in truth.get("hosts", []):
+        if host.get("asset_class") == "FIRST_PARTY_ORIGIN":
+            origin_hosts.append({
+                "host": host.get("host"),
+                "status": host.get("status_code"),
+                "title": (host.get("title") or "")[:80],
+                "tech": (host.get("tech") or [])[:6],
+            })
+
+    slice_obj = {
+        "counts": truth.get("counts", {}),
+        "top_js_endpoints": js_paths[:25],
+        "parameterized_api_auth_routes": param_api_routes[:25],
+        "http200_hits": hits_200[:15],
+        "http401_403_hits": hits_401_403[:10],
+        "first_party_origins": origin_hosts[:10],
+        "open_ports": [
+            {"host": p.get("host"), "port": p.get("port"), "service": p.get("service")}
+            for p in (truth.get("ports") or [])[:15]
+        ],
+        "schema_version": "1.0",
+    }
+    payload = json.dumps(slice_obj, ensure_ascii=False, separators=(",", ":"))
+    data = payload.encode("utf-8", errors="replace")
+    if len(data) <= max_bytes:
+        return payload
+    # Deterministic shrink: drop the least-grounded lists first.
+    for trim in (
+        {"open_ports": [], "http200_hits": hits_200[:8]},
+        {"http401_403_hits": hits_401_403[:5]},
+        {"parameterized_api_auth_routes": param_api_routes[:12]},
+        {"top_js_endpoints": js_paths[:10]},
+        {"first_party_origins": origin_hosts[:5]},
+    ):
+        slice_obj.update(trim)
+        payload = json.dumps(slice_obj, ensure_ascii=False, separators=(",", ":"))
+        data = payload.encode("utf-8", errors="replace")
+        if len(data) <= max_bytes:
+            return payload
+    marker = b'...[truncated]'
+    return (data[:max_bytes - len(marker)] + marker).decode("utf-8", errors="ignore")
+
+
 # ── Multi-provider LLM client ──────────────────────────────────────────────────
 # Wraps Ollama, Claude, OpenAI, Grok behind a single .chat() interface.
 
@@ -1217,8 +1388,14 @@ Keep it under 80 words total."""
         self.model = orig
         return result
 
-    def _stream(self, user_prompt: str, label: str, max_tokens: int = MAX_RESP) -> str:
-        """Call the active LLM provider, print response live (Ollama streams; cloud APIs print after)."""
+    def _stream(self, user_prompt: str, label: str, max_tokens: int = MAX_RESP,
+                system: str = BRAIN_SYSTEM) -> str:
+        """Call the active LLM provider, print response live (Ollama streams; cloud APIs print after).
+
+        v2.3.0: `system` is parameterizable so the chain builder can use a
+        clean structured-completion system prompt instead of the agentic
+        BRAIN_SYSTEM; every call is recorded in the token ledger
+        (component brain/chain/validate)."""
         if not self.enabled:
             return ""
 
@@ -1226,13 +1403,15 @@ Keep it under 80 words total."""
         print(f"{DIM}{'─'*60}{NC}")
 
         full_text = ""
+        prompt_tokens = completion_tokens = 0
+        t0 = time.time()
         try:
             if self._llm.provider == "ollama":
                 # Streaming path — Ollama supports token-by-token streaming
                 stream = self.client.chat(
                     model=self.model,
                     messages=[
-                        {"role": "system", "content": BRAIN_SYSTEM},
+                        {"role": "system", "content": system},
                         {"role": "user",   "content": user_prompt},
                     ],
                     stream=True,
@@ -1247,10 +1426,14 @@ Keep it under 80 words total."""
                     token = (chunk.get("message") or {}).get("content") or ""
                     print(token, end="", flush=True)
                     full_text += token
+                    # Final streaming chunks carry usage counts (when the
+                    # server reports them) — captured verbatim for telemetry.
+                    prompt_tokens = int(chunk.get("prompt_eval_count") or prompt_tokens or 0)
+                    completion_tokens = int(chunk.get("eval_count") or completion_tokens or 0)
             else:
                 # Non-streaming path for cloud providers
                 full_text = self._llm.chat(
-                    self.model, BRAIN_SYSTEM, user_prompt,
+                    self.model, system, user_prompt,
                     max_tokens=max_tokens, temperature=0.3,
                 )
                 print(full_text, flush=True)
@@ -1259,6 +1442,16 @@ Keep it under 80 words total."""
             print(f"\n{YELLOW}[!] Brain error ({self._llm.provider}): {exc}{NC}")
             return ""
 
+        latency_ms = int((time.time() - t0) * 1000)
+        # v2.3.0 Component 6: every brain LLM call lands in the token ledger
+        # (component brain | chain | validate per the phase label).
+        _log_brain_llm_call(
+            label, user_prompt, full_text,
+            provider=self._llm.provider, model=self.model,
+            prompt_tokens=prompt_tokens or None,
+            completion_tokens=completion_tokens or None,
+            latency_ms=latency_ms,
+        )
         print(f"\n{DIM}{'─'*60}{NC}\n")
         return full_text
 
@@ -1645,6 +1838,7 @@ Keep it under 80 words total."""
         # only, tool_health, js endpoints, ports — instead of raw dumps.
         truth_payload = ""
         delta_payload = ""
+        grounded_payload = ""
         truth_path = recon_path / "recon_truth.json"
         if truth_path.exists():
             try:
@@ -1662,6 +1856,11 @@ Keep it under 80 words total."""
                     "notable_urls": [u.get("url") for u in truth.get("urls", [])[:60]],
                 }
                 truth_payload = json.dumps(compact, indent=2, default=str)
+                # v2.3.0 Component 6: GROUNDED <=4 KB concrete slice — real
+                # routes, status codes, parameterized API/auth routes, top JS
+                # paths and non-CDN origin hosts with tech fingerprints, so
+                # the analysis cites concrete artifacts instead of counts.
+                grounded_payload = build_recon_truth_slice(truth)
                 try:
                     delta = json.loads(
                         (recon_path / "delta.json").read_text(encoding="utf-8"))
@@ -1682,6 +1881,9 @@ Keep it under 80 words total."""
 
 ## Canonical truth (recon_truth.json — dedup + provenance + SimHash clusters)
 {delimit_untrusted("canonical recon truth", truth_payload) if truth_payload else "(not available — falling back to raw artifacts)"}
+
+## GROUNDED concrete endpoints (<=4KB slice — cite THESE routes in your plan)
+{delimit_untrusted("grounded recon slice", grounded_payload) if grounded_payload else "(grounded slice not available)"}
 
 ## Run-over-run delta (delta.json)
 {delimit_untrusted("recon delta vs previous run", delta_payload) if delta_payload else "(first run for this target)"}
@@ -1878,8 +2080,8 @@ show "(none)" or are empty, answer "No findings — nothing to interpret." and s
         jwt_none        = self._read_file_sample(str(findings_path / "jwt/jwt_none_candidates.txt"), 400)
         cloud_ssrf      = self._read_file_sample(str(findings_path / "cloud/ssrf_cloud_meta.txt"), 400)
 
-        prompt = f"""I'm hunting on {target} and have these individual findings.
-Think like a senior red teamer and identify exploit chains.
+        prompt = f"""You are given verified scanner output for {target} as structured text.
+Task: identify exploit CHAINS from these concrete findings.
 
 ## Previous Analysis
 {prior_analysis[:2000] if prior_analysis else "(none yet)"}
@@ -1900,8 +2102,12 @@ Cloud metadata SSRF: {delimit_untrusted("cloud metadata SSRF", cloud_ssrf) if cl
 
 ---
 
-Think about every possible A→B→C chain. For each chain:
-
+OUTPUT CONTRACT (strict — this is a PLAIN TEXT structured completion, not an
+agentic turn):
+- Respond with prose ONLY. No tool calls, no JSON, no code fences, no
+  function-call syntax, no meta commentary about being an AI.
+- Enumerate every A→B→C chain supported by the findings above. For each chain
+  output exactly these six labeled sections:
 1. CHAIN NAME — e.g., "CORS + Credentialed Exfil → ATO"
 2. STEP BY STEP — Exactly how the chain works
 3. COMBINED SEVERITY — Final impact when chained
@@ -1924,7 +2130,20 @@ CRITICAL GROUNDING RULE: Only build chains from findings that exist in the data
 above. If all finding fields show "(none)", respond "No findings to chain." and stop.
 Do NOT fabricate hypothetical chains using invented endpoints or made-up evidence."""
 
-        result = self._stream(prompt, f"Chain Builder → {target}", MAX_RESP)
+        # v2.3.0 Component 6: `rhodawk chain` is a PLAIN TEXT structured
+        # completion. The old path pushed the agentic BRAIN_SYSTEM (red-team
+        # tool-running persona) onto a non-agentic completion — now it gets a
+        # clean completion-only system prompt with the explicit output
+        # contract above, and the telemetry row is tagged component="chain".
+        _CHAIN_COMPLETION_SYSTEM = (
+            "You are a senior application-security analyst writing an exploit-"
+            "chain analysis. You receive structured scanner findings as plain "
+            "text and respond with the labeled plain-text sections the task "
+            "specifies. You do not call tools, emit JSON, or roleplay agent "
+            "behavior; every claim must cite the findings you were given."
+        )
+        result = self._stream(prompt, f"Chain Builder → {target}", MAX_RESP,
+                              system=_CHAIN_COMPLETION_SYSTEM)
         self._save_analysis(findings_dir, "03_exploit_chains.md", result)
         return result
 

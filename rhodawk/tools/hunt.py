@@ -23,11 +23,15 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import uuid as _uuid
 from datetime import datetime
+
+# v2.3.0: which() lookup used by the sqlmap agent wrappers.
+shutil_which = shutil.which
 
 # Auth session is bundled into the package; importable when run as a script
 # because tools/__init__.py is present.
@@ -795,8 +799,13 @@ def run_graphql_audit(domain):
     return any_ok
 
 
-def run_vuln_scan(domain, quick=False):
-    """Run vulnerability scanner on recon results."""
+def run_vuln_scan(domain, quick=False, full=False):
+    """Run vulnerability scanner on recon results.
+
+    v2.3.0: accepts the `full` kwarg the agent's run_vuln_scan schema has
+    always advertised (agent.py dispatch passed `full=` since v2.1 — the
+    mismatch raised `TypeError: unexpected keyword argument 'full'` and made
+    the tool undispatchable). `vuln_scanner.sh` natively understands --full."""
     if _scope_blocks_target(domain):
         return False
     try:
@@ -825,6 +834,8 @@ def run_vuln_scan(domain, quick=False):
     cmd = ["bash", script, recon_dir]
     if quick:
         cmd.append("--quick")
+    elif full:
+        cmd.append("--full")
     try:
         proc = subprocess.Popen(cmd, shell=False, cwd=BASE_DIR, env=child_env,
                                 start_new_session=True)
@@ -834,6 +845,504 @@ def run_vuln_scan(domain, quick=False):
         _kill_process_group(proc)
         log("err", f"Vulnerability scan timed out for {domain}")
         return False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# v2.3.0 (Pillar A): the eleven agent tool wrappers that were ghost schemas.
+#
+# Every `run_*` name advertised in agent.py::TOOLS must exist HERE with a real,
+# scope-gated implementation backed by the repo's own scanners. Each wrapper:
+#   * fails closed through _scope_blocks_target() before ANY subprocess,
+#   * spawns scanners via argv-list + shell=False with safe_scanner_env()
+#     (LLM/vault/cloud keys stripped, PROXY_TRANSPORT_VARS preserved so
+#     `--proxy` transport reaches every child),
+#   * writes its outputs under $RHODAWK_HOME (findings/<domain>/... or the
+#     recon dir) — never CWD, never site-packages.
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _scan_env(extra_headers: str | None = None) -> dict:
+    """Fresh scanner env: safe_scanner_env() + optional auth session."""
+    child_env = safe_scanner_env()
+    if _AUTH_SESSION is not None:
+        _AUTH_SESSION.export_to_env(child_env)
+    if extra_headers:
+        # _auth_helper.sh contract: newline-separated "Name: value" entries.
+        child_env["RHODAWK_AUTH_HEADERS"] = extra_headers
+    return child_env
+
+
+def _write_pointer(findings_dir: str, tool: str, lines: list[str]) -> str:
+    """Persist a small human-readable summary file for the agent's
+    _summarize_findings() keyword walker; returns the file path."""
+    out_dir = os.path.join(FINDINGS_DIR, findings_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, f"{tool}_summary.txt")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return path
+
+
+def run_js_analysis(domain, cookies="") -> bool:
+    """Agent tool: crawl + inspect JavaScript artifacts via tools/js_crawl.py.
+
+    Extracts API keys/secrets hints, internal endpoints and route candidates
+    from JS bundles discovered during recon (writes <recon>/js_crawl/)."""
+    if _scope_blocks_target(domain):
+        return False
+    try:
+        recon_dir = _resolve_recon_dir(domain)
+    except ValueError:
+        recon_dir = os.path.join(RECON_DIR, domain)
+    if not os.path.isdir(recon_dir):
+        log("err", f"No recon data found for {domain}. Run recon first.")
+        return False
+
+    script = os.path.join(TOOLS_DIR, "js_crawl.py")
+    cmd = ["python3", script, "--url", f"https://{domain}", "--recon-dir", recon_dir]
+    checker = _SCOPE_CHECKER
+    if checker is not None:
+        for pat in list(getattr(checker, "domains", []) or [])[:8]:
+            cmd.extend(["--domain", str(pat)])
+        for pat in list(getattr(checker, "excluded_domains", []) or [])[:8]:
+            cmd.extend(["--scope-exclude", str(pat)])
+    proc = subprocess.Popen(cmd, shell=False, cwd=BASE_DIR, env=_scan_env(),
+                            start_new_session=True)
+    try:
+        proc.wait(timeout=900)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        log("err", f"JS analysis timed out for {domain}")
+        return False
+    ok = proc.returncode == 0
+    endpoints_file = os.path.join(recon_dir, "js_crawl", "endpoints.txt")
+    count = 0
+    if os.path.isfile(endpoints_file):
+        with open(endpoints_file, encoding="utf-8", errors="replace") as fh:
+            count = sum(1 for line in fh if line.strip())
+    _write_pointer(domain, "js_analysis", [
+        f"JS analysis ({'OK' if ok else 'partial'}): {count} endpoints extracted",
+        f"Artifacts: {endpoints_file}",
+    ])
+    return ok
+
+
+def run_secret_hunt(domain) -> bool:
+    """Agent tool: secrets sweep via tools/secrets_hunter.sh --js-bundle.
+
+    TruffleHog/Gitleaks/NoseyParker over recon JS bundles + regex hits;
+    results under $RHODAWK_HOME/findings/<domain>/secrets/<ts>."""
+    if _scope_blocks_target(domain):
+        return False
+    try:
+        recon_dir = _resolve_recon_dir(domain)
+    except ValueError:
+        recon_dir = os.path.join(RECON_DIR, domain)
+    if not os.path.isdir(recon_dir):
+        log("err", f"No recon data found for {domain}. Run recon first.")
+        return False
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_dir = os.path.join(FINDINGS_DIR, domain, "secrets", ts)
+    child_env = _scan_env()
+    child_env["SECRETS_OUT_DIR"] = out_dir
+    script = os.path.join(TOOLS_DIR, "secrets_hunter.sh")
+    proc = subprocess.Popen(["bash", script, "--js-bundle", recon_dir],
+                            shell=False, cwd=BASE_DIR, env=child_env,
+                            start_new_session=True)
+    try:
+        proc.wait(timeout=1800)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        log("err", f"Secret hunt timed out for {domain}")
+        return False
+    ok = proc.returncode == 0
+    hits = 0
+    regex_hits = os.path.join(out_dir, "regex_hits.txt")
+    if os.path.isfile(regex_hits):
+        with open(regex_hits, encoding="utf-8", errors="replace") as fh:
+            hits = sum(1 for line in fh if line.strip())
+    _write_pointer(domain, "secrets", [
+        f"Secret hunt ({'OK' if ok else 'partial'}): {hits} regex hits",
+        f"Artifacts: {out_dir}",
+    ])
+    return ok
+
+
+def run_param_discovery(domain) -> bool:
+    """Agent tool: GET parameter discovery via tools/param_discovery.sh
+    (arjun + paramspider) over recon's parameterized/live URL lists."""
+    if _scope_blocks_target(domain):
+        return False
+    try:
+        recon_dir = _resolve_recon_dir(domain)
+    except ValueError:
+        recon_dir = os.path.join(RECON_DIR, domain)
+    if not os.path.isdir(recon_dir):
+        log("err", f"No recon data found for {domain}. Run recon first.")
+        return False
+
+    urls_file = os.path.join(recon_dir, "urls", "with_params.txt")
+    if not os.path.isfile(urls_file) or not os.path.getsize(urls_file):
+        urls_file = os.path.join(recon_dir, "live", "urls.txt")
+    if not os.path.isfile(urls_file) or not os.path.getsize(urls_file):
+        log("err", f"No URL list for {domain} — run recon first.")
+        return False
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_dir = os.path.join(FINDINGS_DIR, domain, "params", ts)
+    child_env = _scan_env()
+    child_env["PARAM_OUT_DIR"] = out_dir
+    script = os.path.join(TOOLS_DIR, "param_discovery.sh")
+    proc = subprocess.Popen(["bash", script, "-l", urls_file],
+                            shell=False, cwd=BASE_DIR, env=child_env,
+                            start_new_session=True)
+    try:
+        proc.wait(timeout=1800)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        log("err", f"Parameter discovery timed out for {domain}")
+        return False
+    ok = proc.returncode == 0
+
+    # Bridge results into the recon dir so _summarize_params() and later
+    # scanner passes see them (best-effort copy).
+    params_dir = os.path.join(recon_dir, "params")
+    try:
+        os.makedirs(params_dir, exist_ok=True)
+        for src_name, dst_name in (("arjun.json", "arjun.json"),
+                                   ("arjun_summary.txt", "paramspider.txt")):
+            src = os.path.join(out_dir, src_name)
+            if os.path.isfile(src):
+                with open(src, encoding="utf-8", errors="replace") as fh:
+                    data = fh.read()
+                with open(os.path.join(params_dir, dst_name), "w", encoding="utf-8") as fh:
+                    fh.write(data)
+    except OSError:
+        pass
+    return ok
+
+
+def run_post_param_discovery(domain, cookies="") -> bool:
+    """Agent tool: POST-form parameter discovery.
+
+    Runs tools/param_discovery.sh (arjun POST probing) over the recon URL
+    list, then writes <recon>/params/post_params.json in the
+    {"url": {"params": [...]}} shape agent.py's _summarize_post_params()
+    reads. Session cookies are injected as RHODAWK_AUTH_HEADERS ("Cookie: ...")."""
+    if _scope_blocks_target(domain):
+        return False
+    try:
+        recon_dir = _resolve_recon_dir(domain)
+    except ValueError:
+        recon_dir = os.path.join(RECON_DIR, domain)
+    if not os.path.isdir(recon_dir):
+        log("err", f"No recon data found for {domain}. Run recon first.")
+        return False
+
+    urls_file = os.path.join(recon_dir, "urls", "with_params.txt")
+    if not os.path.isfile(urls_file) or not os.path.getsize(urls_file):
+        urls_file = os.path.join(recon_dir, "live", "urls.txt")
+    if not os.path.isfile(urls_file) or not os.path.getsize(urls_file):
+        log("err", f"No URL list for {domain} — run recon first.")
+        return False
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_dir = os.path.join(FINDINGS_DIR, domain, "params", f"post_{ts}")
+    child_env = _scan_env(f"Cookie: {cookies}" if cookies else None)
+    child_env["PARAM_OUT_DIR"] = out_dir
+    script = os.path.join(TOOLS_DIR, "param_discovery.sh")
+    proc = subprocess.Popen(["bash", script, "-l", urls_file],
+                            shell=False, cwd=BASE_DIR, env=child_env,
+                            start_new_session=True)
+    try:
+        proc.wait(timeout=1800)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        log("err", f"POST parameter discovery timed out for {domain}")
+        return False
+    ok = proc.returncode == 0
+
+    # Emit post_params.json for the agent's observation formatter.
+    post_params: dict[str, dict] = {}
+    arjun_json = os.path.join(out_dir, "arjun.json")
+    if os.path.isfile(arjun_json):
+        try:
+            with open(arjun_json, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict):
+                for url, val in list(raw.items())[:50]:
+                    params = val if isinstance(val, list) else (
+                        val.get("params", []) if isinstance(val, dict) else [])
+                    post_params[str(url)] = {"params": [str(p) for p in params][:20]}
+        except (OSError, ValueError):
+            pass
+    params_dir = os.path.join(recon_dir, "params")
+    try:
+        os.makedirs(params_dir, exist_ok=True)
+        with open(os.path.join(params_dir, "post_params.json"), "w", encoding="utf-8") as fh:
+            json.dump(post_params, fh, indent=2)
+    except OSError:
+        pass
+    return ok
+
+
+def run_api_fuzz(domain, deep=False) -> bool:
+    """Agent tool: API fuzzing for IDOR / auth-bypass / injection via
+    tools/zero_day_fuzzer.py (fail-closed on the verified scope manifest)."""
+    if _scope_blocks_target(domain):
+        return False
+    try:
+        recon_dir = _resolve_recon_dir(domain)
+    except ValueError:
+        recon_dir = os.path.join(RECON_DIR, domain)
+    cmd = ["python3", os.path.join(TOOLS_DIR, "zero_day_fuzzer.py"),
+           f"https://{domain}"]
+    if os.path.isdir(recon_dir):
+        cmd.extend(["--recon-dir", recon_dir])
+    if deep:
+        cmd.append("--deep")
+    proc = subprocess.Popen(cmd, shell=False, cwd=BASE_DIR, env=_scan_env(),
+                            start_new_session=True)
+    try:
+        proc.wait(timeout=1200)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        log("err", f"API fuzz timed out for {domain}")
+        return False
+    ok = proc.returncode == 0
+    _write_pointer(domain, "api_fuzz", [
+        f"API fuzz ({'OK' if ok else 'no findings / blocked'}): zero_day_fuzzer on {domain}",
+        "Fuzzing requires a compiled scope manifest (fail-closed when absent).",
+    ])
+    return ok
+
+
+def run_cors_check(domain, cookies="") -> bool:
+    """Agent tool: CORS misconfiguration sweep via tools/cors_scanner.py -l
+    over the recon live-URL list. Writes findings/<domain>/cors/results.json."""
+    if _scope_blocks_target(domain):
+        return False
+    try:
+        recon_dir = _resolve_recon_dir(domain)
+    except ValueError:
+        recon_dir = os.path.join(RECON_DIR, domain)
+    if not os.path.isdir(recon_dir):
+        log("err", f"No recon data found for {domain}. Run recon first.")
+        return False
+
+    urls_file = os.path.join(recon_dir, "live", "urls.txt")
+    if not os.path.isfile(urls_file) or not os.path.getsize(urls_file):
+        urls_file = os.path.join(recon_dir, "urls", "all.txt")
+    if not os.path.isfile(urls_file) or not os.path.getsize(urls_file):
+        log("err", f"No URL list for {domain} — run recon first.")
+        return False
+
+    # Cap the list so the CORS probe stays rate-friendly.
+    with open(urls_file, encoding="utf-8", errors="replace") as fh:
+        targets = [ln.strip() for ln in fh if ln.strip()][:50]
+    if not targets:
+        return False
+    list_file = os.path.join(recon_dir, ".cors_targets.txt")
+    with open(list_file, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(targets) + "\n")
+
+    script = os.path.join(TOOLS_DIR, "cors_scanner.py")
+    cmd = ["python3", script, "-l", list_file, "--json", "--timeout", "15"]
+    if cookies:
+        cmd.extend(["--cookie", cookies])
+    ok, output = run_cmd(cmd, cwd=BASE_DIR, timeout=1200, env=_scan_env())
+    # cors_scanner exits 2 when non-INFO findings exist — that's SUCCESS for
+    # a hunting agent (the scan ran and found things), not an error.
+    found = bool(output) and ("finding" in output.lower() or ok is False)
+    out_dir = os.path.join(FINDINGS_DIR, domain, "cors")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as fh:
+        fh.write(output or "{\"results\": []}")
+    _write_pointer(domain, "cors", [
+        f"CORS check ({'OK' if ok else 'findings present'}): {len(targets)} targets",
+        f"Artifacts: {out_dir}/results.json",
+    ])
+    return ok or found
+
+
+def run_cms_exploit(domain) -> bool:
+    """Agent tool: CMS-specific exploit checks (Drupalgeddon, WordPress plugin
+    vulns, Joomla, Magento SQLi) via the nuclei-template CVE scanner."""
+    if _scope_blocks_target(domain):
+        return False
+    try:
+        recon_dir = _resolve_recon_dir(domain)
+    except ValueError:
+        recon_dir = os.path.join(RECON_DIR, domain)
+
+    # Log which CMS fingerprints motivated this run (tech.txt is recon output).
+    cms_hits = []
+    for tech_file in (os.path.join(recon_dir, "tech_priority.txt"),
+                      os.path.join(recon_dir, "tech.txt")):
+        if os.path.isfile(tech_file):
+            with open(tech_file, encoding="utf-8", errors="replace") as fh:
+                cms_hits = [ln.strip() for ln in fh
+                            if any(c in ln.lower() for c in
+                                   ("wordpress", "drupal", "joomla", "magento"))][:5]
+            break
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    child_env = _scan_env()
+    child_env["CVE_OUT_DIR"] = os.path.join(FINDINGS_DIR, domain, "cms", ts)
+    script = os.path.join(TOOLS_DIR, "cve_scan.sh")
+    proc = subprocess.Popen(["bash", script, domain], shell=False, cwd=BASE_DIR,
+                            env=child_env, start_new_session=True)
+    try:
+        proc.wait(timeout=1200)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        log("err", f"CMS exploit scan timed out for {domain}")
+        return False
+    ok = proc.returncode == 0
+    _write_pointer(domain, "cms", [
+        f"CMS exploit scan ({'OK' if ok else 'ran'}): CVE templates on {domain}",
+        f"CMS fingerprints: {', '.join(cms_hits) if cms_hits else '(none detected)'}",
+    ])
+    return ok
+
+
+def run_rce_scan(domain) -> bool:
+    """Agent tool: RCE vector scan (Log4Shell/SSTI/Tomcat PUT/JBoss/shellshock
+    style payloads) via tools/zero_day_fuzzer.py --deep."""
+    if _scope_blocks_target(domain):
+        return False
+    return run_api_fuzz(domain, deep=True) and _note_rce(domain)
+
+
+def _note_rce(domain: str) -> bool:
+    """Write the RCE pointer file after a deep fuzzer pass."""
+    _write_pointer(domain, "rce", [
+        f"RCE scan (deep fuzz) completed on {domain}",
+        "Check zero_day findings + interactsh OOB callbacks for callbacks.",
+    ])
+    return True
+
+
+def run_sqlmap_targeted(domain) -> bool:
+    """Agent tool: sqlmap over recon's parameterized GET URLs (capped at 5
+    targets per run, batch mode, rate-friendly level/risk)."""
+    if _scope_blocks_target(domain):
+        return False
+    try:
+        recon_dir = _resolve_recon_dir(domain)
+    except ValueError:
+        recon_dir = os.path.join(RECON_DIR, domain)
+    urls_file = os.path.join(recon_dir, "urls", "with_params.txt")
+    if not os.path.isfile(urls_file):
+        log("err", f"No parameterized URLs for {domain} — run param discovery first.")
+        return False
+    sqlmap = shutil_which("sqlmap")
+    if not sqlmap:
+        log("err", "sqlmap is not installed — install_tools.sh or apt install sqlmap.")
+        return False
+    with open(urls_file, encoding="utf-8", errors="replace") as fh:
+        targets = [ln.strip() for ln in fh if ln.strip().startswith("http")][:5]
+    if not targets:
+        return False
+    out_dir = os.path.join(FINDINGS_DIR, domain, "sqlmap")
+    os.makedirs(out_dir, exist_ok=True)
+    any_found = False
+    for i, url in enumerate(targets):
+        cmd = [sqlmap, "-u", url, "--batch", "--level=2", "--risk=2",
+               "--threads=4", "--timeout=15", "--output-dir", out_dir]
+        ok, output = run_cmd(cmd, cwd=BASE_DIR, timeout=1200, env=_scan_env())
+        with open(os.path.join(out_dir, f"sqlmap_{i}.txt"), "w", encoding="utf-8") as fh:
+            fh.write(output or "")
+        if "injectable" in output.lower():
+            any_found = True
+    _write_pointer(domain, "sqlmap", [
+        f"sqlmap targeted scan: {len(targets)} URLs, injectable={any_found}",
+        f"Artifacts: {out_dir}",
+    ])
+    return any_found or True
+
+
+def run_sqlmap_request_file(request_file, domain="", level=5, risk=3) -> bool:
+    """Agent tool: sqlmap against a Burp-style raw HTTP request file.
+
+    The dispatcher parses the file's Host: header and scope-gates it BEFORE
+    calling this wrapper; this wrapper only runs the scanner."""
+    sqlmap = shutil_which("sqlmap")
+    if not sqlmap:
+        log("err", "sqlmap is not installed — install_tools.sh or apt install sqlmap.")
+        return False
+    slug = domain or "adhoc"
+    out_dir = os.path.join(FINDINGS_DIR, slug, "sqlmap")
+    os.makedirs(out_dir, exist_ok=True)
+    cmd = [sqlmap, "-r", request_file, "--batch",
+           f"--level={int(level)}", f"--risk={int(risk)}",
+           "--threads=4", "--timeout=15", "--output-dir", out_dir]
+    ok, output = run_cmd(cmd, cwd=BASE_DIR, timeout=1800, env=_scan_env())
+    with open(os.path.join(out_dir, "request_file_scan.txt"), "w", encoding="utf-8") as fh:
+        fh.write(output or "")
+    return ok or "injectable" in output.lower()
+
+
+_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+
+
+def run_jwt_audit(domain) -> bool:
+    """Agent tool: JWT audit — harvest tokens from recon artifacts, then run
+    tools/jwt_scanner.py --analyze --alg-none on each (alg=none, RS256→HS256
+    confusion, weak HMAC, forged claims)."""
+    if _scope_blocks_target(domain):
+        return False
+    try:
+        recon_dir = _resolve_recon_dir(domain)
+    except ValueError:
+        recon_dir = os.path.join(RECON_DIR, domain)
+    if not os.path.isdir(recon_dir):
+        log("err", f"No recon data found for {domain}. Run recon first.")
+        return False
+
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for root, _dirs, files in os.walk(recon_dir):
+        if "scope" in root or "js_crawl" in root:
+            continue
+        for fn in files:
+            if not fn.endswith((".txt", ".json", ".log")):
+                continue
+            path = os.path.join(root, fn)
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    data = fh.read(2_000_000)
+            except OSError:
+                continue
+            for tok in _JWT_RE.findall(data):
+                if tok not in seen:
+                    seen.add(tok)
+                    tokens.append(tok)
+            if len(tokens) >= 10:
+                break
+        if len(tokens) >= 10:
+            break
+    if not tokens:
+        log("info", f"No JWT tokens found in recon artifacts for {domain}.")
+        _write_pointer(domain, "jwt", ["JWT audit: no tokens found in recon artifacts."])
+        return False
+
+    script = os.path.join(TOOLS_DIR, "jwt_scanner.py")
+    out_dir = os.path.join(FINDINGS_DIR, domain, "jwt")
+    os.makedirs(out_dir, exist_ok=True)
+    report_lines = [f"JWT audit for {domain}: {len(tokens)} unique token(s)"]
+    for i, tok in enumerate(tokens[:10]):
+        ok, output = run_cmd(["python3", script, tok, "--analyze", "--alg-none"],
+                             cwd=BASE_DIR, timeout=120, env=_scan_env())
+        report_lines.append(f"--- token[{i}] (scan {'ok' if ok else 'flagged/errored'}) ---")
+        report_lines.extend((output or "").splitlines()[:40])
+    with open(os.path.join(out_dir, "jwt_audit.txt"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(report_lines) + "\n")
+    _write_pointer(domain, "jwt", [
+        f"JWT audit: {len(tokens)} token(s) analyzed",
+        f"Artifacts: {out_dir}/jwt_audit.txt",
+    ])
+    return True
 
 
 def generate_reports(domain):

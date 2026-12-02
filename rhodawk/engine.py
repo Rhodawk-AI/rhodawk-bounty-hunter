@@ -1270,6 +1270,7 @@ def cmd_recon(args):
 
         info("Running AI surface analysis...")
         brain = _get_brain()
+        _configure_brain_telemetry(target)
         result = brain.analyze_recon(str(recon_dir) if recon_dir.exists() else target)
         # Step 1C: brain._stream already prints the analysis live — printing the
         # return value here duplicated the entire report (once before the
@@ -1471,6 +1472,7 @@ def cmd_hunt(args):
         # AI analysis
         info("Phase 3: AI analysis...")
         brain = _get_brain()
+        _configure_brain_telemetry(host)
         findings_dir = FINDINGS / host
         if findings_dir.exists():
             brain.interpret_scan(str(findings_dir))
@@ -1599,6 +1601,7 @@ def cmd_report(args):
 
     recon_dir = ""
     target_name = Path(findings_dir).name
+    _configure_brain_telemetry(target_name)
     candidate = RECON / target_name
     if candidate.exists():
         recon_dir = str(candidate)
@@ -1640,6 +1643,7 @@ def cmd_chain(args):
 
     if findings_dir and Path(findings_dir).exists():
         brain = _get_brain()
+        _configure_brain_telemetry(Path(findings_dir).name)
         result = brain.build_chains(findings_dir)
         if result:
             print(f"\n{result}")
@@ -1703,6 +1707,19 @@ def cmd_chat(args):
             warn("No response — check provider with: rhodawk providers")
 
 
+def _configure_brain_telemetry(target_name: str) -> None:
+    """v2.3.0 Component 6: attach the token ledger so every brain-phase LLM
+    call (analyze_recon, interpret_scan, build_chains, write_report) records
+    a component=brain|chain|validate row in
+    $RHODAWK_HOME/telemetry/<target>/token_ledger.jsonl. Best-effort."""
+    try:
+        sys.path.insert(0, str(HERE))
+        from brain import configure_brain_telemetry  # noqa: PLC0415
+        configure_brain_telemetry(target_name, home=DATA_HOME)
+    except Exception:  # noqa: BLE001 - telemetry must never break a phase
+        pass
+
+
 def cmd_status(args):
     """Show pipeline status."""
     header("Hunt Status")
@@ -1730,6 +1747,17 @@ def cmd_status(args):
     for t in report_targets[:5]:
         print(f"    {GREEN}•{NC} {t.name}: {len(list(t.glob('*.md')))} report(s)")
 
+    # v2.3.0 Component 3: one-line 24h token spend summary when telemetry
+    # exists (ledger under $RHODAWK_HOME/telemetry/<slug>/token_ledger.jsonl).
+    try:
+        sys.path.insert(0, str(HERE))
+        from telemetry import format_spend_line  # noqa: PLC0415
+        spend_line = format_spend_line(days=1, home=DATA_HOME)
+        if spend_line:
+            print(f"\n  {BOLD}Token spend:{NC} {spend_line}")
+    except Exception:  # noqa: BLE001 - telemetry is best-effort
+        pass
+
     print(f"\n  {BOLD}Provider:{NC} ", end="")
     # quiet=True: status is a passive inspection — a refused local Ollama
     # probe must not spew "[Brain] Ollama connection failed ..." noise above
@@ -1741,6 +1769,55 @@ def cmd_status(args):
         print(f"{GREEN}{client.description}{model_note}{NC}")
     else:
         print(f"{RED}not configured{NC} — run: rhodawk setup")
+    print()
+
+def cmd_telemetry(args):
+    """v2.3.0 Component 3: token/USD spend report from the append-only ledger.
+
+    rhodawk telemetry [--target <t>] [--days 1] [--json] — reports tokens,
+    estimated USD spend, turns, avg cost/turn and WITHIN_BUDGET / OVER_BUDGET
+    against the $5.00/day default."""
+    sys.path.insert(0, str(HERE))
+    days = int(getattr(args, "days", 1) or 1)
+    target = getattr(args, "target", None) or None
+    as_json = bool(getattr(args, "json", False))
+    try:
+        from telemetry import summarize, DEFAULT_MAX_DAILY_COST_USD  # noqa: PLC0415
+        data = summarize(home=DATA_HOME, target=target, days=days)
+    except Exception as exc:  # noqa: BLE001 - telemetry must not crash the CLI
+        err(f"telemetry unavailable: {exc}")
+        sys.exit(1)
+
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return
+
+    header(f"Token Telemetry (last {days}d)")
+    if not data["targets"]:
+        print(f"  No telemetry recorded yet. Ledgers live under:")
+        print(f"    $RHODAWK_HOME/telemetry/<target>/token_ledger.jsonl")
+        print(f"  Every rhodawk-agent and brain LLM call appends one row.")
+        return
+    print(f"  Targets: {len(data['targets'])}   Total spend: ${data['total_cost_usd']:.4f}")
+    for t in data["targets"]:
+        status = t["budget_status"]
+        color = GREEN if status == "WITHIN_BUDGET" else RED
+        print(f"\n  {BOLD}{t['target']}{NC}  [{color}{status}{NC} "
+              f"vs ${DEFAULT_MAX_DAILY_COST_USD:.2f}/day]")
+        print(f"    Turns:            {t['turns']} ({t['runs']} run(s))")
+        print(f"    Prompt tokens:    {t['prompt_tokens']:,}")
+        print(f"    Completion:       {t['completion_tokens']:,}")
+        print(f"    Cached tokens:    {t['cached_tokens']:,}")
+        est_note = f" ({t['estimated_usage_rows']} rows usage-estimated)" \
+            if t["estimated_usage_rows"] else ""
+        print(f"    Estimated spend:  ${t['estimated_cost_usd']:.4f}{est_note}")
+        print(f"    Avg cost/turn:    ${t['avg_cost_per_turn_usd']:.6f}")
+        comps = ", ".join(f"{k}: ${v:.4f}" for k, v in t["by_component"].items())
+        provs = ", ".join(f"{k}: ${v:.4f}" for k, v in t["by_provider"].items())
+        if comps:
+            print(f"    By component:     {comps}")
+        if provs:
+            print(f"    By provider:      {provs}")
     print()
 
 
@@ -2862,6 +2939,19 @@ def main():
         help="serve (stdio MCP), doctor, or tools",
     )
 
+    # ── Token telemetry (v2.3.0 Component 3) ─────────────────────────────
+    p_telemetry = sub.add_parser(
+        "telemetry",
+        help="Token/USD spend report (<$5/day budget visibility)",
+        aliases=["telem"],
+    )
+    p_telemetry.add_argument("--target", type=str, default=None,
+                             help="Restrict the report to one target slug")
+    p_telemetry.add_argument("--days", type=int, default=1,
+                             help="Rolling window in days (default 1 = 24h)")
+    p_telemetry.add_argument("--json", action="store_true",
+                             help="Machine-readable JSON output")
+
     # ── Scope-enforcement proxy group (v2.1.0) ─────────────────────────────────────
     p_proxy = sub.add_parser(
         "proxy",
@@ -3045,6 +3135,8 @@ def main():
         "chain":     cmd_chain,
         "chat":      cmd_chat,
         "status":    cmd_status,
+        "telemetry": cmd_telemetry,
+        "telem":     cmd_telemetry,
         "doctor":    cmd_doctor,
         "mcp":       cmd_mcp,
         "scope-compile": cmd_scope_compile,
