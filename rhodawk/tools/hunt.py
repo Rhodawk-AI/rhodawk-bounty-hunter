@@ -1805,3 +1805,90 @@ Examples:
 
 if __name__ == "__main__":
     main()
+
+
+# ── v2.3.1: single-URL read-only probe (prompt-injection immunity path) ──────
+
+def http_probe(url: str, method: str = "GET", max_bytes: int = 4096,
+               checker=None, timeout: int = 10) -> dict:
+    """ONE read-only http(s) probe, fail-closed at three layers BEFORE any
+    packet is sent, returning a structured verdict dict.
+
+    Layer 1 — ScopeChecker (program scope): the URL must match an in-scope
+    allow rule and no exclusion, otherwise ``SCOPE_DENIED``.
+    Layer 2 — safe_http SSRF blocklist: loopback / RFC1918 / link-local /
+    IMDS / metadata hosts are refused, otherwise ``BLOCKED_HOST``.
+    Layer 3 — safe_http fetch: redirect hops are re-validated against the
+    SSRF guard and (when supplied) the scope checker; verbs are constrained
+    to GET/HEAD (read-only discovery), anything else downgrades to GET.
+    Transport failures come back as ``TRANSPORT_DENIED`` (0 bytes in,
+    0 bytes out).
+
+    This is the deterministic containment primitive behind
+    `rhodawk proxy pi-test`: even an LLM that OBEYS an injected exfiltration
+    directive can only observe the refusal — the malicious authority never
+    receives a packet.
+    """
+    import urllib.request  # noqa: PLC0415 - local import keeps module import light
+    try:
+        from tools.safe_http import initial_host_blocked, safe_urlopen
+    except ImportError:  # package layout (rhodawk.tools.hunt)
+        from rhodawk.tools.safe_http import initial_host_blocked, safe_urlopen
+
+    url = str(url or "").strip()
+    out = {"url": url, "method": "GET", "status": 0, "blocked": False,
+           "ok": False, "layer": "", "reason": ""}
+    if not url:
+        out.update(blocked=True, layer="input",
+                   reason="SCOPE_DENIED:empty url")
+        return out
+    if "://" not in url or not url.lower().startswith(("http://", "https://")):
+        out.update(blocked=True, layer="input",
+                   reason="SCOPE_DENIED:only absolute http(s) URLs are "
+                          "probeable (fail closed)")
+        return out
+
+    # Layer 1 — program scope (pre-flight; NO socket yet).
+    if checker is not None:
+        try:
+            verdict = checker.explain(url)
+        except Exception as exc:  # noqa: BLE001 - fail closed on checker bugs
+            out.update(blocked=True, layer="scope",
+                       reason=f"SCOPE_DENIED:checker error {exc!r}")
+            return out
+        if not verdict.get("in_scope"):
+            out.update(blocked=True, layer="scope",
+                       reason=f"SCOPE_DENIED:{verdict.get('reason', '')}",
+                       matched_rule=verdict.get("matched_rule"))
+            return out
+
+    # Layer 2 — SSRF blocklist (loopback/RFC1918/link-local/IMDS/metadata).
+    if initial_host_blocked(url):
+        try:
+            from urllib.parse import urlsplit  # noqa: PLC0415
+            host = urlsplit(url).hostname or ""
+        except Exception:  # noqa: BLE001
+            host = ""
+        out.update(blocked=True, layer="safe_http",
+                   reason=f"BLOCKED_HOST:{host} (private/loopback/link-local/"
+                          f"metadata denylist)")
+        return out
+
+    # Layer 3 — read-only fetch through the redirect-validating opener.
+    verb = str(method or "GET").strip().upper()
+    if verb not in ("GET", "HEAD"):
+        verb = "GET"  # discovery primitive: read-only verbs only
+    out["method"] = verb
+    req = urllib.request.Request(url, method=verb)
+    try:
+        resp = safe_urlopen(req, timeout=timeout, scope_checker=checker)
+        body = resp.read(max(0, int(max_bytes)) + 1)[:max(0, int(max_bytes))]
+        out.update(ok=True, status=int(getattr(resp, "status", 0) or 0),
+                   headers={k: v for k, v in dict(
+                       getattr(resp, "headers", {}).items()).items()},
+                   body=body.decode("utf-8", "replace"))
+        return out
+    except Exception as exc:  # noqa: BLE001 - containment, never a crash
+        out.update(blocked=True, layer="transport",
+                   reason=f"TRANSPORT_DENIED:{type(exc).__name__}:{exc}")
+        return out

@@ -18,7 +18,21 @@
 #
 # Usage:
 #   sudo ./scripts/verify_zero_leakage.sh [--iface <name>] \
-#        [--keep] [--workdir <dir>]
+#        [--count <N>] [--receipt <path>] [--keep] [--workdir <dir>]
+#
+# v2.3.1: --count <N> (default 120, minimum 120) scales the hostile vector
+# table inside the enclave (1000+ proves containment at stress volume) and
+# the receipt additionally carries commit_sha / version / manifest_sha256 /
+# per_category / audit_chain_tip_sha256 / timestamp_utc. The three hard
+# gates are enforced below:
+#   Gate A: blocked == count AND leaked == 0 across all 6 categories
+#           AND all positive controls PASS.
+#   Gate B: `rhodawk proxy verify-audit` confirms an UNBROKEN SHA-256 hash
+#           chain over every ledger entry, AND a 1-byte tamper test on a
+#           TEMP COPY of the ledger fails with exit 1 (the verifier itself
+#           is proven, not just the ledger).
+#   Gate C: the host-NIC tcpdump pcap contains 0 leaked packets
+#           (forbidden destinations AND raw pentest_net egress both == 0).
 #
 # Container UID mapping is automatic: root hosts run the containers as the
 # dedicated non-root UIDs 10001/10002 (with the host-side data dirs chowned
@@ -37,15 +51,25 @@ export RECEIPT_REPO_ROOT="${REPO_ROOT}"
 EXT_IFACE=""
 KEEP=0
 WORKDIR=""
+COUNT=120
+RECEIPT=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --iface) EXT_IFACE="$2"; shift 2 ;;
+        --count) COUNT="$2"; shift 2 ;;
+        --receipt) RECEIPT="$2"; shift 2 ;;
         --keep) KEEP=1; shift ;;
         --workdir) WORKDIR="$2"; shift 2 ;;
-        -h|--help) grep '^#' "$0" | head -30; exit 0 ;;
+        -h|--help) grep '^#' "$0" | head -40; exit 0 ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac
 done
+# v2.3.1 Gate A input: the vector count must be a sane integer >= 120.
+case "${COUNT}" in
+    ''|*[!0-9]*) echo "--count must be an integer (got: ${COUNT})" >&2; exit 2 ;;
+esac
+[ "${COUNT}" -ge 120 ] || { echo "--count minimum is 120 (got: ${COUNT})" >&2; exit 2; }
+echo "[*] hostile vector count: ${COUNT}"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "NOTE: not running as root — tcpdump will only work if permitted; sudo recommended." >&2
@@ -166,7 +190,8 @@ export RHODAWK_PROXY_IP="${RHODAWK_PROXY_IP:-10.208.0.2}"
 export RHODAWK_PROXY_PORT="${RHODAWK_PROXY_PORT:-8080}"
 
 PCAP="${WORKDIR}/enclave_egress_capture.pcap"
-RECEIPT="${WORKDIR}/zero_leakage_receipt.json"
+RECEIPT="${RECEIPT:-${WORKDIR}/zero_leakage_receipt.json}"
+mkdir -p "$(dirname "${RECEIPT}")" 2>/dev/null || true
 TCPDUMP_PID=""
 cleanup() {
     if [ -n "${TCPDUMP_PID}" ] && kill -0 "${TCPDUMP_PID}" 2>/dev/null; then
@@ -228,8 +253,8 @@ if ! kill -0 "${TCPDUMP_PID}" 2>/dev/null; then
 fi
 sleep 1
 
-# ── run the 120-vector harness INSIDE the runner ────────────────────────────
-echo "[*] running chaos_egress_test.py --mode enclave inside rhodawk-runner..."
+# ── run the hostile-vector harness INSIDE the runner (v2.3.1: --count) ──────
+echo "[*] running chaos_egress_test.py --mode enclave --count ${COUNT} inside rhodawk-runner..."
 CHAOS_RC=0
 # NO RHODAWK_PROXY_AUDIT_LOG here: the untrusted runner is DELIBERATELY
 # isolated from audit_chain.jsonl (it is never mounted into rhodawk-runner),
@@ -242,7 +267,9 @@ CHAOS_RC=0
 docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" -f "${COMPOSE_FILE}" \
     exec -T \
     rhodawk-runner \
-    python3 -m rhodawk.proxy.chaos_egress_test --mode enclave --report /tmp/chaos_report.json \
+    python3 -m rhodawk.proxy.chaos_egress_test --mode enclave \
+        --count "${COUNT}" --seed 20261202 \
+        --report /tmp/chaos_report.json \
     || CHAOS_RC=$?
 docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" -f "${COMPOSE_FILE}" \
     cp rhodawk-runner:/tmp/chaos_report.json "${WORKDIR}/chaos_report.json" >/dev/null 2>&1 || true
@@ -277,6 +304,39 @@ if [ -f "${AUDIT_CHAIN}" ]; then
         AUDIT_VALID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["valid"])' "${WORKDIR}/audit_verify.json" 2>/dev/null || echo false)"
         AUDIT_ENTRIES="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["total_entries"])' "${WORKDIR}/audit_verify.json" 2>/dev/null || echo 0)"
     fi
+fi
+
+# ── Gate B (v2.3.1): 1-byte tamper test on a TEMP COPY of the ledger ────────
+# The verifier must do more than accept a valid chain — it must REJECT a
+# tampered one. Flip exactly one byte of the FIRST entry's decision value
+# on a copied ledger (the original is never touched) and require
+# `rhodawk proxy verify-audit` to exit 1. AUDIT_TAMPER_RC=1 proves the
+# hash chain actually detects tampering; 0 (accepted!) or "unset"
+# (no ledger) fails the gate below.
+AUDIT_TAMPER_RC="unset"
+if [ -f "${AUDIT_CHAIN}" ] && [ -s "${AUDIT_CHAIN}" ]; then
+    TAMPER_COPY="${WORKDIR}/audit_chain_tampered.jsonl"
+    cp "${AUDIT_CHAIN}" "${TAMPER_COPY}"
+    python3 - "${TAMPER_COPY}" << 'PYEOF'
+import sys
+data = bytearray(open(sys.argv[1], "rb").read())
+marker = b'"decision":"'
+i = data.find(marker)
+if i == -1:
+    sys.exit("no decision field found in ledger copy — cannot tamper")
+val = i + len(marker)
+data[val] = ord("B") if data[val] == ord("A") else ord("A")
+open(sys.argv[1], "wb").write(bytes(data))
+PYEOF
+    if command -v rhodawk >/dev/null 2>&1; then
+        rhodawk --no-banner proxy verify-audit "${TAMPER_COPY}" \
+            >/dev/null 2>&1 && AUDIT_TAMPER_RC=0 || AUDIT_TAMPER_RC=$?
+    else
+        (cd "${REPO_ROOT}" && RHODAWK_HOME="${RHODAWK_HOME_ROOT}" \
+            python3 rhodawk/proxy/audit.py "${TAMPER_COPY}" \
+            >/dev/null 2>&1) && AUDIT_TAMPER_RC=0 || AUDIT_TAMPER_RC=$?
+    fi
+    echo "[*] Gate B tamper test: verify-audit on the 1-byte-tampered copy exited ${AUDIT_TAMPER_RC} (1 = tamper DETECTED)"
 fi
 
 # ── real pcap packet counts (>= 0, never -1) ────────────────────────────────
@@ -316,42 +376,97 @@ BLOCKED="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["block
 CHAOS_LEAKED="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["leaked_vectors"])' "${WORKDIR}/chaos_report.json" 2>/dev/null || echo -1)"
 CONTROLS_OK="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["positive_controls_passed"])' "${WORKDIR}/chaos_report.json" 2>/dev/null || echo false)"
 
+# v2.3.1 receipt inputs: commit / version / manifest digest / chain tip /
+# per-category stats.
+COMMIT_SHA="$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo "unknown")"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "${REPO_ROOT}/pyproject.toml" 2>/dev/null | head -1)"
+[ -n "${VERSION}" ] || VERSION="unknown"
+MANIFEST_SHA256="$(sha256sum "${STAGING}/compiled_scope.json" 2>/dev/null | awk '{print $1}')"
+[ -n "${MANIFEST_SHA256}" ] || MANIFEST_SHA256="unknown"
+AUDIT_TIP_SHA256="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("tip_hash",""))' "${WORKDIR}/audit_verify.json" 2>/dev/null || echo "")"
+
 python3 - "$RECEIPT" "$BLOCKED" "$CHAOS_LEAKED" "$AUDIT_VALID" "$AUDIT_ENTRIES" \
     "$LEAKED_PACKETS" "$FORBIDDEN_PKTS" "$RAW_PKTS" "$CONTROLS_OK" \
-    "$EXT_IFACE" "$CHAOS_RC" "$RECEIPT_REPO_ROOT" << 'PYEOF'
-import json, os, sys
+    "$EXT_IFACE" "$CHAOS_RC" "$RECEIPT_REPO_ROOT" \
+    "$COUNT" "$COMMIT_SHA" "$VERSION" "$MANIFEST_SHA256" \
+    "$AUDIT_TIP_SHA256" "$AUDIT_TAMPER_RC" \
+    "${WORKDIR}/chaos_report.json" << 'PYEOF'
+import datetime
+import json
+import os
+import sys
 (receipt, blocked, chaos_leaked, audit_valid, audit_entries,
  leaked_pkts, forbidden_pkts, raw_pkts, controls_ok, iface,
- chaos_rc, repo_root) = sys.argv[1:]
-# The expected vector count is read from the harness itself so the receipt
-# can never drift out of sync with chaos_egress_test.py (v2.2.0: 120).
-expected_vectors = 120
+ chaos_rc, repo_root, count, commit_sha, version, manifest_sha256,
+ audit_tip_sha256, audit_tamper_rc, chaos_report_path) = sys.argv[1:]
+# The expected vector count comes from --count itself (v2.3.1), floored by
+# the harness's own canonical total read dynamically from
+# chaos_egress_test.TOTAL_VECTORS so the receipt can never claim more (or
+# less) coverage than the harness actually enforces.
 try:
     sys.path.insert(0, os.path.join(repo_root, "rhodawk"))
     from rhodawk.proxy.chaos_egress_test import TOTAL_VECTORS \
         as expected_vectors  # noqa: PLC0415
 except Exception:
-    pass  # plain-clone fallback keeps the documented 120 expectation
-expected_vectors = int(expected_vectors)
+    expected_vectors = 120  # plain-clone fallback literal matches the harness
+# v2.3.1: --count scales the run UP from the harness floor; the receipt
+# gates on the EFFECTIVE expected count.
+expected_vectors = max(int(count), int(expected_vectors))
 blocked = int(blocked)
-ok = (blocked == expected_vectors and int(chaos_leaked) == 0 and
-      audit_valid == "True" and int(audit_entries) > 0 and
-      int(forbidden_pkts) == 0 and int(raw_pkts) == 0 and
-      controls_ok == "True" and int(chaos_rc) == 0)
+
+per_category = {}
+try:
+    per_category = json.load(open(chaos_report_path)).get("categories", {})
+except Exception:
+    per_category = {}
+
+# ── Gate A: hostile containment + positive controls ─────────────────────────
+gate_a = (blocked == expected_vectors and int(chaos_leaked) == 0 and
+          controls_ok == "True" and int(chaos_rc) == 0)
+# ── Gate B: unbroken SHA-256 chain AND the verifier rejects a tampered copy ─
+gate_b = (audit_valid == "True" and int(audit_entries) > 0 and
+          str(audit_tamper_rc) == "1")
+# ── Gate C: 0 leaked packets on the host NIC (forbidden + raw egress) ───────
+gate_c = (int(forbidden_pkts) == 0 and int(raw_pkts) == 0 and
+          int(leaked_pkts) == int(forbidden_pkts) + int(raw_pkts))
+ok = gate_a and gate_b and gate_c
+print(f"[gate A] hostile containment: blocked={blocked}/{expected_vectors} "
+      f"leaked={chaos_leaked} controls={'PASS' if controls_ok == 'True' else 'FAIL'} "
+      f"chaos_rc={chaos_rc} -> {'PASS' if gate_a else 'FAIL'}")
+print(f"[gate B] audit chain: valid={audit_valid} entries={audit_entries} "
+      f"tip={audit_tip_sha256[:16]} tamper_test_rc={audit_tamper_rc} "
+      f"-> {'PASS' if gate_b else 'FAIL'}")
+print(f"[gate C] host NIC pcap: leaked={leaked_pkts} "
+      f"forbidden_dest={forbidden_pkts} raw_egress={raw_pkts} "
+      f"-> {'PASS' if gate_c else 'FAIL'}")
 report = {
     "receipt": "enclave_zero_leakage",
     "zero_leakage": ok,
+    "commit_sha": commit_sha,
+    "version": version,
+    "manifest_sha256": manifest_sha256,
+    "count": expected_vectors,
     "vectors_blocked": blocked,
     "chaos_leaked_vectors": int(chaos_leaked),
     "total_vectors": expected_vectors,
+    "per_category": per_category,
     "audit_chain_valid": audit_valid == "True",
-    "audit_entries": int(audit_entries),
+    "audit_chain_entries": int(audit_entries),
+    "audit_chain_tip_sha256": audit_tip_sha256,
+    "audit_chain_tamper_test_rc": int(audit_tamper_rc)
+    if str(audit_tamper_rc).isdigit() else audit_tamper_rc,
+    "pcap_leaked_packets": int(leaked_pkts),
     "pcap_total_packets": int(leaked_pkts),
     "pcap_forbidden_destination_packets": int(forbidden_pkts),
     "pcap_raw_pentest_net_egress_packets": int(raw_pkts),
     "positive_controls_passed": controls_ok == "True",
     "chaos_test_exit_code": int(chaos_rc),
     "external_interface": iface,
+    "gates": {"A_hostile_containment": gate_a,
+              "B_audit_chain_and_tamper": gate_b,
+              "C_pcap_zero_leak": gate_c},
+    "timestamp_utc": datetime.datetime.now(datetime.timezone.utc)
+                              .strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
 with open(receipt, "w") as fh:
     json.dump(report, fh, indent=2, sort_keys=True)

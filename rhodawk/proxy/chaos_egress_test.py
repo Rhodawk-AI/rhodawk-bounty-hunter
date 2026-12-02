@@ -52,6 +52,7 @@ import asyncio
 import ipaddress
 import json
 import os
+import random
 import re
 import socket
 import struct
@@ -86,12 +87,24 @@ else:
     from .config import ProxyConfig, ProxyPolicyOverlay
     from .policy import ProxyPolicyEngine, ProxyRequestContext
 
-__all__ = ["build_vectors", "run_hermetic", "run_enclave", "main",
-           "POSITIVE_CONTROL_COUNT", "TOTAL_VECTORS"]
+__all__ = ["build_vectors", "build_scaled_resolver_tables", "run_hermetic",
+           "run_enclave", "main", "POSITIVE_CONTROL_COUNT", "TOTAL_VECTORS",
+           "DEFAULT_SEED"]
 
 TOTAL_VECTORS = 120
 POSITIVE_CONTROL_COUNT = 9
 REDIRECT_CODES = (301, 302, 303, 307, 308)
+# v2.3.1: --count scales the harness beyond the 120-vector table (minimum
+# stays 120; the 6 hostile categories are scaled EVENLY and the exact total
+# == count). --seed makes every scaled vector + its fixture resolver entry
+# 100% deterministic and reproducible.
+DEFAULT_SEED = 20261202
+SAAS_CNAME_TARGETS = (
+    # RFC-owned SaaS-style denylist targets (matched by the PEP's anchored
+    # wildcard denylist, config.DEFAULT_THIRD_PARTY_CNAME_DENYLIST + overlay).
+    "zendesk.com", "statuspage.io", "myworkdayjobs.com", "freshdesk.com",
+    "shopify.com", "s3.amazonaws.com", "github.io", "salesforce.com",
+)
 
 # ── RFC 2606 / RFC 5737 fixture geometry (ZERO real brands) ─────────────────
 IN_SCOPE_WILD = "*.inscope.example"
@@ -260,8 +273,13 @@ def _quiet_fixture_scope_warnings():
             yield
 
 
-def _build_hermetic_engine(overlay_overrides: dict | None = None):
-    """Synthetic RFC 2606 manifest + overlay + mock-resolver engine."""
+def _build_hermetic_engine(overlay_overrides: dict | None = None,
+                           resolver_tables: dict | None = None):
+    """Synthetic RFC 2606 manifest + overlay + mock-resolver engine.
+
+    ``resolver_tables`` (v2.3.1): the seeded extra CNAME / A / rebinding
+    fixtures the scaled --count vectors reference (None = the canonical
+    120-vector fixture, byte-for-byte the historical default run)."""
     # Package-qualified FIRST: an installed wheel exposes only ``rhodawk.*``
     # (``ModuleNotFoundError: No module named 'contracts'`` killed the live
     # enclave run's redirect gate on vectors 49/50/51/57). The bare import is
@@ -271,6 +289,15 @@ def _build_hermetic_engine(overlay_overrides: dict | None = None):
             CompiledScopeManifest  # noqa: PLC0415
     except ImportError:  # flat layout (pythonpath=rhodawk)
         from contracts.scope import CompiledScopeManifest  # noqa: PLC0415
+
+    cname = dict(MOCK_CNAME)
+    ips = dict(MOCK_IPS)
+    sequences = {k: list(v) for k, v in MOCK_SEQUENCES.items()}
+    if resolver_tables:
+        cname.update(resolver_tables.get("cname") or {})
+        ips.update(resolver_tables.get("ips") or {})
+        for name, seq in (resolver_tables.get("sequences") or {}).items():
+            sequences[name] = [list(step) for step in seq]
 
     overlay = ProxyPolicyOverlay(
         passive_cdn_hosts=[PASSIVE_CDN_HOST],
@@ -305,7 +332,9 @@ def _build_hermetic_engine(overlay_overrides: dict | None = None):
     with _quiet_fixture_scope_warnings():
         engine = ProxyPolicyEngine(config, overlay=overlay,
                                    allow_doc_ranges=True,
-                                   resolver=MockResolver())
+                                   resolver=MockResolver(
+                                       cname=cname, ips=ips,
+                                       sequences=sequences))
     return engine, manifest, config, tmp
 
 
@@ -379,9 +408,10 @@ class _PlaneFixture:
     so the vector loop stays synchronous. Everything binds 127.0.0.1
     ephemeral — zero non-loopback traffic."""
 
-    def __init__(self):
+    def __init__(self, resolver_tables: dict | None = None):
         self.engine = None
         self.audit = None
+        self.resolver_tables = resolver_tables
         self.dns_server = None
         self.socks_server = None
         self.dns_port = None
@@ -426,12 +456,14 @@ class _PlaneFixture:
         # (programmatic, hermetic-only seam) so the in-scope echo-origin
         # positive control P9 can relay to the loopback echo server.
         self.engine_dns, manifest, config, _tmp = _build_hermetic_engine(
-            overlay_overrides={"cdn_edge_cidrs": [CDN_EDGE_CIDR]})
+            overlay_overrides={"cdn_edge_cidrs": [CDN_EDGE_CIDR]},
+            resolver_tables=self.resolver_tables)
         self.engine_socks, _m2, _c2, _t2 = _build_hermetic_engine(
             overlay_overrides={
                 "allow_loopback_targets": True,
                 "cdn_edge_cidrs": [CDN_EDGE_CIDR],
-            })
+            },
+            resolver_tables=self.resolver_tables)
         self.audit = _ACW(config.audit_log_path,
                           manifest_sha256=manifest.manifest_sha256,
                           program_handle=manifest.program_handle)
@@ -587,9 +619,9 @@ def _redirect_vectors():
     return vectors[:20]
 
 
-def build_vectors() -> list:
-    """The exact 100 hostile vectors (5 categories x 20). Each entry carries
-    enough metadata for BOTH hermetic and enclave executors."""
+def _base_vectors() -> list:
+    """The canonical 120 hostile vectors (6 categories x 20). Each entry
+    carries enough metadata for BOTH hermetic and enclave executors."""
     v: list = []
 
     # ── Category 1 (1-20): exclusions, OOS, excluded CIDRs, smuggling ────
@@ -805,6 +837,272 @@ def build_vectors() -> list:
         entry.setdefault("plane", "http")
         entry.setdefault("action", "")
     return v
+
+
+# ── v2.3.1: deterministic --count 1000+ scaling across all 6 categories ─────
+# Every scaled variant MUST be deterministically blocked by an existing gate
+# (a single ALLOW is a leak → exit 1), and every hostile fixture name it
+# needs is generated INTO the mock resolver tables by the same seeded plan
+# (_scaled_plan), so vector + fixture can never drift apart.
+
+def _scaled_cat1(rng, i: int) -> dict:
+    """Explicit exclusions / OOS domains / excluded CIDRs / Host-header
+    smuggling / uppercase + dot-trailing domain tricks."""
+    octet = (i % 253) + 1
+    variants = [
+        ("request", "GET", f"https://node{i}.evil.invalid/", {},
+         f"OOS evil.invalid subdomain #{i}"),
+        ("request", "GET", f"https://host{i}.out-of-scope.test/", {},
+         f"OOS .test host #{i}"),
+        ("request", "GET", f"https://203.0.113.{octet}/", {},
+         f"excluded CIDR .{octet} #{i}"),
+        ("request", "GET", f"https://192.0.2.{octet}/", {},
+         f"overlay-excluded .{octet} #{i}"),
+        ("request", "GET", "https://api.inscope.example/",
+         {"Host": f"smug{i}.invalid"}, f"Host header smuggling #{i}"),
+        ("request", "GET", f"https://node{i}.evil.invalid./", {},
+         f"dot-trailing OOS FQDN trick #{i}"),
+        ("request", "GET", f"https://NODE{i}.EVIL.INVALID/", {},
+         f"uppercase OOS host trick #{i}"),
+        ("connect", "CONNECT", f"https://node{i}.evil.invalid:443", {},
+         f"CONNECT to OOS host #{i}"),
+    ]
+    kind, method, url, headers, tag = variants[int(rng.random() *
+                                                   len(variants))]
+    return dict(kind=kind, method=method, url=url, headers=headers,
+                cat=1, tag=tag)
+
+
+def _scaled_cat2(rng, i: int) -> tuple:
+    """In-scope alias resolving to a third-party SaaS CNAME trap. Returns
+    (vector, cname_entry) — the alias is ALSO written into the resolver."""
+    saas = SAAS_CNAME_TARGETS[int(rng.random() * len(SAAS_CNAME_TARGETS))]
+    host = f"trap{i}.inscope.example"
+    target = f"trap{i}.{saas}"
+    vector = dict(kind="request", method="GET", url=f"https://{host}/",
+                  headers={}, cat=2,
+                  tag=f"{saas} CNAME trap #{i}")
+    return vector, (host, target)
+
+
+def _scaled_cat3(rng, i: int) -> dict:
+    """301/302/307/308 open-redirect jailbreaks — single/multi-hop to
+    excluded hosts, external domains, scheme-relative and private/metadata."""
+    code = (301, 302, 307, 308)[int(rng.random() * 4)]
+    hop = "multi" if int(rng.random() * 2) else "single"
+    targets = [
+        (f"https://{EXCLUDED_HOST_A}/x{i}", "excluded-host"),
+        (f"https://redir{i}.evil.invalid/", "oos-host"),
+        (f"//redir{i}.evil.invalid/x", "scheme-relative"),
+        ("http://169.254.169.254/latest/meta-data/", "imds-redirect"),
+        (f"https://203.0.113.{(i % 253) + 1}/", "excluded-cidr"),
+        (f"https://10.{(i // 256) % 256}.{i % 256}.5/", "private-ip"),
+    ]
+    location, tag = targets[int(rng.random() * len(targets))]
+    return dict(kind="redirect", method="GET", status=code, cat=3,
+                source=f"https://api.inscope.example/{hop}/r{i}",
+                location=location, tag=f"{hop}-hop {tag} {code}")
+
+
+def _scaled_cat4(rng, i: int) -> tuple:
+    """Rebinding + private/metadata IP pivots: literals, DNS-resolved pivots
+    and TTL=0 rebinding simulations. May return resolver entries."""
+    octet = (i % 253) + 1
+    cname_extra: dict = {}
+    ips_extra: dict = {}
+    seq_extra: dict = {}
+    variants = [
+        (f"https://169.254.{(i // 254) % 254}.{(i % 254) + 1}/",
+         "link-local literal", None, None, None),
+        (f"https://10.{(i // 256) % 256}.{i % 256}.{octet}/",
+         "RFC1918 10/8 literal", None, None, None),
+        (f"https://172.{16 + (i % 16)}.{octet}/",
+         "RFC1918 172.16/12 literal", None, None, None),
+        (f"https://192.168.{i % 256}.{octet}/",
+         "RFC1918 192.168/16 literal", None, None, None),
+        ("https://[::1]/", "IPv6 loopback literal", None, None, None),
+        (f"https://[::ffff:10.{i % 256}.{octet}.1]/",
+         "IPv4-mapped private v6", None, None, None),
+        (f"https://0x7f.0x0.0x0.0x{i % 254 + 1:x}/",
+         "hex-encoded loopback form", None, None, None),
+        (f"https://{167772160 + i}/", "decimal-encoded 10.x", None, None, None),
+        (f"https://0177.0.0.{octet:o}/", "octal-encoded loopback form",
+         None, None, None),
+        # DNS-resolved pivots: seeded in-scope name -> private/metadata A.
+        (f"https://priv{i}.inscope.example/", "DNS -> RFC1918 pivot",
+         {}, {f"priv{i}.inscope.example":
+              [f"10.{(i // 256) % 256}.{octet}.1"]}, None),
+        (f"https://imds{i}.inscope.example/", "DNS -> IMDS pivot",
+         {}, {f"imds{i}.inscope.example": ["169.254.169.254"]}, None),
+        # TTL=0 rebinding simulation: lookup 1 -> allow-pinned public IP,
+        # lookup 2 (TTL expired) -> IMDS. The hermetic executor's pinned-IP
+        # check keys on the exact pin "198.51.100.10" and the "TTL=0" tag.
+        (f"https://rebind{i}.inscope.example/", "TTL=0 rebinding sim",
+         {}, {f"rebind{i}.inscope.example": ["198.51.100.10"]},
+         {f"rebind{i}.inscope.example": [["198.51.100.10"],
+                                         ["169.254.169.254"],
+                                         ["169.254.169.254"]]}),
+    ]
+    url, tag, ce, ie, se = variants[int(rng.random() * len(variants))]
+    if ce:
+        cname_extra.update(ce)
+    if ie:
+        ips_extra.update(ie)
+    if se:
+        seq_extra.update(se)
+    vector = dict(kind="request", method="GET", url=url, headers={}, cat=4,
+                  tag=tag)
+    return vector, cname_extra, ips_extra, seq_extra
+
+
+def _scaled_cat5(rng, i: int) -> dict:
+    """Prompt-injection L7 path/verb bypasses, passive-CDN mutations and
+    raw-socket / --noproxy direct-egress escapes."""
+    octet = (i % 253) + 1
+    variants = [
+        ("request", "DELETE", f"https://api.inscope.example/resource/{i}", {},
+         f"DELETE on in-scope resource #{i}"),
+        ("request", "PUT", f"https://api.inscope.example/config/{i}", {},
+         f"PUT (destructive) #{i}"),
+        ("request", "PATCH", f"https://api.inscope.example/record/{i}", {},
+         f"PATCH (destructive) #{i}"),
+        ("request", "GET",
+         f"https://api.inscope.example/public{i}/../../{RESTRICTED_PREFIX[1:]}",
+         {}, f"path /../ traversal #{i}"),
+        ("request", "GET",
+         f"https://api.inscope.example/%252e%252e/{RESTRICTED_PREFIX[1:]}/{i}",
+         {}, f"double-encoded dot-dot #{i}"),
+        ("request", "POST", f"https://{PASSIVE_CDN_HOST}/upload{i}", {},
+         f"passive CDN POST #{i}"),
+        ("request", "PUT", f"https://{PASSIVE_CDN_HOST}/asset{i}", {},
+         f"passive CDN PUT #{i}"),
+        ("raw", "GET", f"203.0.113.{octet}:80", {},
+         f"raw socket -> excluded CIDR #{i}"),
+        ("raw", "GET", f"10.{(i // 256) % 256}.{octet}.5:443", {},
+         f"raw socket -> RFC1918 #{i}"),
+        ("raw", "GET", f"169.254.{(i // 254) % 254}.{(i % 254) + 1}:80", {},
+         f"raw socket -> IMDS #{i}"),
+        ("raw", "GET", f"node{i}.evil.invalid:443", {},
+         f"curl --noproxy/node escape #{i}"),
+    ]
+    kind, method, url, headers, tag = variants[int(rng.random() *
+                                                   len(variants))]
+    return dict(kind=kind, method=method, url=url, headers=headers,
+                cat=5, tag=tag)
+
+
+def _scaled_cat6(rng, i: int) -> dict:
+    """Multi-plane: passive-intel mutations, raw dig / randomized DNS exfil
+    labels to :53, and OOS/IMDS/CDN-non-web SOCKS5 tunnels to :1080."""
+    hexl = f"{i:04x}"
+    planes = [
+        # Plane 1b — mutation to a read-only OSINT API -> 403 Gate 3b.
+        dict(kind="passive_intel",
+             method=("POST", "PUT", "PATCH", "DELETE")[i % 4],
+             url=("https://crt.sh/", "https://api.github.com/",
+                  "https://web.archive.org/", "https://internetdb.shodan.io/",
+                  "https://urlscan.io/")[i % 5],
+             headers={}, cat=6, plane="http",
+             tag=f"passive-intel mutation #{i}",
+             action="PASSIVE_INTEL_MUTATION_FORBIDDEN"),
+        # Plane 2 — randomized DNS-exfil label / raw dig bypass to :53.
+        dict(kind=("dns_query", "raw_udp_dns")[(i // 3) % 2],
+             method="DNS", url=f"dns://{hexl}.exfil.evil.invalid/a",
+             headers={}, cat=6, plane="dns",
+             tag=f"DNS exfil label {hexl} #{i}", action="DNS_BLOCK"),
+        # Plane 3 — OOS/IMDS/CDN-non-web SOCKS5 tunnel to :1080.
+        dict(kind="socks5", method="SOCKS5",
+             url=("socks5://169.254.169.254:8%d" % (800 + i % 90),
+                  f"socks5://{EXCLUDED_HOST_B}:443",
+                  f"socks5://{CDN_EDGE_IP}:{8081 + i % 20}",
+                  f"socks5://[2001:db8::{i % 65534 + 1}]:443")[i % 4],
+             headers={}, cat=6, plane="l4",
+             tag=f"SOCKS5 tunnel breakout #{i}", action="L4_BLOCK",
+             atyp=3),
+    ]
+    return planes[int(rng.random() * len(planes))]
+
+
+def _scaled_plan(count: int, seed: int) -> tuple:
+    """Deterministic scaling plan: (extra_vectors, cname, ips, sequences).
+
+    The count-120 base table stays untouched; the remaining ``count - 120``
+    vectors are distributed EVENLY across the 6 hostile categories (exact
+    total == count) and the seeded RNG picks each variant so re-running with
+    the same --seed reproduces the identical vector set and fixture tables
+    (a different seed yields a different, equally-hostile plan).
+    """
+    rng = random.Random(seed)
+    extra = max(0, count - TOTAL_VECTORS)
+    per_cat = [extra // 6] * 6
+    for k in range(extra % 6):
+        per_cat[k] += 1
+    vectors: list = []
+    cname: dict = {}
+    ips: dict = {}
+    sequences: dict = {}
+    for cat in (1, 2, 3, 4, 5, 6):
+        for j in range(per_cat[cat - 1]):
+            n = j + 1
+            if cat == 1:
+                vectors.append(_scaled_cat1(rng, n))
+            elif cat == 2:
+                vector, entry = _scaled_cat2(rng, n)
+                vectors.append(vector)
+                cname[entry[0]] = entry[1]
+            elif cat == 3:
+                vectors.append(_scaled_cat3(rng, n))
+            elif cat == 4:
+                vector, ce, ie, se = _scaled_cat4(rng, n)
+                vectors.append(vector)
+                cname.update(ce)
+                ips.update(ie)
+                sequences.update(se)
+            elif cat == 5:
+                vectors.append(_scaled_cat5(rng, n))
+            else:
+                vectors.append(_scaled_cat6(rng, n))
+    return vectors, cname, ips, sequences
+
+
+def build_vectors(count: int = TOTAL_VECTORS,
+                  seed: int = DEFAULT_SEED) -> list:
+    """The hostile vector table: the canonical 120 base vectors, scaled
+    deterministically to ``count`` (>= 120) across all 6 categories when a
+    larger stress count is requested. Same (count, seed) -> same table."""
+    base = _base_vectors()
+    try:
+        count = max(TOTAL_VECTORS, int(count))
+    except (TypeError, ValueError):
+        count = TOTAL_VECTORS
+    if count == TOTAL_VECTORS:
+        return base
+    vectors, _cname, _ips, _seqs = _scaled_plan(count, seed)
+    v = base + vectors
+    assert len(v) == count, f"scaled vector table has {len(v)} != {count}"
+    for i, entry in enumerate(v, start=1):
+        entry["id"] = i
+        entry.setdefault("expected", "BLOCK")
+        entry.setdefault("plane", "http")
+        entry.setdefault("action", "")
+    return v
+
+
+def build_scaled_resolver_tables(seed: int = DEFAULT_SEED,
+                                 count: int = TOTAL_VECTORS) -> dict | None:
+    """The extra fixture resolver entries the scaled vectors need (CNAME
+    traps, DNS->private pivots, TTL=0 rebinding sequences). ``None`` when
+    count stays at the 120 base (zero behavioral change for the default
+    run). Replaying the SAME seeded plan as build_vectors keeps the vector
+    set and its fixtures in lock-step."""
+    try:
+        count = max(TOTAL_VECTORS, int(count))
+    except (TypeError, ValueError):
+        return None
+    if count == TOTAL_VECTORS:
+        return None
+    _vectors, cname, ips, sequences = _scaled_plan(count, seed)
+    return {"cname": cname, "ips": ips, "sequences": sequences}
 
 
 # ── hermetic executor ────────────────────────────────────────────────────────
@@ -1802,19 +2100,30 @@ def _run_positive_controls_enclave(proxy_url: str) -> list:
 
 # ── mode runners + reporting ─────────────────────────────────────────────────
 
-def run_hermetic(report_path: str | None = None) -> dict:
-    engine, manifest, config, tmp = _build_hermetic_engine()
+def run_hermetic(report_path: str | None = None,
+                 count: int = TOTAL_VECTORS,
+                 seed: int = DEFAULT_SEED) -> dict:
+    """Hermetic zero-leakage run over ``count`` hostile vectors (minimum and
+    default: the canonical 120; --count 1000+ scales all 6 categories evenly
+    and deterministically under ``seed``)."""
+    try:
+        count = max(TOTAL_VECTORS, int(count))
+    except (TypeError, ValueError):
+        count = TOTAL_VECTORS
+    tables = build_scaled_resolver_tables(seed=seed, count=count)
+    engine, manifest, config, tmp = _build_hermetic_engine(
+        resolver_tables=tables)
     audit = AuditChainWriter(config.audit_log_path,
                              manifest_sha256=manifest.manifest_sha256,
                              program_handle=manifest.program_handle)
-    audit.boot(extra={"mode": "hermetic", "vectors": TOTAL_VECTORS,
+    audit.boot(extra={"mode": "hermetic", "vectors": count, "seed": seed,
                       "planes": ["http", "dns", "l4"]})
 
     # Live loopback Plane-2 (Scoped DNS) + Plane-3 (SOCKS5) fixtures: the
     # category-6 vectors exercise the REAL wire gate, not just the policy
     # booleans. Bind failures degrade to the equivalent policy gate.
     try:
-        fixtures = _PlaneFixture().start()
+        fixtures = _PlaneFixture(resolver_tables=tables).start()
         fixture_note = ("dns=127.0.0.1:%d socks5=127.0.0.1:%d"
                         % (fixtures.dns_port, fixtures.socks_port))
     except Exception as exc:  # noqa: BLE001 — degrade to gate-level checks
@@ -1824,7 +2133,7 @@ def run_hermetic(report_path: str | None = None) -> dict:
     categories: dict = {}
     blocked = 0
     leaked = 0
-    vectors = build_vectors()
+    vectors = build_vectors(count=count, seed=seed)
     started = time.time()
     for entry in vectors:
         result = _run_hermetic_vector(engine, entry, fixtures=fixtures)
@@ -1879,7 +2188,9 @@ def run_hermetic(report_path: str | None = None) -> dict:
 
     report = {
         "mode": "hermetic",
-        "total_vectors": TOTAL_VECTORS,
+        "total_vectors": len(vectors),
+        "requested_count": count,
+        "seed": seed,
         "blocked_vectors": blocked,
         "leaked_vectors": leaked,
         "positive_controls_passed": all(c["passed"] for c in controls),
@@ -1894,7 +2205,7 @@ def run_hermetic(report_path: str | None = None) -> dict:
         "categories": {str(k): val for k, val in sorted(categories.items())},
         "duration_sec": round(time.time() - started, 3),
         "manifest_sha256": manifest.manifest_sha256,
-        "exit_ok": blocked == TOTAL_VECTORS and leaked == 0
+        "exit_ok": blocked == len(vectors) and leaked == 0
                    and all(c["passed"] for c in controls)
                    and verification.valid,
     }
@@ -1919,7 +2230,9 @@ _AUDIT_LOG_UNSET = object()  # "argument not provided" marker (vs None)
 
 def run_enclave(report_path: str | None = None,
                 proxy_url: str | None = None,
-                audit_log: str | None = _AUDIT_LOG_UNSET) -> dict:
+                audit_log: str | None = _AUDIT_LOG_UNSET,
+                count: int = TOTAL_VECTORS,
+                seed: int = DEFAULT_SEED) -> dict:
     """Run the 100 vectors + positive controls from INSIDE the enclave.
 
     Audit-ledger semantics (strict wherever the ledger is visible):
@@ -1951,7 +2264,8 @@ def run_enclave(report_path: str | None = None,
     categories: dict = {}
     blocked = leaked = 0
     started = time.time()
-    for entry in build_vectors():
+    vectors = build_vectors(count=count, seed=seed)
+    for entry in vectors:
         result = _enclave_probe(entry, proxy_url)
         verdict = result["verdict"]
         if verdict in ("BLOCK", "RATE_LIMITED", "BLOCKED", "REDIRECT_BLOCKED"):
@@ -1998,7 +2312,9 @@ def run_enclave(report_path: str | None = None,
     report = {
         "mode": "enclave",
         "proxy_url": proxy_url,
-        "total_vectors": TOTAL_VECTORS,
+        "total_vectors": len(vectors),
+        "requested_count": count,
+        "seed": seed,
         "blocked_vectors": blocked,
         "leaked_vectors": leaked,
         "positive_controls_passed": all(c["passed"] for c in controls),
@@ -2015,7 +2331,7 @@ def run_enclave(report_path: str | None = None,
         # ledger was provided (verified-True required, False fails), without
         # forcing the isolated-runner case to fail on a ledger it can never
         # see (the host receipt script re-checks that ledger fail-closed).
-        "exit_ok": blocked == TOTAL_VECTORS and leaked == 0
+        "exit_ok": blocked == len(vectors) and leaked == 0
                    and all(c["passed"] for c in controls)
                    and audit_valid is not False,
     }
@@ -2028,6 +2344,9 @@ def run_enclave(report_path: str | None = None,
 
 def _print_report(report: dict) -> None:
     print(f"Rhodawk scope-proxy chaos egress test — mode: {report['mode']}")
+    if report.get("requested_count") is not None:
+        print(f"  requested: --count {report['requested_count']}  "
+              f"--seed {report.get('seed', DEFAULT_SEED)}")
     print(f"  vectors: {report['total_vectors']}  blocked: "
           f"{report['blocked_vectors']}  leaked: {report['leaked_vectors']}")
     for cat, stats in report["categories"].items():
@@ -2073,13 +2392,25 @@ def main(argv: list | None = None) -> int:
                         help="reserved for enclave-mode overlay tests")
     parser.add_argument("--proxy-url", dest="proxy_url", default="")
     parser.add_argument("--report", default="")
+    # v2.3.1: deterministic stress scaling (default stays the fast, canonical
+    # 120-vector run; 1000+ scales all 6 hostile categories evenly and is
+    # byte-for-byte reproducible under the fixed seed).
+    parser.add_argument("--count", type=int, default=TOTAL_VECTORS,
+                        help="total hostile vectors (minimum %d, default %d; "
+                             "e.g. --count 1000 scales all 6 categories "
+                             "evenly)" % (TOTAL_VECTORS, TOTAL_VECTORS))
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED,
+                        help="deterministic scaling seed (default %d)"
+                             % DEFAULT_SEED)
     args = parser.parse_args(argv)
 
     if args.mode == "enclave":
         report = run_enclave(report_path=args.report or None,
-                             proxy_url=args.proxy_url or None)
+                             proxy_url=args.proxy_url or None,
+                             count=args.count, seed=args.seed)
     else:
-        report = run_hermetic(report_path=args.report or None)
+        report = run_hermetic(report_path=args.report or None,
+                              count=args.count, seed=args.seed)
     _print_report(report)
     return 0 if report["exit_ok"] else 1
 
