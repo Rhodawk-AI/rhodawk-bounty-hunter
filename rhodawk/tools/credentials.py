@@ -173,9 +173,24 @@ CREDENTIAL_GROUPS = [
              "desc": "Groq free-tier API key"},
             {"var": "DEEPSEEK_API_KEY", "secret": True,
              "desc": "DeepSeek API key"},
+            # v2.3.2 (fix 17): the setup wizard saves these into config.json
+            # / the vault, but the doctor row only knew the five above — a
+            # fully-configured NVIDIA NIM setup reported "SKIPPED (blank)".
+            {"var": "NVIDIA_API_KEY", "secret": True,
+             "desc": "NVIDIA NIM API key (build.nvidia.com or self-hosted)"},
+            {"var": "GEMINI_API_KEY", "secret": True,
+             "desc": "Google Gemini API key"},
+            {"var": "XAI_API_KEY", "secret": True,
+             "desc": "Grok / xAI API key"},
+            {"var": "MISTRAL_API_KEY", "secret": True,
+             "desc": "Mistral API key"},
+            {"var": "CEREBRAS_API_KEY", "secret": True,
+             "desc": "Cerebras API key"},
         ],
         "paths": [["OPENROUTER_API_KEY"], ["ANTHROPIC_API_KEY"],
-                  ["OPENAI_API_KEY"], ["GROQ_API_KEY"], ["DEEPSEEK_API_KEY"]],
+                  ["OPENAI_API_KEY"], ["GROQ_API_KEY"], ["DEEPSEEK_API_KEY"],
+                  ["NVIDIA_API_KEY"], ["GEMINI_API_KEY"], ["XAI_API_KEY"],
+                  ["MISTRAL_API_KEY"], ["CEREBRAS_API_KEY"]],
         "blank_note": "AI analysis falls back to local ollama / rule-based mode",
     },
 ]
@@ -519,6 +534,33 @@ def _resolve_all() -> tuple[dict[str, str], list[str]]:
         _derive_h1_pair(values)
 
     _derive_h1_pair(values)
+
+    # Tier 2b (v2.3.2, fix 17): config.json fallback. `rhodawk setup` saves
+    # LLM keys (NVIDIA_API_KEY, GROQ_API_KEY, ...) into $RHODAWK_HOME/
+    # config.json — but status_rows() (doctor, --verify) only consulted env
+    # + vault files, so `rhodawk providers` said "key set" while doctor
+    # reported the SAME provider as "SKIPPED (blank)". Vault wins (Tier 1/2
+    # first-hit is untouched); config.json only FILLS variables nothing
+    # above resolved. Read-only, never raises, and ONLY for *_API_KEY /
+    # *_TOKEN-shaped vars (never arbitrary config keys).
+    try:
+        cfg_path = (os.environ.get("RHODAWK_CONFIG_FILE")
+                    or str(Path(os.environ.get("RHODAWK_HOME",
+                                               str(Path.home() / ".rhodawk")))
+                           / "config.json"))
+        cfg_text = Path(cfg_path).read_text(encoding="utf-8",
+                                            errors="replace")
+        import json as _json
+        cfg = _json.loads(cfg_text)
+        if isinstance(cfg, dict):
+            for key, value in cfg.items():
+                if (key in _LOOKUP_VARS and isinstance(value, str)
+                        and value.strip() and key not in values
+                        and (key.endswith("_API_KEY") or key.endswith("_TOKEN")
+                             or key.endswith("_BASE_URL"))):
+                    values[key] = value.strip()
+    except (OSError, ValueError):  # missing/unreadable/invalid config — fine
+        pass
     return values, sources
 
 

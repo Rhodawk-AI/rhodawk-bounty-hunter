@@ -11,7 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
     cat <<'EOF'
-Usage: ./uninstall.sh [--agent claude|opencode|pi|codex|agents|standalone|mcp|all] [--global|--project] [options]
+Usage: ./uninstall.sh [--agent claude|antigravity|gemini|agy|opencode|claude-opencode|pi|codex|agents|generic|standalone|engine|mcp|all] [--global|--project] [options]
 
 Examples:
   ./uninstall.sh --agent standalone

@@ -535,7 +535,13 @@ def cmd_setup(args):
             from credentials import run_interactive_onboarding as _run_onboarding  # noqa: PLC0415
         except ImportError:
             _run_onboarding = None
-    if _run_onboarding is not None:
+    # v2.3.2 (fix 15): flag-driven setup is GENUINELY non-interactive — the
+    # 15-field credential onboarding used to run BEFORE the flag-driven
+    # early return whenever stdin was a TTY, so the README's documented
+    # `rhodawk setup --provider nvidia --model ...` prompted through the
+    # whole vault wizard on any real terminal. The onboarding is now
+    # strictly wizard mode; flag mode prints the opt-in hint instead.
+    if not flag_driven and _run_onboarding is not None:
         if sys.stdin.isatty():
             try:
                 _run_onboarding()
@@ -545,6 +551,10 @@ def cmd_setup(args):
         else:
             info("Skipping interactive credential bootstrap (no TTY) — run later:")
             info("  rhodawk setup")
+    elif flag_driven:
+        info("Flag-driven setup: credential-vault onboarding skipped "
+             "(run plain `rhodawk setup` any time to configure the "
+             "platform credential vault interactively).")
 
     if flag_driven:
         # v2.1.2 parity path: explicit --provider/--model flags persist
@@ -1621,17 +1631,23 @@ def cmd_validate(args):
         enabled=getattr(brain, "enabled", True),
         allow_unverified=getattr(args, "allow_unverified", False))
 
-    # v2.1.4 Bug #8: an unverified finding must never exit 0. Offline (no LLM
-    # provider) triage returns UNKNOWN, and the old exit 0 let unverified
-    # findings flow into automated pipelines as if vetted. Fail closed with
-    # exit 1 unless the operator explicitly passes --allow-unverified.
+    # v2.1.4 Bug #8, v2.3.2 (fix 14): an unverified finding must never exit
+    # 0. Offline (no LLM provider) triage returns UNKNOWN, AND a live
+    # reasoning-model run can still end UNKNOWN (truncated deliberation the
+    # gate could not parse even after the doubled-budget retry). Either way
+    # the gate FAILS CLOSED (exit 1) unless the operator explicitly passes
+    # --allow-unverified.
     if (decision == "UNKNOWN"
-            and not getattr(brain, "enabled", True)
             and not getattr(args, "allow_unverified", False)):
         print(f"\n{BOLD}{'─'*60}{NC}")
         print(f"{RED}{BOLD}DECISION: {decision}{NC}")
-        print(f"{YELLOW}Unverified — no LLM provider available, and this gate "
-              f"FAILS CLOSED (exit 1) on an UNKNOWN verdict.{NC}")
+        if not getattr(brain, "enabled", True):
+            print(f"{YELLOW}Unverified — no LLM provider available, and this gate "
+                  f"FAILS CLOSED (exit 1) on an UNKNOWN verdict.{NC}")
+        else:
+            print(f"{YELLOW}Unverified — the gate could not parse a verdict "
+                  f"(truncated/malformed model output), and this gate FAILS "
+                  f"CLOSED (exit 1) on an UNKNOWN verdict.{NC}")
         print(f"{BOLD}{'─'*60}{NC}")
         warn("Options: configure a provider (rhodawk setup) and re-run, or "
              "pass --allow-unverified to knowingly accept an unverified "
@@ -1646,7 +1662,13 @@ def cmd_validate(args):
     else:
         color = RED
     print(f"{color}{BOLD}DECISION: {decision}{NC}")
-    if explanation:
+    # v2.3.2 (fix 14): when the brain streamed the answer live (every enabled
+    # provider path does — brain._stream prints the full transcript under the
+    # '[BRAIN/...] Finding Triage' header), re-printing the returned
+    # explanation duplicated the ENTIRE transcript under the decision block.
+    # The streamed body is the single render; the explanation is re-printed
+    # only for non-streamed results (offline/local edge paths with a body).
+    if explanation and not getattr(brain, "enabled", False):
         print(f"\n{explanation}")
     print(f"{BOLD}{'─'*60}{NC}\n")
 
@@ -1690,10 +1712,16 @@ def cmd_report(args):
             err("Report generation BLOCKED by the report gate — no report "
                 "was written. Gate rejection note (diagnostic, NOT a "
                 "submission report):")
+            # The gate note never streamed (it is produced before the LLM
+            # call) — printing it in full is correct and NOT a duplicate.
             print(f"\n{result}")
             sys.exit(1)
-        print(f"\n{result}")
-        ok("Report written.")
+        # v2.3.2 (fix 14): the report body was already streamed live by
+        # brain._stream ("[BRAIN/...] Report Writer → <target>") and saved to
+        # findings/04_h1_reports.md — re-printing the returned text
+        # duplicated the entire report. One status line here.
+        ok("Report written (streamed above; saved to "
+           "findings/04_h1_reports.md).")
     else:
         # No report was produced (AI disabled / provider unavailable): an
         # honest exit 1, never a silent success.
@@ -1718,7 +1746,10 @@ def cmd_chain(args):
         _configure_brain_telemetry(Path(findings_dir).name)
         result = brain.build_chains(findings_dir)
         if result:
-            print(f"\n{result}")
+            # v2.3.2 (fix 14): build_chains streams via brain._stream — do
+            # not re-print the returned body (the old duplicate rendered the
+            # entire chain transcript twice).
+            ok("Chain analysis complete (streamed above).")
             return
 
     # Fallback: agent-prompt mode with finding description
@@ -1730,6 +1761,15 @@ def cmd_chain(args):
     if not client.available:
         err("No AI provider available. Run: rhodawk setup")
         sys.exit(1)
+    # v2.3.2 (fix 16): the standalone chat fallback is metered too — attach
+    # the ledger when the engine never did (best-effort, never raises).
+    try:
+        sys.path.insert(0, str(HERE))
+        import brain as _brain_mod  # noqa: PLC0415
+        if getattr(_brain_mod, "_BRAIN_TELEMETRY", {}).get("ledger") is None:
+            _brain_mod.configure_brain_telemetry("standalone")
+    except Exception:  # noqa: BLE001 — metering must never break the run
+        pass
     sys.path.insert(0, str(HERE))
     from brain import BRAIN_SYSTEM  # noqa: PLC0415
     result = client.chat(None, system or BRAIN_SYSTEM,
@@ -1745,6 +1785,15 @@ def cmd_chat(args):
     if not client.available:
         err("No AI provider available. Run: rhodawk setup")
         sys.exit(1)
+    # v2.3.2 (fix 16): chat sessions are metered too — attach the ledger
+    # under the "standalone" bucket when nothing else did (best-effort).
+    try:
+        sys.path.insert(0, str(HERE))
+        import brain as _brain_mod  # noqa: PLC0415
+        if getattr(_brain_mod, "_BRAIN_TELEMETRY", {}).get("ledger") is None:
+            _brain_mod.configure_brain_telemetry("standalone")
+    except Exception:  # noqa: BLE001 — metering must never break the run
+        pass
 
     sys.path.insert(0, str(HERE))
     from brain import BRAIN_SYSTEM  # noqa: PLC0415
@@ -1801,7 +1850,11 @@ def cmd_status(args):
     for t in recon_targets[:5]:
         subs = t / "subdomains" / "all.txt"
         live = t / "live" / "urls.txt"
-        n_subs = sum(1 for _ in subs.open()) if subs.exists() else 0
+        # v2.3.2 (fix 17): tolerate byte-odd scanner artifacts — a stray
+        # non-UTF8 byte in subdomains/all.txt crashed `rhodawk status`.
+        n_subs = sum(1 for _ in subs.open(encoding="utf-8",
+                                          errors="replace")) \
+            if subs.exists() else 0
         n_live = sum(1 for _ in live.open()) if live.exists() else 0
         print(f"    {GREEN}•{NC} {t.name}: {n_subs} subdomains, {n_live} live hosts")
 
@@ -2114,6 +2167,20 @@ def cmd_doctor(args):
 
     cfg = load_config()
     provider = (os.environ.get("BRAIN_PROVIDER") or cfg.get("provider") or "")
+    if not provider:
+        # v2.3.2 (fix 17): auto-detect an env-only configured provider. A
+        # fully-working NVIDIA_API_KEY / GROQ_API_KEY export with no
+        # `rhodawk setup` run used to report "LLM provider not configured —
+        # AI analysis disabled" while validate/triage worked fine.
+        try:
+            sys.path.insert(0, str(HERE))
+            from brain import LLMClient as _LLMC  # noqa: PLC0415
+            for _p, _env in _LLMC.PROVIDER_KEY_ENV.items():
+                if os.environ.get(_env):
+                    provider = _p
+                    break
+        except Exception:  # noqa: BLE001 — detection is best-effort
+            pass
     if not provider:
         record("WARN", "LLM provider", "not configured — AI analysis disabled",
                "rhodawk setup")
@@ -3413,16 +3480,26 @@ def main():
             warn(f"credential vault load failed: {exc}")
 
     # Load saved API keys into environment before any LLM call
+    # v2.3.2 (fix 17): NVIDIA NIM keys (saved by `setup` into config.json)
+    # were missing here — brain.py re-loaded them privately, but scanner
+    # children / agent_providers reading os.environ saw nothing.
     cfg = load_config()
     for env_var in ("GROQ_API_KEY", "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY",
                     "OPENAI_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY",
                     "ORCAROUTER_API_KEY", "REQUESTY_API_KEY",
-                    "GEMINI_API_KEY"):
+                    "GEMINI_API_KEY", "NVIDIA_API_KEY",
+                    "NVIDIA_NIM_BASE_URL", "MISTRAL_API_KEY",
+                    "CEREBRAS_API_KEY", "LITELLM_API_KEY"):
         if not os.environ.get(env_var) and cfg.get(env_var):
             os.environ[env_var] = cfg[env_var]
 
+    # v2.3.2 (fix 16): `telemetry --json` printed the ASCII banner before
+    # the JSON object, breaking `| jq`. telemetry/telem join the quiet set,
+    # AND any invocation that declares structured output (--json anywhere
+    # in argv) suppresses the banner so machine piping always parses.
     quiet_cmds = {"status", "providers", "models", "mcp", "login", "auth",
-                  "doctor", "scope-compile", "sc", "proxy", None}
+                  "doctor", "scope-compile", "sc", "proxy", "telemetry",
+                  "telem", None}
     # v2.1.2: flag-driven non-interactive setup prints a single clean
     # confirmation line — no banner. Interactive `rhodawk setup` (no flags)
     # keeps the banner, exactly as before.
@@ -3432,7 +3509,9 @@ def main():
                  or getattr(args, "provider", None)
                  or getattr(args, "model", None))):
         quiet_cmds = quiet_cmds | {args.command}
-    if not getattr(args, "no_banner", False) and args.command not in quiet_cmds:
+    if (not getattr(args, "no_banner", False)
+            and args.command not in quiet_cmds
+            and "--json" not in sys.argv):
         _print_banner()
 
     dispatch = {
