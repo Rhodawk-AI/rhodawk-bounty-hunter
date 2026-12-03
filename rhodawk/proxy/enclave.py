@@ -1118,12 +1118,15 @@ class EnclaveOrchestrator:
                       f"{','.join(bundle.disabled_modules) or 'none'})")
             # Host-side bundle path -> in-container path under the runner
             # data mount (mount root == container $RHODAWK_HOME).
-            argv = [self.RECONFTW_SHIM,
-                    "-d", bundle.target, f"-{bundle.mode}",
-                    "-f", f"{container_run_dir}/rhodawk_reconftw.cfg",
-                    "-i", f"{container_run_dir}/in_scope.txt",
-                    "-x", f"{container_run_dir}/out_of_scope.txt",
-                    "-o", f"{container_run_dir}/out"]
+            # v2.3.2 fix (live-VPS): the canonical bundle argv, at the
+            # IN-CONTAINER paths — and -i/-x only when the pattern lists are
+            # non-empty (0-byte files fail upstream's `file` MIME check
+            # before Phase 0: "[FAIL] Out of Scope file is not a text
+            # file", rc=3). Scope stays enforced by the 3-plane PEP +
+            # recon_fusion regardless of the argv.
+            argv = [self.RECONFTW_SHIM, *bundle.reconftw_argv(
+                out_dir=f"{container_run_dir}/out",
+                base_dir=container_run_dir)]
             print(f"[sandbox] running FULL reconFTW inside the enclave "
                   f"(profile=reconftw, mode -{bundle.mode}) ...")
             # Live-Docker Fix 2 (v2.2.0): deliver the LOCKED proxychains

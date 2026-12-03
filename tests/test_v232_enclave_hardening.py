@@ -320,3 +320,73 @@ def test_compose_default_image_is_digest_pinned():
     compose = (REPO / "docker" / "enclave" / "docker-compose.yml") \
         .read_text(encoding="utf-8")
     assert "six2dez/reconftw:main@sha256:" in compose
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Live-VPS fix: -i/-x omitted when the pattern list is empty (0-byte
+# files fail upstream's `file` MIME validation before Phase 0 —
+# "[FAIL] Out of Scope file is not a text file", rc=3)
+# ─────────────────────────────────────────────────────────────────────
+
+def test_bundle_omits_x_when_excludes_empty(tmp_path):
+    """exclude_patterns=[] ⇒ the artifact stays on disk but -x is NEVER
+    passed (scope still enforced at the 3-plane PEP + recon_fusion)."""
+    m = CompiledScopeManifest(program_handle="no-excludes",
+                              auth_mode="cli_flags",
+                              allow_patterns=["127.0.0.1"],
+                              exclude_patterns=[])
+    path = Path(m.save(str(tmp_path / "scope" / "no_ex.json")))
+    bundle = compile_bundle(path, "127.0.0.1",
+                            home=tmp_path / "rhodawk-home", mode="p")
+    assert bundle.files["out_of_scope.txt"].is_file()
+    assert bundle.files["out_of_scope.txt"].read_text(encoding="utf-8") == ""
+    assert bundle.pass_out_of_scope_file is False
+    argv = bundle.reconftw_argv()
+    assert "-x" not in argv
+    assert "-i" in argv and "-f" in argv and "-o" in argv
+
+
+def test_bundle_passes_x_when_excludes_present(tmp_path):
+    m = CompiledScopeManifest(program_handle="with-excludes",
+                              auth_mode="cli_flags",
+                              allow_patterns=["127.0.0.1"],
+                              exclude_patterns=["excluded.example.com"])
+    path = Path(m.save(str(tmp_path / "scope" / "with_ex.json")))
+    bundle = compile_bundle(path, "127.0.0.1",
+                            home=tmp_path / "rhodawk-home", mode="r")
+    content = bundle.files["out_of_scope.txt"].read_text(encoding="utf-8")
+    assert content.strip() == "excluded.example.com"  # non-empty TEXT
+    assert bundle.pass_out_of_scope_file is True
+    argv = bundle.reconftw_argv()
+    assert "-x" in argv and "-i" in argv
+
+
+def test_bundle_omits_i_when_allowlist_empty(tmp_path):
+    """The allowlist is mandatory non-empty (fail-closed), but the argv
+    guard must never pass a 0-byte -i either."""
+    m = CompiledScopeManifest(program_handle="no-allows",
+                              auth_mode="cli_flags",
+                              allow_patterns=["127.0.0.1"],
+                              exclude_patterns=[])
+    path = Path(m.save(str(tmp_path / "scope" / "no_al.json")))
+    bundle = compile_bundle(path, "127.0.0.1",
+                            home=tmp_path / "rhodawk-home", mode="r")
+    bundle.pass_in_scope_file = False
+    argv = bundle.reconftw_argv()
+    assert "-i" not in argv and "-x" not in argv
+
+
+def test_container_argv_uses_container_paths(tmp_path):
+    """run_reconftw rewrites bundle refs to the in-container mount root."""
+    m = CompiledScopeManifest(program_handle="paths",
+                              auth_mode="cli_flags",
+                              allow_patterns=["127.0.0.1"],
+                              exclude_patterns=["excluded.example.com"])
+    path = Path(m.save(str(tmp_path / "scope" / "p.json")))
+    bundle = compile_bundle(path, "127.0.0.1",
+                            home=tmp_path / "rhodawk-home", mode="r")
+    argv = bundle.reconftw_argv(out_dir="/c/run/out", base_dir="/c/run")
+    assert argv[argv.index("-f") + 1] == "/c/run/rhodawk_reconftw.cfg"
+    assert argv[argv.index("-i") + 1] == "/c/run/in_scope.txt"
+    assert argv[argv.index("-x") + 1] == "/c/run/out_of_scope.txt"
+    assert argv[argv.index("-o") + 1] == "/c/run/out"

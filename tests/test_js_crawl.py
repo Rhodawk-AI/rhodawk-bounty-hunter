@@ -343,7 +343,10 @@ def test_engine_rejects_js_crawl_without_scope_authority(tmp_path):
     for name in ("subfinder", "amass", "httpx", "nmap", "nuclei", "ffuf",
                  "dnsx", "puredns", "gau", "gotator", "waybackurls", "katana",
                  "anew", "unfurl", "subzy", "arjun", "dalfox", "crlfuzz",
-                 "naabu", "alterx", "cdncheck", "mapcidr", "notify"):
+                 "naabu", "alterx", "cdncheck", "mapcidr", "notify",
+                 # v2.3.2 live-VPS fix: shadow the REAL /usr/bin network
+                 # tools too (Phase 6.5 curl, CNAME-quarantine dig/host).
+                 "wget", "dig", "host", "nslookup"):
         tool = stub / name
         tool.write_text("#!/bin/sh\n# hermetic stub: no-op recon tool\nexit 0\n",
                         encoding="utf-8")

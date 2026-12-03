@@ -85,6 +85,11 @@ _SCANNER_BINARIES = (
     "puredns", "gau", "gotator", "waybackurls", "katana", "anew", "unfurl",
     "subzy", "arjun", "dalfox", "crlfuzz", "gowitness", "naabu",
     "alterx", "cdncheck", "mapcidr", "notify", "google-web-tool",
+    # v2.3.2 live-VPS fix: /usr/bin/{curl,wget,dig,host,nslookup} are REAL
+    # on an Ubuntu VPS and sit on the test PATH (stub dir is first, but
+    # these names were simply missing) — Phase 6.5's config-exposure curl
+    # then hit live localhost services and the 90s timeout expired.
+    "curl", "wget", "dig", "host", "nslookup",
 )
 
 

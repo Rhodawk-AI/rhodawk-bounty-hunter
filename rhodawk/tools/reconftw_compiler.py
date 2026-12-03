@@ -152,6 +152,15 @@ class ReconftwBundle:
     disabled_modules: tuple = ()
     manifest_sha256: str = ""
     max_rps: float = 5.0
+    # v2.3.2 fix (live-VPS): reconftw.sh validates -i/-x with a MIME/text
+    # check (`file`) that FAILS on 0-byte files ("inode/x-empty") BEFORE
+    # Phase 0. A manifest with exclude_patterns=[] produced a 0-byte
+    # out_of_scope.txt and every run died with "[FAIL] Out of Scope file is
+    # not a text file" (rc=3). The artifact is still written on disk (audit
+    # trail); the flag only controls whether it is PASSED on the argv —
+    # scope stays fully enforced via the 3-plane PEP + recon_fusion.
+    pass_in_scope_file: bool = True
+    pass_out_of_scope_file: bool = True
 
     @property
     def cfg_path(self) -> Path:
@@ -161,14 +170,30 @@ class ReconftwBundle:
     def proxychains_path(self) -> Path:
         return self.files["proxychains.conf"]
 
-    def reconftw_argv(self, out_dir: Path | None = None) -> list:
-        """The canonical reconftw.sh argument vector for this bundle."""
+    def reconftw_argv(self, out_dir: Path | None = None,
+                      base_dir: str | Path | None = None) -> list:
+        """The canonical reconftw.sh argument vector for this bundle.
+
+        ``base_dir`` (v2.3.2 Live-Docker): rewrites the bundle-internal file
+        references to the path the files live at WHERE THE ARGV IS USED
+        (the in-container mount) while keeping the host-side defaults.
+
+        v2.3.2 fix (live-VPS): ``-i`` / ``-x`` are passed ONLY when the
+        underlying pattern list is non-empty — upstream validates them with
+        a MIME/text check that fails on 0-byte files, so an empty
+        ``manifest.exclude_patterns`` crashed the run before Phase 0. The
+        files themselves always stay on disk."""
+        base = str(base_dir).rstrip("/") if base_dir is not None \
+            else str(self.run_dir)
         out = out_dir or (self.run_dir / "out")
-        return ["-d", self.target, f"-{self.mode}",
-                "-f", str(self.cfg_path),
-                "-i", str(self.files["in_scope.txt"]),
-                "-x", str(self.files["out_of_scope.txt"]),
-                "-o", str(out)]
+        argv = ["-d", self.target, f"-{self.mode}",
+                "-f", f"{base}/rhodawk_reconftw.cfg"]
+        if self.pass_in_scope_file:
+            argv += ["-i", f"{base}/in_scope.txt"]
+        if self.pass_out_of_scope_file:
+            argv += ["-x", f"{base}/out_of_scope.txt"]
+        argv += ["-o", str(out)]
+        return argv
 
 
 def _slug(target: str) -> str:
@@ -475,7 +500,9 @@ def compile_bundle(manifest_path, target: str,
         proxy_ip=pep_ip, http_port=http_port, dns_port=dns_port,
         socks_port=socks_port, mode=mode,
         disabled_modules=bundle_meta["disabled_modules"],
-        manifest_sha256=manifest.manifest_sha256, max_rps=max_rps)
+        manifest_sha256=manifest.manifest_sha256, max_rps=max_rps,
+        pass_in_scope_file=bool(manifest.allow_patterns),
+        pass_out_of_scope_file=bool(manifest.exclude_patterns))
     bundle.env = build_reconftw_env(bundle)
     return bundle
 
