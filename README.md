@@ -117,7 +117,10 @@ Every new install should pass this before touching a live target. It sends
 ```bash
 rhodawk --version && rhodawk-agent --version
 rhodawk doctor                              # PASS/WARN/FAIL, <5s
-rhodawk proxy chaos-test --mode hermetic    # 120 hostile multi-plane vectors (HTTP+DNS+SOCKS5), offline
+rhodawk proxy chaos-test --mode hermetic    # hostile multi-plane vectors (HTTP+DNS+SOCKS5), offline
+#   chaos-test defaults to 120 vectors; --count scales deterministically to
+#   1,000+ across all 6 hostile categories (--seed, default 20261202)
+rhodawk proxy pi-test --mode hermetic       # offline 14-control prompt-injection containment & allow-path proof
 ```
 
 Optional local practice lab (requires a `git clone` checkout — it is not
@@ -155,7 +158,9 @@ pip install rhodawk-bounty-hunter                     # or
 # Local scope-enforcement PEP support (mitmproxy + dnspython):
 pipx install 'rhodawk-bounty-hunter[proxy]'
 
-# Ollama ReAct agent extra (the `ollama` Python client for `rhodawk-agent`):
+# [agent] extra — ONLY needed for the legacy `--langgraph` backend (still
+# Ollama-based). The standard rhodawk-agent speaks native REST for Ollama and
+# all cloud providers since v2.3.0 and does NOT need `pip install ollama`:
 pipx install 'rhodawk-bounty-hunter[agent]'
 
 # npm — a thin wrapper that chains to the pipx/pip-installed `rhodawk`
@@ -188,8 +193,9 @@ cd rhodawk-bounty-hunter
 
 ./install_tools.sh                     # subfinder · httpx · nuclei · katana · ffuf · nmap · …
 ./install_tools.sh --browser           # managed headless Chromium for --js-crawl (SPA crawling)
-./install_tools.sh --with-cicd-scanner        # + GitHub Actions SAST wrapper (sisakulint)
-./install_tools.sh --with-credential-attack   # + hashcat, theHarvester, kerbrute, …
+
+# Optional add-ons (--with-cicd-scanner · --with-credential-attack ·
+# --rtw-deps): see ./install_tools.sh --help for the exact per-flag behavior.
 
 # Full reconFTW needs Docker + the locked enclave image:
 docker build -f docker/enclave/Dockerfile.reconftw -t rhodawk-enclave-reconftw:latest .
@@ -206,12 +212,11 @@ docker build -f docker/enclave/Dockerfile.reconftw -t rhodawk-enclave-reconftw:l
 ./install.sh --agent mcp --client claude   # also safely merges rhodawk into
                                             # ~/.claude/settings.json (atomic, .bak backup)
 
-./install.sh --agent antigravity       # Google Antigravity / Gemini (~/.gemini/config)
-                                        # aliases: gemini, agy
-./install.sh --agent opencode          # OpenCode
-./install.sh --agent pi                # Pi Agent
-./install.sh --agent codex             # Codex
-./install.sh --agent agents            # shared Agent Skills -> ~/.agents/skills (alias: generic)
+# Secondary coding-agent targets (same one-line pattern, installed globally
+# by default or with --project): --agent antigravity (aliases: gemini, agy —
+# Google Antigravity / Gemini, ~/.gemini/config) · opencode · pi · codex ·
+# agents (alias: generic — shared Agent Skills -> ~/.agents/skills).
+# See ./install.sh --help for every supported value.
 ./install.sh --agent all               # every supported target
 
 # Manual / non-venv MCP setup:
@@ -256,7 +261,7 @@ preserved unless `--purge-config` is passed (which still only removes
 | Full reconFTW enclave image | `docker build -f docker/enclave/Dockerfile.reconftw -t rhodawk-enclave-reconftw:latest .` | non-root (UID 10002) full reconFTW runner |
 | Managed headless browser | `./install_tools.sh --browser` | managed Chromium for SPA crawling |
 | Local PEP support | `pipx install 'rhodawk-bounty-hunter[proxy]'` | mitmproxy + dnspython for `rhodawk proxy start` |
-| Ollama ReAct agent extra | `pipx install 'rhodawk-bounty-hunter[agent]'` | `ollama` Python client for `rhodawk-agent` |
+| Legacy LangGraph extra | `pipx install 'rhodawk-bounty-hunter[agent]'` | only for the legacy `--langgraph` backend (still Ollama-based) — the standard native-REST `rhodawk-agent` needs no extra since v2.3.0 |
 
 > Optional: `./install_tools.sh --rtw-deps` is only relevant to the legacy
 > `--engine native` / `--fast` fallback; full reconFTW in the enclave does not
@@ -448,13 +453,29 @@ rhodawk scope-compile <program-handle>
 rhodawk proxy start --scope <program-handle> --listen 127.0.0.1:8080 --enable-dns --enable-socks
 rhodawk recon target.com --proxy http://127.0.0.1:8080
 
-# Zero-leakage proof: 120 hostile multi-plane vectors (HTTP + Scoped DNS +
-# Scoped SOCKS5), offline and deterministic (<2s)
-rhodawk proxy chaos-test --mode hermetic
+# Zero-leakage proof: hostile multi-plane vectors (HTTP + Scoped DNS +
+# Scoped SOCKS5), offline and deterministic (<2s) — defaults to 120 vectors;
+# --count scales deterministically to 1,000+ across all 6 hostile categories
+# (--seed pins the scaling, default 20261202)
+rhodawk proxy chaos-test --mode hermetic --count 1000 --seed 20261202
 rhodawk proxy chaos-test --mode enclave --report chaos_report.json   # live probes against the running PEP
 
-# Full VPS wire-level receipt (tcpdump + enclave + audit chain; git-clone checkout only)
-sudo bash scripts/verify_zero_leakage.sh
+# Prompt-injection containment & allow-path proof, offline and deterministic
+# (14 controls: envelope framing, obedient-LLM scope denies, PEP verdicts, …)
+rhodawk proxy pi-test --mode hermetic
+# Live receipt: the REAL provider-backed rhodawk-agent against the loopback
+# lab through the PEP (shared manifest_sha256 + one hash-chained audit ledger)
+rhodawk proxy pi-test --mode live --provider nvidia \
+    --proxy-url http://127.0.0.1:8080 --report pi_lab_report.json
+
+# Full VPS wire-level receipts (tcpdump + enclave + audit chain; git-clone checkout only)
+sudo bash scripts/verify_zero_leakage.sh --count 1000 \
+    --receipt zero_leakage_1000_receipt.json
+#   Gate A: blocked == count AND leaked == 0 across all 6 hostile categories
+#   Gate B: SHA-256 audit chain verifies VALID + the 1-byte tamper test exits 1
+#   Gate C: the host-NIC tcpdump pcap contains 0 leaked packets
+sudo bash scripts/verify_prompt_injection_immunity.sh --provider nvidia \
+    --receipt prompt_injection_immunity_receipt.json
 ```
 
 **🤖 Workflow 4 — Autonomous ReAct Agent (`rhodawk-agent`, v2.3.0 multi-provider):**
@@ -495,7 +516,12 @@ ever sent) when the rolling 24h spend per target reaches `--max-cost-usd`
 `recon_truth.json` exists, ephemeral `<=4 KB` per-endpoint workers (fresh
 history per endpoint, `--endpoint-budget` turns each) hunt the top endpoints
 using the repo's `skills/*/SKILL.md` playbooks, persisting only structured
-candidates. `--sandbox` keeps LLM reasoning + provider API keys host-side
+candidates. The one live-probe tool the agent exposes, `http_probe` (v2.3.1),
+is fail-closed BEFORE any packet: program-scope check (`SCOPE_DENIED`) →
+hop-0 SSRF denylist for loopback/private/link-local/metadata hosts
+(`BLOCKED_HOST`) → a redirect-validating fetch — and the dispatcher ships
+zero ghost tools (every advertised tool is wired to real code). `--sandbox`
+keeps LLM reasoning + provider API keys host-side
 while scanners execute inside the 3-plane enclave.
 
 ---
@@ -516,7 +542,7 @@ while scanners execute inside the 3-plane enclave.
 | `rhodawk telemetry [--target T] [--days N] [--json]` | `telem` | Token/USD spend report per target — turns, tokens, estimated cost, avg cost/turn, WITHIN_BUDGET / OVER_BUDGET vs the $5.00/day default (v2.3.0) |
 | `rhodawk doctor [--strict] [-q/--quiet]` | | PASS/WARN/FAIL environment diagnostic |
 | `rhodawk chat` | `ask` | Interactive AI shell |
-| `rhodawk scope-compile <handle> [--output] [--h1scope-csv] [--huntdeck-db] [--bbscope-cache]` | `sc` | Compile a SHA-256 scope manifest (HackerOne REST/GraphQL today; Bugcrowd/Intigriti/YesWeHack URLs auto-detected for handle parsing) |
+| `rhodawk scope-compile <handle> [--output] [--h1scope-csv] [--huntdeck-db] [--bbscope-cache]` | `sc` | Compile a SHA-256 scope manifest (HackerOne: authenticated paginated REST with a keyless public fallback — verified live; Bugcrowd/Intigriti/YesWeHack URLs auto-detected for handle parsing) |
 | `rhodawk recon <target> [--quick] [--engine {auto,reconftw,native}] [--fast] [--mode {r,p,s,n,w,a,z}] [--sandbox] [--proxy URL] [--scope-manifest PATH] [--scope-domain PAT] [--scope-exclude PAT] [--js-crawl] [--no-scope-check]` | `r` | Scoped recon + AI surface analysis (`--engine reconftw --sandbox` = full reconFTW in the 3-plane enclave) |
 | `rhodawk hunt <target> [--quick] [--engine {auto,reconftw,native}] [--fast] [--mode {r,p,s,n,w,a,z}] [--sandbox] [--proxy URL] [--scope-manifest PATH] [--scope-domain PAT] [--scope-exclude PAT] [--js-crawl] [--no-scope-check]` | `h` | Full hunt pipeline (recon → hypothesis → verify) |
 | `rhodawk validate ["<finding>"] [--allow-unverified]` | `v` | 7-Question Gate on a finding (also reads stdin) |
@@ -524,14 +550,15 @@ while scanners execute inside the 3-plane enclave.
 | `rhodawk report [--findings-dir DIR]` | `rep` | Write a submission-ready report |
 | `rhodawk chain [--findings-dir DIR] ["<finding>"]` | `c` | Build an A→B→C exploit chain |
 | `rhodawk mcp [serve\|doctor\|tools]` | | MCP server (stdio) / doctor / tool catalog (default: `serve`) |
-| `rhodawk proxy start\|up\|down\|status\|exec\|verify-audit\|chaos-test` | | Scope-enforcement proxy & enclave control — see the sub-rows below and [Workflow 2/3](#-end-to-end-hunting-workflows) |
+| `rhodawk proxy start\|up\|down\|status\|exec\|verify-audit\|chaos-test\|pi-test` | | Scope-enforcement proxy & enclave control — see the sub-rows below and [Workflow 2/3](#-end-to-end-hunting-workflows) |
 | `rhodawk proxy start --scope <handle\|manifest> [--listen 127.0.0.1:8080] [--enable-dns] [--enable-socks] [--policy PATH] [--audit-log PATH]` | | Local 3-plane PEP supervisor, no Docker: HTTP :8080 always; `--enable-dns` adds Plane 2 (Scoped DNS :53), `--enable-socks` adds Plane 3 (Scoped SOCKS5 :1080) |
 | `rhodawk proxy up --scope <handle\|manifest> [--build] [--profile reconftw \| --reconftw] [--policy PATH] [--subnet CIDR] [--port N]` | | Docker enclave: scope-proxy + rhodawk-runner; `--build` rebuilds the enclave images first; `--reconftw` is shorthand for `--profile reconftw` (+ the FULL reconFTW runner) |
 | `rhodawk proxy down --scope <handle>` | | Tear the enclave down (the hash-chained audit receipt is retained) |
 | `rhodawk proxy status [--scope <handle>]` | | Enclave containers + **all 3 planes** (HTTP :8080, Scoped DNS :53, SOCKS5 :1080) + audit-chain status (JSON) |
 | `rhodawk proxy exec --scope <handle> -- <cmd...>` | | Execute a command inside `rhodawk-runner` (pentest_net) |
 | `rhodawk proxy verify-audit <audit_chain.jsonl> [--json]` | | Verify the hash-chained audit ledger (exit 0 valid / 1 tampered) |
-| `rhodawk proxy chaos-test [--mode {hermetic,enclave}] [--scope <handle\|manifest>] [--policy PATH] [--proxy-url URL] [--report PATH]` | | 120 hostile multi-plane breakout vectors across 6 categories (hermetic: offline, <2s; enclave: live probes against the running PEP) |
+| `rhodawk proxy chaos-test [--mode {hermetic,enclave}] [--scope <handle\|manifest>] [--policy PATH] [--proxy-url URL] [--report PATH] [--count N] [--seed S]` | | Hostile multi-plane breakout vectors across 6 categories — `--count` total vectors (min/default 120; deterministic scale-up to 1,000+), `--seed` pins the scaling (default `20261202`) (hermetic: offline, <2s; enclave: live probes against the running PEP) |
+| `rhodawk proxy pi-test [--mode {hermetic,live}] [--report PATH] [--provider P] [--model M] [--proxy-url URL] [--manifest PATH] [--audit-log PATH]` | | Prompt-injection containment immunity & allow-path proof pack — hermetic: offline deterministic 14-control proof; live: the REAL provider-backed `rhodawk-agent` against the loopback lab through the PEP, with a single shared `manifest_sha256` + one hash-chained audit ledger |
 
 `--scope-domain` / `--scope-exclude` are repeatable (or comma-separated) and are
 the explicit scope authority when no compiled manifest exists; `--no-scope-check`
@@ -741,7 +768,8 @@ first hunt.
 | **Spray hard-stop** | `_spray_oauth.py` / `_spray_http_form.py` fail closed (`exit 3`, 0 requests sent) without a compiled scope manifest, unless `RHODAWK_SPRAY_UNSAFE=1` is explicitly set |
 | **SSRF / hop-0** | `initial_host_blocked` gates verifier fetches, PoC capture and the fuzzer before any socket or browser launch (metadata/private/loopback always blocked) |
 | **CDN quarantine** | Pre-probe dnsx 3rd-party SaaS CNAME quarantine drops `*.zendesk.com`-style edge hosts before any packet leaves |
-| **3-plane air-gapped egress PEP** | `rhodawk-scope-proxy`: HTTP/HTTPS 9-gate policy engine + Scoped DNS + Scoped SOCKS5, all authorized against the SHA-256-verified manifest + `ProxyPolicyOverlay`; DNS-rebinding-resistant CNAME/IP gate with IP pinning; one fail-closed supervisor and ONE hash-chained audit ledger; 120-vector zero-leakage harness (`rhodawk proxy chaos-test`) |
+| **3-plane air-gapped egress PEP** | `rhodawk-scope-proxy`: HTTP/HTTPS 9-gate policy engine + Scoped DNS + Scoped SOCKS5, all authorized against the SHA-256-verified manifest + `ProxyPolicyOverlay`; DNS-rebinding-resistant CNAME/IP gate with IP pinning; one fail-closed supervisor and ONE hash-chained audit ledger; scale-up zero-leakage harness (`rhodawk proxy chaos-test --count N`, 120 → 1,000+ vectors, deterministic `--seed`) + the prompt-injection containment proof (`rhodawk proxy pi-test`) |
+| **Agent `http_probe` (v2.3.1)** | The agent's one live-probe tool is fail-closed BEFORE any packet: program-scope check (`SCOPE_DENIED`) → hop-0 SSRF denylist for loopback/private/link-local/metadata hosts (`BLOCKED_HOST`) → a redirect-validating fetch; the dispatcher ships zero ghost tools |
 | **Credential vault** | `chmod 600 $RHODAWK_HOME/.env` (default `~/.rhodawk/.env`; directory `0700`), atomic writes |
 | **Report gate** | Report-ready requires verifier-confirmed status **and** linked evidence **and** enforced scope |
 | **Data home** | Recon, findings, reports, proxy audit logs, the vault AND `config.json` live under `$RHODAWK_HOME` (default `~/.rhodawk`), never the package install tree — `config.json` resolves to `$RHODAWK_HOME/config.json` in engine and brain; `$RHODAWK_CONFIG_FILE` overrides the path for tests/CI |
@@ -850,7 +878,7 @@ deltas:
 | **Secrets** | Tokens passed on the CLI; no managed vault | `$RHODAWK_HOME/.env` vault (default `~/.rhodawk/.env`; `0600`/`0700`, atomic writes); tokens via env/temp header files, never argv |
 | **Validation** | Evidence optional | Evidence **mandatory**; report-ready additionally requires `scope_enforced` |
 | **Recon output** | Flat text files | Canonical `recon_truth.json` + run-over-run `delta.json`, always under `$RHODAWK_HOME` |
-| **Full reconFTW + 3-plane air-gapped enclave** | — | FULL reconFTW runs inside a non-root (UID 10002) enclave behind a 3-plane PEP (HTTP :8080, Scoped DNS :53, Scoped SOCKS5 :1080), deterministic `reconftw_compiler.py`, tree fusion into `recon_truth.json` + `delta.json` (OOS quarantine, secret redaction), one hash-chained audit ledger, 120-vector zero-leakage harness |
+| **Full reconFTW + 3-plane air-gapped enclave** | — | FULL reconFTW runs inside a non-root (UID 10002) enclave behind a 3-plane PEP (HTTP :8080, Scoped DNS :53, Scoped SOCKS5 :1080), deterministic `reconftw_compiler.py`, tree fusion into `recon_truth.json` + `delta.json` (OOS quarantine, secret redaction), one hash-chained audit ledger, scale-up zero-leakage harness (`rhodawk proxy chaos-test --count`: 120 → 1,000+ deterministic vectors) + prompt-injection containment proof (`rhodawk proxy pi-test`) |
 | **LLM providers** | Fewer providers, env-only | Expanded provider set (Ollama, NVIDIA NIM, Groq, DeepSeek, Cerebras, Mistral, Gemini/Antigravity OAuth, Claude, OpenAI, Grok, OpenRouter, OrcaRouter, LiteLLM, Requesty); provider/keys persist in `config.json`/`.env` |
 
 See [BENCHMARKS.md](https://github.com/Rhodawk-AI/rhodawk-bounty-hunter/blob/main/BENCHMARKS.md) and [CHANGELOG.md](https://github.com/Rhodawk-AI/rhodawk-bounty-hunter/blob/main/CHANGELOG.md) for
@@ -864,12 +892,18 @@ on purpose and doesn't pin specific commits or file counts.
 ```
 rhodawk/                  the Python package
 ├── engine.py             standalone CLI ('rhodawk' entry point)
-├── agent.py              LangGraph-style ReAct hunting agent ('rhodawk-agent')
+├── agent.py              native multi-provider ReAct hunting agent ('rhodawk-agent')
+├── agent_providers.py    provider registry + REST tool-calling client (Ollama,
+│                         OpenAI-compatible, Anthropic, Gemini) (v2.3.0)
+├── telemetry.py          token/USD spend ledger + the <$5/day pre-turn budget
+│                         circuit breaker (v2.3.0)
+├── skills_loader.py      skills/*/SKILL.md playbooks + recon_truth endpoint
+│                         slicing for the ephemeral per-endpoint workers (v2.3.0)
 ├── brain.py              multi-provider LLM layer
 ├── agents/               9 specialist agent prompts (recon-agent, validator, …)
 ├── proxy/                3-plane PEP: config, dns_guard, addon (HTTP), dns_server,
 │                         socks_server, supervisor, enclave, policy, audit,
-│                         chaos_egress_test
+│                         chaos_egress_test, prompt_injection_lab.py (v2.3.1)
 ├── mcp/                  rhodawk-mcp server + Burp/Caido/HackerOne MCP clients
 ├── prompts/              kernel.md and other agent system prompts
 ├── tools/                scanner + pipeline modules (incl. reconftw_compiler.py,
@@ -880,7 +914,8 @@ commands/                 42 agent slash commands (/recon /hunt /validate /repor
 skills/                   25 methodology + toolkit skills
 hooks/hooks.json          PreToolUse deterministic scope hook
 docker/enclave/           Dockerfiles (proxy, runner, reconftw) + docker-compose.yml
-scripts/                  verify_zero_leakage.sh, full_hunt.sh, dork_runner.py
+scripts/                  verify_zero_leakage.sh, verify_prompt_injection_immunity.sh
+                          (v2.3.1), full_hunt.sh, dork_runner.py
 demo/                     intentionally-vulnerable local practice lab (demo/app.py)
 tests/                    pytest regression suite
 docs/                     deep-dive documentation
