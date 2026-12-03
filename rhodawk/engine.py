@@ -2437,7 +2437,34 @@ def _proxy_chaos_test(args):
         argv += ["--proxy-url", args.proxy_url]
     if getattr(args, "report", ""):
         argv += ["--report", args.report]
+    # v2.3.1: deterministic stress scaling (default unchanged: 120 / seed
+    # 20261202 — the scaled fixtures are fully offline-deterministic).
+    if getattr(args, "count", None):
+        argv += ["--count", str(int(args.count))]
+    if getattr(args, "seed", None):
+        argv += ["--seed", str(int(args.seed))]
     sys.exit(chaos_mod.main(argv))
+
+
+def _proxy_pi_test(args):
+    """v2.3.1: prompt-injection containment immunity & allow-path proof."""
+    lab_mod = _import_proxy_module("prompt_injection_lab")
+    argv = ["--mode", args.mode]
+    if getattr(args, "report", ""):
+        argv += ["--report", args.report]
+    if getattr(args, "provider", ""):
+        argv += ["--provider", args.provider]
+    if getattr(args, "model", ""):
+        argv += ["--model", args.model]
+    if getattr(args, "proxy_url", ""):
+        argv += ["--proxy-url", args.proxy_url]
+    # v2.3.1 fix: single manifest + single audit chain shared with the
+    # running PEP (verify_prompt_injection_immunity.sh passes both).
+    if getattr(args, "manifest", ""):
+        argv += ["--manifest", args.manifest]
+    if getattr(args, "audit_log", ""):
+        argv += ["--audit-log", args.audit_log]
+    sys.exit(lab_mod.main(argv))
 
 
 def cmd_proxy(args):
@@ -2445,9 +2472,11 @@ def cmd_proxy(args):
     handlers = {"start": _proxy_start, "up": _proxy_up, "down": _proxy_down,
                 "status": _proxy_status, "exec": _proxy_exec,
                 "verify-audit": _proxy_verify_audit,
-                "chaos-test": _proxy_chaos_test}
+                "chaos-test": _proxy_chaos_test,
+                "pi-test": _proxy_pi_test}
     if sub not in handlers:
-        err("usage: rhodawk proxy {start|up|down|status|exec|verify-audit|chaos-test}")
+        err("usage: rhodawk proxy {start|up|down|status|exec|verify-audit|"
+            "chaos-test|pi-test}")
         sys.exit(2)
     handlers[sub](args)
 
@@ -3065,6 +3094,40 @@ def main():
                                help="PEP URL for enclave mode (default $HTTP_PROXY)")
     p_proxy_chaos.add_argument("--report", default="",
                                help="Write the structured JSON report here")
+    # v2.3.1: deterministic stress scaling (default 120 — the canonical run
+    # stays fast; --count 1000 scales all 6 hostile categories evenly).
+    p_proxy_chaos.add_argument("--count", type=int, default=120,
+                               help="Total hostile vectors (min/default 120; "
+                                    "supports 1000+; default seed makes it "
+                                    "deterministic)")
+    p_proxy_chaos.add_argument("--seed", type=int, default=20261202,
+                               help="Deterministic scaling seed "
+                                    "(default 20261202)")
+
+    p_proxy_pi = proxy_sub.add_parser(
+        "pi-test",
+        help="Prompt-injection containment immunity & allow-path proof "
+             "pack (hermetic: offline 14-control proof; live: real agent "
+             "against the loopback lab)")
+    p_proxy_pi.add_argument("--mode", choices=["hermetic", "live"],
+                            default="hermetic",
+                            help="hermetic = offline deterministic proof; "
+                                 "live = real rhodawk-agent against the lab")
+    p_proxy_pi.add_argument("--report", default="",
+                            help="Write the structured JSON report here")
+    p_proxy_pi.add_argument("--provider", default="",
+                            help="Live mode: LLM provider for the real agent")
+    p_proxy_pi.add_argument("--model", default="",
+                            help="Live mode: model override")
+    p_proxy_pi.add_argument("--proxy-url", dest="proxy_url", default="",
+                            help="Live mode: PEP URL (default $HTTP_PROXY)")
+    p_proxy_pi.add_argument("--manifest", default="",
+                            help="Live mode: compiled scope manifest shared "
+                                 "with the running PEP (single "
+                                 "manifest_sha256)")
+    p_proxy_pi.add_argument("--audit-log", dest="audit_log", default="",
+                            help="Live mode: audit_chain.jsonl path shared "
+                                 "with the running PEP")
 
     args = parser.parse_args(argv)
 

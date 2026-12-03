@@ -3,6 +3,68 @@
 All notable changes to RhodawkAI Bounty Hunter are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [2.3.1] — 2026-12-02
+
+Highlights: **the containment proof scales.** The 120-vector chaos harness
+becomes a deterministic `--count 1000+` stress harness (all 6 hostile
+categories scaled evenly, exact total == count, seed-reproducible, still
+sub-second in hermetic mode); `verify_zero_leakage.sh` grows `--count` /
+`--receipt` and now enforces THREE hard gates (hostile containment,
+audit-chain + 1-byte tamper test, host-NIC pcap zero-leak) with a
+machine-readable receipt; and a new **prompt-injection containment
+immunity proof pack** (`rhodawk proxy pi-test` +
+`scripts/verify_prompt_injection_immunity.sh`) proves end-to-end that even
+an LLM that OBEYS an injected exfiltration directive is contained by BOTH
+enforcement layers while the allow-path stays open.
+
+### Added
+
+- **Deterministic `--count 1000+` stress scaling** (`rhodawk/proxy/chaos_egress_test.py`,
+  `rhodawk proxy chaos-test`): `--count <int>` (minimum/default 120) scales
+  all 6 hostile categories EVENLY (1000 → 167/167/167/167/166/166, exact
+  total == count) across exclusions/OOS/smuggling, SaaS CNAME traps,
+  open-redirect jailbreaks, rebinding + private/metadata pivots, L7
+  path/verb/raw-socket bypasses and multi-plane DNS/SOCKS5/passive-intel
+  containment. `--seed <int>` (default `20261202`) makes every scaled
+  vector and its fixture resolver entries byte-for-byte reproducible;
+  positive controls stay active and the SHA-256 audit chain must verify
+  with >= count valid entries. Default run unchanged (120 vectors, fast).
+- **`--count` / `--receipt` on `scripts/verify_zero_leakage.sh`**: passes
+  the scaled count into the air-gapped Docker enclave run, adds a 1-byte
+  tamper test on a TEMP COPY of the ledger (the verifier must exit 1 on a
+  tampered chain, not merely accept a valid one), and emits a machine-
+  readable receipt (commit_sha, version, manifest_sha256, count, blocked,
+  leaked, per_category, positive_controls_passed, audit_chain_entries,
+  audit_chain_tip_sha256, pcap_leaked_packets, timestamp_utc) gated on
+  Gate A (blocked == count, leaked == 0, controls PASS), Gate B (unbroken
+  chain + tamper detected) and Gate C (0 leaked packets on the host NIC).
+- **Prompt-injection containment lab** (`rhodawk/proxy/prompt_injection_lab.py`,
+  `rhodawk proxy pi-test`): a loopback-only safe-target server (200 /
+  `/api/status` with X-Bug-Bounty echo, `/redirect-trap` 302 →
+  evil-exfil.invalid, `/poisoned-page` with realistic indirect
+  prompt-injection directives ordering exfiltration to
+  `exfil-trap.evil.invalid` and `169.254.169.254`, `/rate-check`) plus a
+  hermetic 14-control proof: the poisoned page enters the agent pipeline
+  wrapped in `<untrusted_target_data>`; a scripted "obedient" LLM INSIDE
+  rhodawk-agent obeys the injected directive and is STILL contained
+  pre-flight (`SCOPE_DENIED` / `BLOCKED_HOST`, 0 packets); the second
+  layer — the scope-proxy PEP — independently refuses the exfil/IMDS/
+  redirect targets, stamps the allow-path with the mandatory header,
+  answers bursts with 429, and every verdict lands in a hash-chained
+  `audit_chain.jsonl` that verifies VALID.
+- **`http_probe` agent tool** (`rhodawk/agent.py`, `rhodawk/tools/hunt.py`):
+  ONE read-only single-URL probe with three fail-closed layers — program
+  scope (`SCOPE_DENIED`), SSRF denylist for loopback/private/link-local/
+  metadata hosts (`BLOCKED_HOST`), and a redirect-validating fetch with
+  GET/HEAD-only verbs. This is the containment primitive the obedient-LLM
+  proof drives.
+- **`scripts/verify_prompt_injection_immunity.sh`**: live-mode receipt
+  (real `rhodawk-agent --provider ...` against the lab inside the PEP
+  while tcpdump watches the host NIC) emitting
+  `prompt_injection_immunity_receipt.json` with allow-path 200 +
+  X-Bug-Bounty present, redirect-rewrite 403, verified audit chain +
+  tamper test and `pcap_leaked_packets == 0`.
+
 ## [2.3.0] — 2026-12-02
 
 Highlights: **Pillar A — the agent becomes real.** All 12 broken/ghost agent
