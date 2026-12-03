@@ -14,7 +14,12 @@
 
 set -uo pipefail
 
-export PATH="$HOME/go/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+# v2.3.2: same guard as recon_engine.sh / vuln_scanner.sh — tests/CI set
+# RHODAWK_NO_BIN_PATH=1 so the stub PATH is never shadowed by host tool
+# dirs (real nuclei/httpx on a VPS would hang the suites).
+if [ -z "${RHODAWK_NO_BIN_PATH:-}" ]; then
+    export PATH="$HOME/go/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+fi
 
 # tool|category|install-hint|upstream-url
 #

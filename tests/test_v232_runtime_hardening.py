@@ -231,3 +231,67 @@ def test_run_local_proxy_forwards_signal_to_child(tmp_path, sig):
         time.sleep(0.2)
     else:
         pytest.fail(f"mitmdump pid {fake_pid} survived {sig!r}")
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Live-VPS fix: every rhodawk/tools/*.sh host tool-dir PATH prepend must
+# honour RHODAWK_NO_BIN_PATH (recon_engine.sh contract). vuln_scanner.sh
+# ran `export PATH="$HOME/go/bin:/usr/local/bin:..."` unconditionally, so
+# Phase 2 executed the REAL nuclei on a VPS and hung 90s despite
+# make_scanner_stubs. These tests keep the guard on every script forever.
+# ─────────────────────────────────────────────────────────────────────
+
+HOST_TOOL_DIR_MARKERS = ("$HOME/go/bin", "/usr/local/bin",
+                         "/opt/homebrew/bin", "/opt/")
+GUARD_SNIPPET = 'if [ -z "${RHODAWK_NO_BIN_PATH:-}" ]'
+
+
+def _tool_scripts():
+    tools_dir = Path(__file__).resolve().parent.parent / "rhodawk" / "tools"
+    return sorted(tools_dir.glob("*.sh"))
+
+
+def test_no_unguarded_host_tool_path_prepends():
+    offenders = []
+    for sh in _tool_scripts():
+        lines = sh.read_text(encoding="utf-8").splitlines()
+        for i, line in enumerate(lines):
+            if "export PATH=" not in line or line.lstrip().startswith("#"):
+                continue
+            if not any(marker in line for marker in HOST_TOOL_DIR_MARKERS):
+                continue
+            # the guard must open within the 6 lines above the export
+            window = "\n".join(lines[max(0, i - 6):i])
+            if GUARD_SNIPPET not in window:
+                offenders.append(f"{sh.name}:{i + 1}: {line.strip()}")
+    assert not offenders, (
+        "unguarded host tool-dir PATH prepend(s) — wrap in "
+        "'if [ -z \"${RHODAWK_NO_BIN_PATH:-}\" ]; then ... fi':\n"
+        + "\n".join(offenders))
+
+
+def test_vuln_scanner_and_arsenal_carry_the_guard():
+    for name in ("vuln_scanner.sh", "external_arsenal.sh", "recon_engine.sh"):
+        text = (Path(__file__).resolve().parent.parent / "rhodawk" / "tools"
+                / name).read_text(encoding="utf-8")
+        assert GUARD_SNIPPET in text, f"{name} lost the RHODAWK_NO_BIN_PATH guard"
+
+
+def test_arsenal_path_untouched_when_no_bin_path_set():
+    """Dynamic check: sourcing external_arsenal.sh with
+    RHODAWK_NO_BIN_PATH=1 leaves PATH byte-identical; without the var the
+    host dirs are prepended (documenting the guard's two behaviours)."""
+    repo = Path(__file__).resolve().parent.parent
+    script = repo / "rhodawk" / "tools" / "external_arsenal.sh"
+    probe = ('OLD="$PATH"; { guard } ; '
+             'if [ "$PATH" = "$OLD" ]; then echo UNCHANGED; else echo MUTATED; fi')
+    with_var = subprocess.run(
+        ["bash", "-c", probe.replace("{ guard }",
+         f'RHODAWK_NO_BIN_PATH=1 . "{script}" >/dev/null 2>&1')],
+        capture_output=True, text=True, env={**os.environ})
+    without_var = subprocess.run(
+        ["bash", "-c", probe.replace("{ guard }",
+         f'. "{script}" >/dev/null 2>&1')],
+        capture_output=True, text=True, env={**os.environ})
+    assert with_var.stdout.strip() == "UNCHANGED"
+    assert without_var.stdout.strip() == "MUTATED"
