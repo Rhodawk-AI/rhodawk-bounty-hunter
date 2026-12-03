@@ -2463,7 +2463,15 @@ def _proxy_up(args):
 def _proxy_down(args):
     enclave_mod = _import_proxy_module("enclave")
     orch = enclave_mod.EnclaveOrchestrator()
-    rc = orch.down(args.scope or None)
+    try:
+        # v2.3.2 (fix 7): down resolves <handle|manifest path> the same way
+        # `up` does (orchestrator-side normalize_scope_value) and FAILS
+        # closed when an explicit scope owns no enclave state — the old
+        # silent `[+] enclave down` (rc=0) left both containers running.
+        rc = orch.down(args.scope or None)
+    except enclave_mod.EnclaveError as exc:
+        _fail_enclave(exc)
+        sys.exit(2)
     if rc == 0:
         ok("enclave down")
     sys.exit(rc)
@@ -2488,7 +2496,13 @@ def _proxy_status(args):
 def _proxy_exec(args):
     enclave_mod = _import_proxy_module("enclave")
     orch = enclave_mod.EnclaveOrchestrator()
-    cmd = [c for c in (args.cmd or []) if c != "--"]
+    # v2.3.2: strip only the FIRST `--` separator (the conventional
+    # "end of rhodawk options" marker) — the old comprehension removed
+    # EVERY `--` token, mangling container commands that legitimately
+    # contain one as a value or nested separator.
+    cmd = list(args.cmd or [])
+    if "--" in cmd:
+        cmd.pop(cmd.index("--"))
     if not cmd:
         err("no command given — usage: rhodawk proxy exec --scope <handle> "
             "-- <command...>")
@@ -2713,6 +2727,14 @@ def _run_reconftw_in_sandbox(args, target: str, phase: str) -> None:
     except enclave_mod.EnclaveError as exc:
         _fail_enclave(exc)
         sys.exit(1)
+    except KeyboardInterrupt:
+        # v2.3.2 (fix 6): run_reconftw's raising signal handlers unwind into
+        # its `finally: down()` BEFORE this point — the enclave is already
+        # torn down; just report the interrupt cleanly (no traceback).
+        err("interrupted — sandboxed reconFTW aborted and the enclave was "
+            "torn down (audit chain kept under "
+            "$RHODAWK_HOME/proxy/<handle>/audit/)")
+        sys.exit(130)
     if rc != 0:
         err(f"reconFTW run exited rc={rc} (audit chain verified; outputs "
             "kept under $RHODAWK_HOME/recon)")
@@ -2788,6 +2810,12 @@ def _run_pipeline_in_sandbox(args, target: str, phase: str) -> None:
     except enclave_mod.EnclaveError as exc:
         _fail_enclave(exc)
         sys.exit(1)
+    except KeyboardInterrupt:
+        # v2.3.2 (fix 6): run_sandboxed's raising signal handlers unwind
+        # into its `finally: down()` before we get here — report cleanly.
+        err("interrupted — sandboxed run aborted and the enclave was torn "
+            "down (audit chain kept under $RHODAWK_HOME/proxy/<handle>/audit/)")
+        sys.exit(130)
     sys.exit(rc)
 
 

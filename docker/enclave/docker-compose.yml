@@ -163,7 +163,8 @@ services:
       context: ${RHODAWK_BUILD_CONTEXT:-../..}
       dockerfile: docker/enclave/Dockerfile.reconftw
       args:
-        RECONFTW_IMAGE: "${RHODAWK_RECONFTW_IMAGE:-six2dez/reconftw:main}"
+        # v2.3.2: digest-pinned default (see Dockerfile.reconftw header).
+        RECONFTW_IMAGE: "${RHODAWK_RECONFTW_IMAGE:-six2dez/reconftw:main@sha256:77d70fa6452db6603eb1f001f92547a1ad8a7240c2e57bd4ad196a66865e73c7}"
     image: ${RHODAWK_RECONFTW_RUNNER_IMAGE:-rhodawk-enclave-reconftw:latest}
     container_name: ${RHODAWK_ENCLAVE_PROJECT:-rhodawk-enclave}-reconftw
     user: "${RHODAWK_RECONFTW_USER:-${RHODAWK_RUNNER_USER:-10002:10002}}"
