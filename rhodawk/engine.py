@@ -1720,8 +1720,9 @@ def cmd_report(args):
         # brain._stream ("[BRAIN/...] Report Writer → <target>") and saved to
         # findings/04_h1_reports.md — re-printing the returned text
         # duplicated the entire report. One status line here.
-        ok("Report written (streamed above; saved to "
-           "findings/04_h1_reports.md).")
+        ok("Report written.")
+        info("Full report streamed above; saved to "
+             "findings/04_h1_reports.md")
     else:
         # No report was produced (AI disabled / provider unavailable): an
         # honest exit 1, never a silent success.

@@ -277,7 +277,7 @@ class TestExecInRunnerEnvDelivery:
         captured: dict = {}
 
         class FakePopen:
-            def __init__(self, cmd, env=None):
+            def __init__(self, cmd, env=None, **kwargs):  # start_new_session etc.
                 captured["cmd"] = list(cmd)
                 captured["env"] = env
 

@@ -924,8 +924,16 @@ def fetch_program_scope(handle_or_url: str, *, creds: dict | None = None,
         # not found in bounty-targets-data" — 100% of Bugcrowd / Intigriti /
         # YesWeHack compiles failed and the DATASET URL was printed as the
         # missing program name.
+        # v2.3.2: an EXPLICITLY provided bounty_targets_fn is forwarded as
+        # the per-platform dump fetcher (hermetic test loaders inject one);
+        # the DEFAULT (the H1 handle-matcher fetch_bounty_targets_program,
+        # incompatible signature) must NEVER be forwarded — the entry lookup
+        # then uses its own default HTTP fetcher (_rest_request).
+        explicit_fetch = (bounty_targets_fn
+                          if bounty_targets_fn is not fetch_bounty_targets_program
+                          else None)
         result = _scope_from_platform_entry(
-            fetch_bounty_targets_entry(handle, platform),
+            fetch_bounty_targets_entry(handle, platform, explicit_fetch),
             platform)
         result.update({
             "handle": handle,
