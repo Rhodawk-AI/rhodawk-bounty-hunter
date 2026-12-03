@@ -145,11 +145,23 @@ if [ -n "${RHODAWK_PROXY_URL:-}" ]; then
     PROXY_URL="${RHODAWK_PROXY_URL}"
 else
     echo "[*] starting the local PEP (rhodawk proxy start) on 127.0.0.1:${PEP_PORT}..."
-    "${RODAWK_CMD[@]}" proxy start --scope "${MANIFEST}" \
-        --policy "${POLICY_OVERLAY}" \
-        --listen "127.0.0.1:${PEP_PORT}" \
-        --audit-log "${AUDIT_CHAIN}" \
-        > "${WORKDIR}/pep.log" 2>&1 &
+    # v2.3.2 leak fix: setsid makes the PEP its own session/process-group
+    # leader, so cleanup can TERM/KILL the WHOLE PEP tree (wrapper + the
+    # mitmdump child) without touching this script's own group. Plain spawn
+    # fallback keeps the script working on boxes without util-linux setsid.
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "${RODAWK_CMD[@]}" proxy start --scope "${MANIFEST}" \
+            --policy "${POLICY_OVERLAY}" \
+            --listen "127.0.0.1:${PEP_PORT}" \
+            --audit-log "${AUDIT_CHAIN}" \
+            > "${WORKDIR}/pep.log" 2>&1 &
+    else
+        "${RODAWK_CMD[@]}" proxy start --scope "${MANIFEST}" \
+            --policy "${POLICY_OVERLAY}" \
+            --listen "127.0.0.1:${PEP_PORT}" \
+            --audit-log "${AUDIT_CHAIN}" \
+            > "${WORKDIR}/pep.log" 2>&1 &
+    fi
     PEP_PID=$!
     PROXY_UP=1
     PROXY_URL="http://127.0.0.1:${PEP_PORT}"
@@ -201,8 +213,26 @@ fi
 cleanup() {
     [ -n "${TCPDUMP_PID}" ] && kill -INT "${TCPDUMP_PID}" 2>/dev/null || true
     [ -n "${TCPDUMP_PID}" ] && wait "${TCPDUMP_PID}" 2>/dev/null || true
-    [ "${PROXY_UP}" -eq 1 ] && [ -n "${PEP_PID}" ] \
-        && kill -TERM "${PEP_PID}" 2>/dev/null || true
+    if [ "${PROXY_UP}" -eq 1 ] && [ -n "${PEP_PID}" ]; then
+        # v2.3.2 leak fix: stop the ENTIRE PEP tree. rhodawk proxy start
+        # (run_local_proxy) now forwards SIGTERM into the mitmdump process
+        # group and tears it down itself; the group kill below is the
+        # belt-and-braces for the setsid spawn and older builds.
+        kill -TERM "${PEP_PID}" 2>/dev/null || true
+        kill -TERM -- "-${PEP_PID}" 2>/dev/null || true
+        for _ in $(seq 1 10); do
+            kill -0 "${PEP_PID}" 2>/dev/null || break
+            sleep 1
+        done
+        kill -KILL -- "-${PEP_PID}" 2>/dev/null || true
+        wait "${PEP_PID}" 2>/dev/null || true
+    fi
+    # Zero-orphan contract: fail loudly if any addon.py mitmdump survived.
+    if pgrep -f "mitmdump.* -s .*rhodawk/proxy/addon\.py" >/dev/null 2>&1; then
+        echo "[!] LEAKED mitmdump PEP process(es) survived cleanup:" >&2
+        pgrep -af "mitmdump.* -s .*rhodawk/proxy/addon\.py" >&2 || true
+        pkill -KILL -f "mitmdump.* -s .*rhodawk/proxy/addon\.py" 2>/dev/null || true
+    fi
 }
 trap cleanup EXIT
 

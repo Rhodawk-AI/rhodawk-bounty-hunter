@@ -295,6 +295,39 @@ def _get_brain(provider: str | None = None):
     return Brain(model=model, provider=provider)
 
 
+def _kill_process_tree(proc: "subprocess.Popen") -> None:
+    """Terminate a Popen and its WHOLE process group (SIGTERM, then SIGKILL).
+
+    v2.3.2: scanner phases run under bash wrappers whose tool grandchildren
+    inherit the stdout pipe — killing only the wrapper (the old
+    ``proc.kill()``) orphaned the scanners and let the drain read block on a
+    pipe that was still open. The child is spawned with
+    ``start_new_session=True`` so a single ``killpg`` reaches the tree."""
+    import signal as _signal
+    import time as _time
+    try:
+        os.killpg(os.getpgid(proc.pid), _signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+    try:
+        proc.wait(timeout=5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(os.getpgid(proc.pid), _signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _run_shell(cmd: list[str], cwd: str | None = None, timeout: int = 3600,
                env: dict | None = None, full_env: bool = False) -> tuple[bool, str]:
     """Run a command with live output, return (success, combined_output).
@@ -306,24 +339,63 @@ def _run_shell(cmd: list[str], cwd: str | None = None, timeout: int = 3600,
     scanner spawns (cmd_recon/cmd_hunt) pass full_env=True with an env that
     went through tools.credentials.redact_env_for_scanners(): vault/platform/
     LLM secrets must not reach scanner subprocesses (mission fix 4), which a
-    merge could never achieve."""
+    merge could never achieve.
+
+    v2.3.2 hang/orphan fix: output is drained by a daemon thread and the
+    wall-clock deadline bounds the child's TOTAL lifetime — the old
+    ``for line in proc.stdout:`` + ``proc.wait(timeout=...)`` pattern could
+    block FOREVER on a silent child (the timeout only started after EOF),
+    and the timeout path killed only the bash wrapper, leaking every tool
+    grandchild. The child now runs in its own process group and the
+    timeout/error paths call :func:`_kill_process_tree`."""
     proc_env = env if (env is not None and full_env) else (
         {**os.environ, **env} if env else None)
+    proc = None
     try:
         proc = subprocess.Popen(
             cmd, shell=False, cwd=cwd or str(HERE), env=proc_env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            start_new_session=True,  # own group: killpg reaches grandchildren
         )
-        lines = []
-        for line in proc.stdout:
-            print(line, end="", flush=True)
-            lines.append(line)
-        proc.wait(timeout=timeout)
+
+        import threading as _threading
+        import time as _time
+
+        lines: list[str] = []
+
+        def _drain_stdout() -> None:
+            try:
+                for line in proc.stdout:  # type: ignore[union-attr]
+                    print(line, end="", flush=True)
+                    lines.append(line)
+            except (ValueError, OSError):  # closed pipe on teardown
+                pass
+
+        _drain = _threading.Thread(target=_drain_stdout, daemon=True)
+        _drain.start()
+
+        deadline = _time.monotonic() + max(1, int(timeout))
+        while True:
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            try:
+                proc.wait(timeout=min(remaining, 1.0))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        # Success path: give the drain thread 5s to see EOF. A grandchild
+        # that inherited the pipe keeps it open — bound the join so we still
+        # return promptly with the exit code.
+        _drain.join(timeout=5)
         return proc.returncode == 0, "".join(lines)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        if proc is not None:
+            _kill_process_tree(proc)
         return False, "timed out"
     except Exception as e:
+        if proc is not None and proc.poll() is None:
+            _kill_process_tree(proc)
         return False, str(e)
 
 
@@ -1866,6 +1938,38 @@ def _doctor_mcp_check() -> tuple:
     return ("PASS", "cli.py imports cleanly, mcp SDK available", "")
 
 
+def _doctor_llm_probe(client, timeout: float = 4.0) -> str:
+    """One bounded LLM health probe ("READY" or "" on timeout/failure).
+
+    v2.3.2 stall fix: the previous probe ran inside
+    ``with ThreadPoolExecutor(...)`` — on ``fut.result(timeout=4)`` timing
+    out, the ``with`` block's ``__exit__`` called ``shutdown(wait=True)``,
+    which JOINED the worker thread while its ``client.chat`` request was
+    still inside the provider's 120s HTTP timeout: doctor's "<5s" contract
+    broke into a ~2-minute stall on any hung-but-unreachable endpoint.
+    A daemon thread + bounded join returns in <= timeout in every case and
+    the still-running daemon dies with the process instead of delaying
+    interpreter exit."""
+    import threading as _threading
+
+    result: dict = {}
+
+    def _ask() -> None:
+        try:
+            result["reply"] = client.chat(
+                None, "You are a health probe.",
+                "Reply with the single word READY") or ""
+        except Exception as exc:  # noqa: BLE001 — probe: any failure ⇒ ""
+            result["error"] = str(exc)
+
+    probe = _threading.Thread(target=_ask, daemon=True)
+    probe.start()
+    probe.join(timeout=timeout)
+    if probe.is_alive():
+        return ""  # never join a hung request — doctor must stay <5s
+    return (result.get("reply") or "").strip().upper()
+
+
 def cmd_doctor(args):
     """Step 3: `rhodawk doctor` — fast (<5s) environment diagnostic.
     PASS / WARN / FAIL per check with the exact one-line fix command.
@@ -1874,7 +1978,6 @@ def cmd_doctor(args):
     row when --strict is passed. --quiet collapses the per-row PASS/WARN
     output to FAIL rows + a grouped optional-WARN summary + the status line."""
     import shutil  # noqa: PLC0415
-    import concurrent.futures  # noqa: PLC0415
 
     sys.path.insert(0, str(HERE))
     try:
@@ -2027,15 +2130,9 @@ def cmd_doctor(args):
                        "configured but unavailable (key/endpoint)",
                        "rhodawk setup")
             else:
-                reply = ""
-                try:
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-                        fut = ex.submit(client.chat, None,
-                                        "You are a health probe.",
-                                        "Reply with the single word READY")
-                        reply = (fut.result(timeout=4) or "").strip().upper()
-                except Exception:
-                    reply = ""
+                # v2.3.2: bounded daemon-thread probe (was a ThreadPoolExecutor
+                # `with`-block that could stall doctor ~120s on exit).
+                reply = _doctor_llm_probe(client)
                 if "READY" in reply:
                     record("PASS", f"LLM provider {provider}", "responded READY")
                 else:
