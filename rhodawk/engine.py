@@ -2255,7 +2255,12 @@ def cmd_scope_compile(args):
     when the credential vault has HackerOne credentials, cursor-paginated
     public GraphQL (then bounty-targets-data) when keyless. Zero secret
     leakage — output carries counts, headers, RPS and paths only.
-    """
+
+    v2.3.2 (fix 10): pattern mode — `--domain/--patterns` (+ optional
+    `--exclude`, `--handle`) seals a valid hash-sealed cli_flags manifest
+    for self-owned/private targets, closing the gap where --sandbox
+    REQUIRED a compiled manifest but no route existed to compile one
+    without a H1/BC/IT/YWH program."""
     try:
         sys.path.insert(0, str(HERE))
         from tools import scope_compiler
@@ -2266,7 +2271,47 @@ def cmd_scope_compile(args):
             err("scope_compiler not found — expected rhodawk/tools/scope_compiler.py")
             sys.exit(1)
 
+    patterns_raw = (getattr(args, "patterns", "") or "").strip()
+    if patterns_raw:
+        allow = [p.strip() for p in patterns_raw.split(",") if p.strip()]
+        exclude = [p.strip() for p in (getattr(args, "exclude", "") or "").split(",")
+                   if p.strip()]
+        handle = (getattr(args, "handle_override", "") or "").strip() \
+            or (allow[0] if allow else "") or "private"
+        import re as _re
+        handle = _re.sub(r"[^A-Za-z0-9._-]+", "_", handle).strip("._-") \
+            or "private"
+        output = args.output or str(RECON / handle / "scope"
+                                    / "compiled_scope.json")
+        info(f"Compiling pattern-mode scope for '{handle}'...")
+        try:
+            summary = scope_compiler.compile_from_patterns(
+                handle, allow, exclude, output=output)
+        except SystemExit:
+            raise
+        except Exception as exc:  # noqa: BLE001 — clean CLI error
+            print(f"{RED}{BOLD}[-]{NC} scope compile failed: {exc}",
+                  file=sys.stderr)
+            sys.exit(2)
+        header(f"Scope manifest: {summary['program_handle']} "
+               f"({summary['auth_mode']})")
+        ok(f"allow patterns: {summary['allow_patterns']}")
+        ok(f"exclude patterns: {summary['exclude_patterns']}")
+        info(f"max RPS: {summary['max_rps']}")
+        info(f"sources: {'; '.join(summary['sources'])}")
+        ok(f"manifest: {summary['manifest']}")
+        info(f"mirror:   {summary['mirror']}")
+        info(f"sha256:   {summary['manifest_sha256']}...")
+        info("Next: rhodawk recon <target> --scope-manifest <manifest> "
+             "(or --sandbox) uses scope_checker against these patterns.")
+        return
+
     try:
+        if not (getattr(args, "handle", "") or "").strip():
+            err("no program handle given — pass a platform handle/URL, or "
+                "use pattern mode: rhodawk scope-compile --domain "
+                "\"lab.local,*.lab.local\" [--exclude ...] [--handle private]")
+            sys.exit(2)
         handle = scope_compiler.normalize_handle(args.handle)
     except ValueError as exc:
         err(f"invalid program handle: {exc}")
@@ -2674,18 +2719,23 @@ def _reconftw_mode_default(phase: str) -> str:
     return "a" if str(phase) == "hunt" else "r"
 
 
-def _run_reconftw_in_sandbox(args, target: str, phase: str) -> None:
+def _run_reconftw_in_sandbox(args, target: str, phase: str,
+                             manifest_path: str | None = None) -> None:
     """--engine reconftw path: FULL 80/80 reconFTW inside the 3-Plane
     air-gapped enclave, then recon_fusion ingestion + brain analysis.
 
     Fail-closed everywhere: exit 3 for scope-authority problems, exit 1
     with an actionable 1-line fix when Docker or the reconftw runner image
-    is missing — NEVER a silent bypass onto the host network."""
-    manifest_path, manifest_block = _resolve_scope_manifest_for(args, target)
-    if manifest_block:
-        err(f"SCOPE BLOCK: {manifest_block}")
-        _audit_scope_block(target, manifest_block, manifest_path or "")
-        sys.exit(3)
+    is missing — NEVER a silent bypass onto the host network.
+    ``manifest_path`` (v2.3.2): pre-resolved by _run_pipeline_in_sandbox
+    (which already sealed the --scope-domain fallback authority) — skipped
+    re-resolution when provided."""
+    if manifest_path is None:
+        manifest_path, manifest_block = _resolve_scope_manifest_for(args, target)
+        if manifest_block:
+            err(f"SCOPE BLOCK: {manifest_block}")
+            _audit_scope_block(target, manifest_block, manifest_path or "")
+            sys.exit(3)
     try:
         enclave_mod = _import_proxy_module("enclave")
     except Exception as exc:
@@ -2774,6 +2824,43 @@ def _run_reconftw_in_sandbox(args, target: str, phase: str) -> None:
     sys.exit(0)
 
 
+def _sandbox_manifest_from_scope_flags(args, target: str) -> "tuple[str, str]":
+    """v2.3.2 (fix 10): seal a PERSISTENT hash-verified manifest under
+    ``$RHODAWK_HOME/scope/`` from the CLI ``--scope-domain/--scope-exclude``
+    flags so `recon/hunt --sandbox` accepts the SAME authority the native
+    pipeline does. The sandbox needs a real file the PEP bind-mounts; the
+    non-sandbox branch's TemporaryDirectory manifest cannot outlive the
+    process. Same fail-closed block contract as _resolve_scope_manifest_for
+    (returns ("", block) — the caller must exit 3 BEFORE any spawn)."""
+    scope_domain_vals = _cli_pattern_values(getattr(args, "scope_domain", []))
+    if not scope_domain_vals:
+        return "", ("no scope authority for the sandboxed run — pass "
+                    "--scope-manifest <path|handle> or --scope-domain "
+                    "<patterns>")
+    manifest, block = _build_ephemeral_scope_manifest(
+        scope_domain_vals,
+        _cli_pattern_values(getattr(args, "scope_exclude", [])),
+        base_manifest_path=(getattr(args, "scope_manifest", "") or "").strip()
+        or None,
+        target=target)
+    if block or manifest is None:
+        return "", (block or "invalid scope authority")
+    import re as _re
+    slug = _re.sub(r"[^A-Za-z0-9._-]+", "_", str(target).strip().lower()) \
+        .strip("._-") or "target"
+    scope_dir = DATA_HOME / "scope"
+    try:
+        scope_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(scope_dir, 0o700)
+    except OSError:
+        pass
+    path = scope_dir / f"cli_{slug}_compiled_scope.json"
+    try:
+        return str(manifest.save(path)), ""
+    except OSError as exc:
+        return "", f"cannot persist the sandbox scope manifest: {exc}"
+
+
 def _run_pipeline_in_sandbox(args, target: str, phase: str) -> None:
     """Run recon/hunt inside the air-gapped Docker enclave.
 
@@ -2784,14 +2871,32 @@ def _run_pipeline_in_sandbox(args, target: str, phase: str) -> None:
     Fail-closed order: the scope manifest is resolved and verified HERE
     (exit 3) before Docker is ever touched; then up → exec → audit-verify →
     down, with recon/findings outputs mapped back into $RHODAWK_HOME."""
-    if _effective_engine(args) == "reconftw":
-        _run_reconftw_in_sandbox(args, target, phase)  # exits
-        return
     manifest_path, manifest_block = _resolve_scope_manifest_for(args, target)
-    if manifest_block:
+    if not manifest_path and _cli_pattern_values(getattr(args, "scope_domain", [])):
+        # v2.3.2 (fix 10): --sandbox now honors --scope-domain/--scope-exclude
+        # by sealing a persistent cli_flags manifest under $RHODAWK_HOME/scope/
+        # (the old path rejected the flags outright — --sandbox REQUIRED a
+        # pre-compiled manifest that pattern-mode targets had no way to get).
+        # NOTE: the resolver returns ("", "") for an authority-less local
+        # target (native self-scoping) — gate on the FLAGS, not on a block.
+        # A tampered EXPLICIT manifest lands in Case B of the builder and
+        # still fails closed (never widened).
+        manifest_path, sandbox_block = \
+            _sandbox_manifest_from_scope_flags(args, target)
+        if sandbox_block:
+            err(f"SCOPE BLOCK: {sandbox_block}")
+            _audit_scope_block(target, sandbox_block, manifest_path or "")
+            sys.exit(3)
+        info("Scope authority: sealed --scope-domain manifest for the "
+             "sandbox (cli_flags, SHA-256 verified)")
+    elif manifest_block:
         err(f"SCOPE BLOCK: {manifest_block}")
         _audit_scope_block(target, manifest_block, manifest_path or "")
         sys.exit(3)
+    if _effective_engine(args) == "reconftw":
+        _run_reconftw_in_sandbox(args, target, phase,
+                                 manifest_path=manifest_path)  # exits
+        return
     try:
         enclave_mod = _import_proxy_module("enclave")
     except Exception as exc:
@@ -3064,7 +3169,7 @@ def main():
              "YesWeHack) into a typed, hashed manifest (authenticated "
              "paginated REST for HackerOne / keyless public fallback)")
     p_scope_compile.add_argument(
-        "handle",
+        "handle", nargs="?", default="",
         help="Program handle or full program URL — the platform is "
              "auto-detected from the URL for HackerOne, Bugcrowd, Intigriti "
              "and YesWeHack (e.g. acme, "
@@ -3072,7 +3177,7 @@ def main():
              "https://bugcrowd.com/engagements/<slug>, "
              "https://app.intigriti.com/researcher/program/<c>/<p>, "
              "https://yeswehack.com/programs/<id>; a bare handle compiles "
-             "as HackerOne)")
+             "as HackerOne). OPTIONAL when --domain/--patterns is used")
     p_scope_compile.add_argument(
         "--output", default="",
         help="Primary manifest path (default: <recon>/<handle>/scope/"
@@ -3086,6 +3191,24 @@ def main():
     p_scope_compile.add_argument(
         "--bbscope-cache", dest="bbscope_cache", default="",
         help="bbscope '-o tu' cache to reconcile")
+    # v2.3.2 (fix 10): pattern mode for custom / self-owned targets — the
+    # only route to a hash-sealed manifest --sandbox accepts without a
+    # platform program handle.
+    p_scope_compile.add_argument(
+        "--domain", "--patterns", dest="patterns", default="",
+        metavar="PATTERN[,PATTERN...]",
+        help="Pattern mode: comma-separated allow patterns (hosts, "
+             "*.wildcards, host:port, CIDRs) for self-owned/private "
+             "targets — compiles a cli_flags manifest without any "
+             "platform program; makes the handle positional optional")
+    p_scope_compile.add_argument(
+        "--exclude", dest="exclude", default="",
+        metavar="PATTERN[,PATTERN...]",
+        help="Comma-separated exclude patterns (pattern mode only)")
+    p_scope_compile.add_argument(
+        "--handle", dest="handle_override", default="",
+        help="Program handle for pattern-mode manifests (default: the "
+             "first --domain value)")
 
     p_mcp = sub.add_parser("mcp", help="MCP server / doctor / tool catalog")
     p_mcp.add_argument(
