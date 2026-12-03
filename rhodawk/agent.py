@@ -2710,6 +2710,7 @@ def run_agent_hunt(
     endpoint_budget: int = 8,
     sandbox_runner=None,
     provider_client=None,
+    operator_bump: str = "",
 ) -> dict:
     """
     Main entry point for agent-driven autonomous hunting.
@@ -2720,6 +2721,11 @@ def run_agent_hunt(
     pre-turn budget circuit breaker (max_cost_usd), ephemeral <=4 KB
     per-endpoint workers (endpoint_budget; 0 disables) and --sandbox enclave
     execution (sandbox_runner).
+
+    v2.3.1: operator_bump — pre-run operator guidance written to the bump
+    file BEFORE step 1 (consumed by ReActAgent._check_bump at the start of
+    every step). Programmatic callers (e.g. the pi-lab live receipt run)
+    use it to steer the first turn without racing the random session dir.
     """
     h = _h()
     model = model or os.environ.get("BRAIN_MODEL") or None
@@ -2819,6 +2825,14 @@ def run_agent_hunt(
             provider_client = provider_client,
         )
         agent.bump_file = bump_path
+
+        # v2.3.1: operator-provided guidance lands in the bump file BEFORE
+        # step 1 — the canonical bump channel (ReActAgent._check_bump consumes
+        # it at the start of each step), so a pre-seeded-recon target starts
+        # at the analysis tools instead of re-running the recon sweep.
+        if operator_bump:
+            Path(bump_path).write_text(operator_bump + "\n",
+                                       encoding="utf-8")
 
         # ── v2.3.0 Component 4: ephemeral <=4 KB per-endpoint workers ──────
         # When recon_truth.json exists for the target, sweep prioritized
