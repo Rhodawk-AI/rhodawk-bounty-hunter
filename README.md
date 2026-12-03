@@ -474,6 +474,7 @@ sudo bash scripts/verify_zero_leakage.sh --count 1000 \
 #   Gate A: blocked == count AND leaked == 0 across all 6 hostile categories
 #   Gate B: SHA-256 audit chain verifies VALID + the 1-byte tamper test exits 1
 #   Gate C: the host-NIC tcpdump pcap contains 0 leaked packets
+# Local PEP ([proxy] extra / mitmdump) + real agent + host-NIC tcpdump receipt:
 sudo bash scripts/verify_prompt_injection_immunity.sh --provider nvidia \
     --receipt prompt_injection_immunity_receipt.json
 ```
@@ -516,8 +517,9 @@ ever sent) when the rolling 24h spend per target reaches `--max-cost-usd`
 `recon_truth.json` exists, ephemeral `<=4 KB` per-endpoint workers (fresh
 history per endpoint, `--endpoint-budget` turns each) hunt the top endpoints
 using the repo's `skills/*/SKILL.md` playbooks, persisting only structured
-candidates. The one live-probe tool the agent exposes, `http_probe` (v2.3.1),
-is fail-closed BEFORE any packet: program-scope check (`SCOPE_DENIED`) →
+candidates. The agent's direct read-only HTTP probe tool (`GET`/`HEAD`),
+`http_probe` (v2.3.1), is fail-closed BEFORE any packet: program-scope check
+(`SCOPE_DENIED`) →
 hop-0 SSRF denylist for loopback/private/link-local/metadata hosts
 (`BLOCKED_HOST`) → a redirect-validating fetch — and the dispatcher ships
 zero ghost tools (every advertised tool is wired to real code). `--sandbox`
@@ -769,7 +771,7 @@ first hunt.
 | **SSRF / hop-0** | `initial_host_blocked` gates verifier fetches, PoC capture and the fuzzer before any socket or browser launch (metadata/private/loopback always blocked) |
 | **CDN quarantine** | Pre-probe dnsx 3rd-party SaaS CNAME quarantine drops `*.zendesk.com`-style edge hosts before any packet leaves |
 | **3-plane air-gapped egress PEP** | `rhodawk-scope-proxy`: HTTP/HTTPS 9-gate policy engine + Scoped DNS + Scoped SOCKS5, all authorized against the SHA-256-verified manifest + `ProxyPolicyOverlay`; DNS-rebinding-resistant CNAME/IP gate with IP pinning; one fail-closed supervisor and ONE hash-chained audit ledger; scale-up zero-leakage harness (`rhodawk proxy chaos-test --count N`, 120 → 1,000+ vectors, deterministic `--seed`) + the prompt-injection containment proof (`rhodawk proxy pi-test`) |
-| **Agent `http_probe` (v2.3.1)** | The agent's one live-probe tool is fail-closed BEFORE any packet: program-scope check (`SCOPE_DENIED`) → hop-0 SSRF denylist for loopback/private/link-local/metadata hosts (`BLOCKED_HOST`) → a redirect-validating fetch; the dispatcher ships zero ghost tools |
+| **Agent `http_probe` (v2.3.1)** | The agent's direct read-only HTTP probe tool (`GET`/`HEAD`) is fail-closed BEFORE any packet: program-scope check (`SCOPE_DENIED`) → hop-0 SSRF denylist for loopback/private/link-local/metadata hosts (`BLOCKED_HOST`) → a redirect-validating fetch; the dispatcher ships zero ghost tools |
 | **Credential vault** | `chmod 600 $RHODAWK_HOME/.env` (default `~/.rhodawk/.env`; directory `0700`), atomic writes |
 | **Report gate** | Report-ready requires verifier-confirmed status **and** linked evidence **and** enforced scope |
 | **Data home** | Recon, findings, reports, proxy audit logs, the vault AND `config.json` live under `$RHODAWK_HOME` (default `~/.rhodawk`), never the package install tree — `config.json` resolves to `$RHODAWK_HOME/config.json` in engine and brain; `$RHODAWK_CONFIG_FILE` overrides the path for tests/CI |
@@ -903,7 +905,7 @@ rhodawk/                  the Python package
 ├── agents/               9 specialist agent prompts (recon-agent, validator, …)
 ├── proxy/                3-plane PEP: config, dns_guard, addon (HTTP), dns_server,
 │                         socks_server, supervisor, enclave, policy, audit,
-│                         chaos_egress_test, prompt_injection_lab.py (v2.3.1)
+│                         chaos_egress_test, prompt_injection_lab (v2.3.1)
 ├── mcp/                  rhodawk-mcp server + Burp/Caido/HackerOne MCP clients
 ├── prompts/              kernel.md and other agent system prompts
 ├── tools/                scanner + pipeline modules (incl. reconftw_compiler.py,
@@ -937,8 +939,12 @@ a few caveats are structural.
   `RHODAWK_SCOPE_UNSAFE=1` is set explicitly for authorized local testing),
   and non-loopback `curl`/`wget` without a resolvable manifest are blocked
   by the `PreToolUse` hook unless `RHODAWK_HOOK_ALLOW_UNSCOPED_FETCH=1`.
-  IP/CIDR targets self-scope. **You are the authorization layer of last
-  resort.**
+  Non-metadata IP/CIDR targets self-scope only when no explicit scope
+  authority is passed (link-local/cloud metadata targets such as
+  `169.254.169.254`, `fe80::/10`, `fd00:ec2::254`, and
+  `metadata.google.internal` are unconditionally blocked with `exit 3`,
+  and explicit flags/manifests always outrank self-scoping).
+  **You are the authorization layer of last resort.**
 - **Scope manifests are tamper-evident, not signed.** The SHA-256 detects
   modification, not authorship: whoever can write `compiled_scope.json` (a
   `0700`/`0600` home) can authorize that scope. Protect your
