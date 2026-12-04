@@ -677,7 +677,18 @@ echo ""
 echo "[*] Installing Python dependencies..."
 if [ -f requirements.txt ] && command -v uv &>/dev/null; then
     UV_PIP_ARGS=()
-    if [ -z "${VIRTUAL_ENV:-}" ] && [ ! -d .venv ]; then
+    UV_PIP_TARGET_PY=""
+    # v2.3.3 (live-VPS Issue 8): the managed standalone venv wins when it
+    # exists and is healthy — `uv pip install --system` against Ubuntu
+    # 24.04+ / Debian 12+ dies with "error: The interpreter at /usr is
+    # externally managed" (PEP 668) even though ./install.sh --agent
+    # standalone already provisioned ~/.rhodawk/venv for exactly this.
+    UV_MANAGED_VENV_PY="${RHODAWK_HOME:-$HOME/.rhodawk}/venv/bin/python"
+    if [ -x "${UV_MANAGED_VENV_PY}" ] \
+       && "${UV_MANAGED_VENV_PY}" -c 'import sys' &>/dev/null; then
+        UV_PIP_TARGET_PY="${UV_MANAGED_VENV_PY}"
+        echo "[i] Managed venv detected (${UV_MANAGED_VENV_PY}) — installing into it"
+    elif [ -z "${VIRTUAL_ENV:-}" ] && [ ! -d .venv ]; then
         # No active/discoverable venv — install into the system Python, same as
         # plain `python3 -m pip install` would target in this case.
         UV_PIP_ARGS+=(--system)
@@ -685,7 +696,15 @@ if [ -f requirements.txt ] && command -v uv &>/dev/null; then
     # bash 3.2 (macOS default) aborts under set -u when expanding an empty array
     # as "${UV_PIP_ARGS[@]}" — which is the common case, since the array is only
     # populated when no venv is present. Same idiom as tools/_auth_helper.sh.
-    if uv pip install ${UV_PIP_ARGS[@]+"${UV_PIP_ARGS[@]}"} -r requirements.txt; then
+    if [ -n "${UV_PIP_TARGET_PY}" ]; then
+        if uv pip install --python "${UV_PIP_TARGET_PY}" \
+            -r requirements.txt; then
+            log_ok "Python dependencies installed (via uv → managed venv)"
+        else
+            log_warn "Python dependencies could not be installed automatically"
+            log_warn "Run manually when network is available: uv pip install --python ${UV_PIP_TARGET_PY} -r requirements.txt"
+        fi
+    elif uv pip install ${UV_PIP_ARGS[@]+"${UV_PIP_ARGS[@]}"} -r requirements.txt; then
         log_ok "Python dependencies installed (via uv)"
     else
         log_warn "Python dependencies could not be installed automatically"

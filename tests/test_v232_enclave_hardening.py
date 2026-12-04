@@ -343,7 +343,11 @@ def test_bundle_omits_x_when_excludes_empty(tmp_path):
     assert bundle.pass_out_of_scope_file is False
     argv = bundle.reconftw_argv()
     assert "-x" not in argv
-    assert "-i" in argv and "-f" in argv and "-o" in argv
+    # v2.3.3 (Issue 4): -o is NEVER passed (upstream output() deletes the
+    # workspace before its post-run writers run) — the out dir travels via
+    # RHODAWK_RECONFTW_OUTPUT_DIR to the enclave shim instead.
+    assert "-i" in argv and "-f" in argv
+    assert "-o" not in argv
 
 
 def test_bundle_passes_x_when_excludes_present(tmp_path):
@@ -385,8 +389,11 @@ def test_container_argv_uses_container_paths(tmp_path):
     path = Path(m.save(str(tmp_path / "scope" / "p.json")))
     bundle = compile_bundle(path, "127.0.0.1",
                             home=tmp_path / "rhodawk-home", mode="r")
+    # v2.3.3 (Issue 4): out_dir stays accepted for backwards compatibility
+    # but is NO LONGER rendered onto the argv (no -o) — it reaches the shim
+    # via the RHODAWK_RECONFTW_OUTPUT_DIR exec env instead.
     argv = bundle.reconftw_argv(out_dir="/c/run/out", base_dir="/c/run")
     assert argv[argv.index("-f") + 1] == "/c/run/rhodawk_reconftw.cfg"
     assert argv[argv.index("-i") + 1] == "/c/run/in_scope.txt"
     assert argv[argv.index("-x") + 1] == "/c/run/out_of_scope.txt"
-    assert argv[argv.index("-o") + 1] == "/c/run/out"
+    assert "-o" not in argv

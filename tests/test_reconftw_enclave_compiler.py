@@ -132,7 +132,13 @@ class TestBundleCompilation:
         argv = bundle.reconftw_argv()
         assert argv[0] == "-d" and argv[1] == "app.rtwtest.example"
         assert "-a" in argv
-        assert "-f" in argv and "-i" in argv and "-x" in argv and "-o" in argv
+        assert "-f" in argv and "-i" in argv and "-x" in argv
+        # v2.3.3 (Issue 4): -o is NEVER passed — upstream modes.sh output()
+        # deletes the /reconftw/Recon/<domain> workspace BEFORE its post-run
+        # writers (hotlist/.log/report + RESULTS) run. The shim syncs the
+        # intact workspace into the bind-mounted out dir afterwards
+        # (RHODAWK_RECONFTW_OUTPUT_DIR, set by run_reconftw).
+        assert "-o" not in argv
 
     def test_default_bundle_lives_under_rhodawk_home(self, tmp_path,
                                                      monkeypatch):

@@ -201,9 +201,13 @@ class TestRunReconftwExecWiring:
             "-f", f"{CONTAINER_RUN_DIR}/rhodawk_reconftw.cfg",
             "-i", f"{CONTAINER_RUN_DIR}/in_scope.txt",
             "-x", f"{CONTAINER_RUN_DIR}/out_of_scope.txt",
-            "-o", f"{CONTAINER_RUN_DIR}/out",
-        ], "every -f/-i/-x/-o path must be the IN-CONTAINER mount path " \
+        ], "every -f/-i/-x path must be the IN-CONTAINER mount path " \
            "(mount root + rel), not the host-side runner-home path"
+        # v2.3.3 (Issue 4): -o is NEVER on the argv — upstream modes.sh
+        # output() deletes the /reconftw/Recon/<domain> workspace BEFORE its
+        # post-run writers (hotlist/.log/report + RESULTS) run. The output
+        # dir travels via the exec env for the shim-side sync instead.
+        assert "-o" not in captured["command"]
 
     def test_mode_p_delivers_locked_proxychains_conf(self, tmp_path,
                                                      monkeypatch):
@@ -213,6 +217,10 @@ class TestRunReconftwExecWiring:
         assert captured["extra_env"] == {
             "RHODAWK_RECONFTW_PROXYCHAINS_CONF":
                 f"{CONTAINER_RUN_DIR}/proxychains.conf",
+            # v2.3.3 (Issue 4): the bind-mounted out dir for the shim-side
+            # workspace sync (the argv no longer passes -o).
+            "RHODAWK_RECONFTW_OUTPUT_DIR":
+                f"{CONTAINER_RUN_DIR}/out",
         }, "the locked strict_chain conf must reach the container via " \
            "compose exec -e (Bug 2: it used to be dropped entirely)"
 

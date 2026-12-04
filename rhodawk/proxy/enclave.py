@@ -39,10 +39,15 @@ try:  # package import
     from rhodawk.proxy.config import ProxyConfig, ProxyPolicyOverlay, \
         load_policy_overlay
     from rhodawk.proxy.audit import verify_audit_chain
+    from rhodawk.tools.credentials import redact_env_for_scanners
 except ImportError:  # flat layout (pythonpath=rhodawk)
     from _compat import data_home
     from config import ProxyConfig, ProxyPolicyOverlay, load_policy_overlay
     from audit import verify_audit_chain
+    try:  # tools package next to the flat layout root
+        from tools.credentials import redact_env_for_scanners
+    except ImportError:  # stdlib-only fallback: compose env stays allowlist-only
+        redact_env_for_scanners = None  # type: ignore[assignment]
 
 __all__ = ["EnclaveOrchestrator", "EnclaveSession", "EnclaveError",
            "resolve_manifest_arg", "MANIFEST_EXIT_CODE",
@@ -54,6 +59,53 @@ MANIFEST_EXIT_CODE = 3          # fail-closed exit for scope authority issues
 
 # v2.3.2: handle validation — session dirs live ONLY under <home>/proxy/<h>/.
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,118}$")
+
+# v2.3.3 (live-VPS Issue 1): the compose child env is an ALLOWLIST, never
+# ``os.environ.copy()``. The orchestrator only ever needs docker/compose
+# plumbing + POSIX basics; every LLM / bug-bounty-platform / cloud / VCS
+# secret in the host environment (NVIDIA_*, NIM_KEY_*, OPENAI_*, ANTHROPIC_*,
+# GROQ_*, H1_*, HACKERONE_*, BUGCROWD_*, GH_TOKEN, GITHUB_TOKEN, AWS_*, ...)
+# used to ride along inside EnclaveSession.env and leak verbatim through
+# repr() into the agent's stdout. Belt-and-braces: the allowlist result is
+# additionally passed through credentials.redact_env_for_scanners() so even
+# a secret-shaped allowlist entry (RHODAWK_H1_TOKEN-style overrides, docker
+# context configs...) can never survive.
+_COMPOSE_ENV_BASE_KEYS = ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR",
+                          "LANG", "TZ", "TERM", "SHELL")
+_COMPOSE_ENV_PREFIXES = ("DOCKER_", "COMPOSE_", "XDG_", "RHODAWK_")
+_COMPOSE_ENV_EXACT = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                      "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+
+
+def _clean_compose_env() -> dict:
+    """Secret-free child env for every ``docker compose`` invocation.
+
+    Allowlist: POSIX basics, docker/compose plumbing, XDG dirs, RHODAWK_*
+    wiring and the proxy-transport vars — then the shared scanner-env
+    denylist strips any remaining secret-shaped name. The result is what
+    EnclaveSession.env holds, so repr()/str() of a session (or a traceback
+    that interpolates one) can never expose host credentials."""
+    env = {k: v for k, v in os.environ.items()
+           if k in _COMPOSE_ENV_BASE_KEYS or k in _COMPOSE_ENV_EXACT
+           or k.startswith(_COMPOSE_ENV_PREFIXES)}
+    if redact_env_for_scanners is not None:
+        env = redact_env_for_scanners(env)
+    return env
+
+
+def _coerce_handle(value) -> str:
+    """Accept either an :class:`EnclaveSession` or a plain handle string.
+
+    v2.3.3 (live-VPS Issue 2): ``agent.py`` used to pass the whole
+    EnclaveSession OBJECT where a ``handle: str`` was expected; str() of the
+    dataclass produced a multi-kilobyte repr that downstream code then used
+    as a filesystem path (``OSError: [Errno 36] File name too long``) and a
+    compose scope value (silent teardown skip → orphaned containers).
+    Every orchestrator method accepting a handle funnels through here so an
+    EnclaveSession can never be coerced into a filename again."""
+    if hasattr(value, "handle"):
+        return str(value.handle or "")
+    return str(value or "").strip()
 
 
 def _install_graceful_signal_handlers() -> dict:
@@ -351,7 +403,12 @@ class EnclaveSession:
     dns_port: int = 53
     socks_port: int = 1080
     profile: str = ""
-    env: dict = field(default_factory=dict)
+    # v2.3.3 (live-VPS Issue 1): repr=False — this dict holds the compose
+    # child environment; even though _clean_compose_env() strips secrets, a
+    # dataclass repr must structurally NEVER be able to dump environment
+    # variables (an exception log or debugger that interpolates the session
+    # object must not become a credential-dump channel).
+    env: dict = field(default_factory=dict, repr=False)
     proxy_user: str = ""
     runner_user: str = ""
 
@@ -602,14 +659,25 @@ class EnclaveOrchestrator:
     # ── compose plumbing ─────────────────────────────────────────────────
 
     def _compose(self, session: EnclaveSession, *args: str,
-                 capture: bool = False, timeout: int = 900) -> subprocess.CompletedProcess:
+                 capture: bool = False, timeout: int = 900,
+                 stdin: int | None = subprocess.DEVNULL) -> subprocess.CompletedProcess:
         cmd = ["docker", "compose", "--project-name", session.project,
                "-f", str(session.compose_file), *args]
+        # v2.3.3 follow-up 2 (dnsx open-stdin hang): stdin defaults to
+        # DEVNULL. `docker compose exec -T` forwards OUR stdin into the
+        # container, and Go tools (dnsx, subfinder, httpx…) read a non-TTY
+        # stdin even when `-l <file>`/`-d <domain>` is supplied — an open
+        # pipe made `dnsx -l .tmp/subs_no_resolved.txt` wait forever with
+        # ZERO queries sent (live A/B: open_stdin_rc=124 vs
+        # devnull_stdin_rc=0). No compose invocation in this class is
+        # interactive; pass stdin=None explicitly if one ever needs to be.
         return subprocess.run(cmd, env=session.env, capture_output=capture,
-                              text=True, timeout=timeout)
+                              text=True, timeout=timeout, stdin=stdin)
 
     def _compose_env(self, session: EnclaveSession) -> dict:
-        env = os.environ.copy()
+        # v2.3.3 (Issue 1): allowlist-based clean env — NEVER os.environ.copy()
+        # (host LLM/platform/cloud secrets must not enter the session object).
+        env = _clean_compose_env()
         fallback_proxy, fallback_runner = self._uid_spec()
         env.update({
             "RHODAWK_ENCLAVE_PROJECT": session.project,
@@ -835,8 +903,11 @@ class EnclaveOrchestrator:
         client used to leave the recon run executing in the container)."""
         if not command:
             raise EnclaveError("exec_in_runner: empty command")
-        session = self._session_from_state(
-            self.normalize_scope_value(handle) or "", project=project)
+        # v2.3.3 (Issue 2): accept EnclaveSession | str — an EnclaveSession
+        # must never reach str() coercion as a compose scope value/path.
+        resolved_value = self.normalize_scope_value(_coerce_handle(handle))
+        session = self._session_from_state(resolved_value or "",
+                                           project=project)
         if extra_env:
             for key, value in extra_env.items():
                 if value is None:
@@ -853,7 +924,14 @@ class EnclaveOrchestrator:
         cmd += ["-T", service, *command]
         proc = None
         try:
+            # v2.3.3 follow-up 2 (dnsx open-stdin hang): exec -T WITHOUT a
+            # stdin redirect forwards our open pipe into the container —
+            # the entrypoint shim inherits it, reconftw.sh inherits it, and
+            # dnsx (`sub_active`) blocks reading it forever with 0 DNS
+            # queries sent. exec -T is non-interactive by definition
+            # (stdout/stderr still stream live); force EOF stdin.
             proc = subprocess.Popen(cmd, env=session.env,
+                                    stdin=subprocess.DEVNULL,
                                     start_new_session=True)
             return proc.wait()
         except KeyboardInterrupt:
@@ -870,7 +948,8 @@ class EnclaveOrchestrator:
                     ["docker", "compose", "--project-name", session.project,
                      "-f", str(session.compose_file), "stop", "-t", "10",
                      service],
-                    env=session.env, capture_output=True, timeout=60)
+                    env=session.env, capture_output=True, timeout=60,
+                    stdin=subprocess.DEVNULL)
             except (OSError, subprocess.TimeoutExpired, Exception):
                 pass  # best-effort — down() in the caller remains the guarantee
             return 130
@@ -884,7 +963,7 @@ class EnclaveOrchestrator:
         except EnclaveError as exc:
             out["error"] = str(exc)
             return out
-        resolved = self.normalize_scope_value(handle)
+        resolved = self.normalize_scope_value(_coerce_handle(handle))
         handles = [resolved] if resolved else self._known_handles()
         for h in handles:
             try:
@@ -943,8 +1022,11 @@ class EnclaveOrchestrator:
         known handles, instead of silently printing ``[+] enclave down``
         with rc=0 while the containers kept running. ``down(None)`` (the
         all-known form) still tears down every recorded enclave and stays
-        rc=0 when there is simply nothing to tear down."""
-        resolved = self.normalize_scope_value(handle)
+        rc=0 when there is simply nothing to tear down. v2.3.3 (Issue 2):
+        ``handle`` may also be the EnclaveSession object itself (coerced
+        via :func:`_coerce_handle`) — the agent lifecycle teardown passes
+        the session it got from ``up()`` and must never silently skip."""
+        resolved = self.normalize_scope_value(_coerce_handle(handle))
         handles = [resolved] if resolved else self._known_handles()
         rc = 0
         for h in handles:
@@ -1019,7 +1101,7 @@ class EnclaveOrchestrator:
         containers ($RHODAWK_RUNNER_DATA_DIR ↔ container $RHODAWK_HOME —
         /home/hunter/.rhodawk for rhodawk-runner,
         /tmp/rhodawk-reconftw-home/.rhodawk for rhodawk-enclave-reconftw)."""
-        return self.session_dir(handle) / "runner-home"
+        return self.session_dir(_coerce_handle(handle)) / "runner-home"
 
     def run_reconftw(self, manifest_path, target: str, mode: str = "r",
                      policy_path=None, build: bool = False,
@@ -1115,7 +1197,10 @@ class EnclaveOrchestrator:
             if not quiet:
                 print(f"[sandbox] reconftw bundle locked: {bundle.run_dir} "
                       f"(mode -{bundle.mode}, modules off: "
-                      f"{','.join(bundle.disabled_modules) or 'none'})")
+                      f"{','.join(bundle.disabled_modules) or 'none'}"
+                      f", dns subbrute: "
+                      f"{'on (capped)' if bundle.subbrute_enabled else 'off'}"
+                      ")")
             # Host-side bundle path -> in-container path under the runner
             # data mount (mount root == container $RHODAWK_HOME).
             # v2.3.2 fix (live-VPS): the canonical bundle argv, at the
@@ -1124,8 +1209,13 @@ class EnclaveOrchestrator:
             # before Phase 0: "[FAIL] Out of Scope file is not a text
             # file", rc=3). Scope stays enforced by the 3-plane PEP +
             # recon_fusion regardless of the argv.
+            # v2.3.3 (Issue 4): NO `-o` on the argv — upstream modes.sh
+            # output() deletes the /reconftw/Recon/<domain> workspace before
+            # its post-run writers run (hotlist/.log/report + the RESULTS
+            # summary → EMPTY_SURFACE). The workspace stays intact; the shim
+            # syncs it into the bind-mounted out dir after reconftw.sh exits
+            # (RHODAWK_RECONFTW_OUTPUT_DIR below).
             argv = [self.RECONFTW_SHIM, *bundle.reconftw_argv(
-                out_dir=f"{container_run_dir}/out",
                 base_dir=container_run_dir)]
             print(f"[sandbox] running FULL reconFTW inside the enclave "
                   f"(profile=reconftw, mode -{bundle.mode}) ...")
@@ -1139,7 +1229,9 @@ class EnclaveOrchestrator:
             rc = self.exec_in_runner(
                 session.handle, argv,
                 extra_env={"RHODAWK_RECONFTW_PROXYCHAINS_CONF":
-                           f"{container_run_dir}/proxychains.conf"},
+                           f"{container_run_dir}/proxychains.conf",
+                           "RHODAWK_RECONFTW_OUTPUT_DIR":
+                           f"{container_run_dir}/out"},
                 service="rhodawk-enclave-reconftw")
             copied = []
             try:
@@ -1219,7 +1311,7 @@ class EnclaveOrchestrator:
     def sync_runner_outputs(self, handle: str) -> list:
         """Map runner recon/findings outputs back into $RHODAWK_HOME
         (merge-copy, never deleting host-side data). Returns copied paths."""
-        base = self.session_dir(handle)
+        base = self.session_dir(_coerce_handle(handle))
         runner_home = base / "runner-home"
         copied: list = []
         for sub in ("recon", "findings"):

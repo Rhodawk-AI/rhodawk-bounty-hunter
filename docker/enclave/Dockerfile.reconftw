@@ -162,6 +162,14 @@ RUN set -eux; \
     chmod -R a+rX "${RTW_REAL}" 2>/dev/null || true; \
     chown -R "${RECONFTW_UID}:${RECONFTW_UID}" "${RTW_REAL}" \
         2>/dev/null || true; \
+    # v2.3.3 (Issue 4): reconftw.sh's DEFAULT workspace
+    # ${SCRIPTPATH}/Recon/<domain> must pre-exist writable by the non-root
+    # runner — with the -o output lifecycle moved to the shim-side sync
+    # (entrypoint-reconftw.sh), the workspace is never deleted mid-run, so
+    # the v4.1 post-run writers (.tmp/, hotlist.txt, .log/, report/) land
+    # in a writable tree.
+    install -d -m 0755 -o "${RECONFTW_UID}" -g "${RECONFTW_UID}" \
+        "${RTW_REAL}/Recon" 2>/dev/null || true; \
     chmod g+x,o+x /root 2>/dev/null || true
 
 # ── 3. Non-root runner identity (matches the rhodawk-runner UID contract) ──

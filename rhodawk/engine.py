@@ -2354,11 +2354,14 @@ def cmd_scope_compile(args):
             err("scope_compiler not found — expected rhodawk/tools/scope_compiler.py")
             sys.exit(1)
 
-    patterns_raw = (getattr(args, "patterns", "") or "").strip()
-    if patterns_raw:
-        allow = [p.strip() for p in patterns_raw.split(",") if p.strip()]
-        exclude = [p.strip() for p in (getattr(args, "exclude", "") or "").split(",")
-                   if p.strip()]
+    # v2.3.3 (fix 5): flatten repeatable + comma-separated --domain/--exclude
+    # flags (shared helper in tools/scope_compiler.py) — every occurrence
+    # accumulates, nothing is dropped.
+    allow = scope_compiler.flatten_cli_patterns(
+        getattr(args, "patterns", None))
+    exclude = scope_compiler.flatten_cli_patterns(
+        getattr(args, "exclude", None))
+    if allow:
         handle = (getattr(args, "handle_override", "") or "").strip() \
             or (allow[0] if allow else "") or "private"
         import re as _re
@@ -2519,8 +2522,16 @@ def _resolve_plane_port(cli_value, env_name: str, default: int) -> int:
 def _proxy_start(args):
     config_mod = _import_proxy_module("config")
     addon_mod = _import_proxy_module("addon")
+    supervisor_mod = _import_proxy_module("supervisor")
     manifest = _proxy_manifest_or_exit(args.scope)
     host, port = _parse_listen_spec(getattr(args, "listen", ""))
+    # v2.3.3 (live-VPS Issue 6): fail fast with ONE actionable line when
+    # mitmdump is missing — including managed-venv installs where the binary
+    # lives next to the rhodawk entry point and never on (sudo's secure_path)
+    # PATH. find_mitmdump() checks sys.executable's bin dir first.
+    if supervisor_mod.find_mitmdump() is None:
+        err(f"{addon_mod.MITMDUMP_MISSING_HINT}")
+        sys.exit(1)
     # v2.2.0: --enable-dns / --enable-socks run the unified 3-Plane
     # supervisor (HTTP :8080 + Scoped DNS :53 + SOCKS5 :1080) instead of a
     # bare mitmdump. All three planes stay on the ONE audit ledger.
@@ -3300,17 +3311,24 @@ def main():
     # v2.3.2 (fix 10): pattern mode for custom / self-owned targets — the
     # only route to a hash-sealed manifest --sandbox accepts without a
     # platform program handle.
+    # v2.3.3 (fix 5): REPEATABLE — `--domain A --domain B` accumulates ALL
+    # values (each may also carry comma-separated items); the plain
+    # last-flag-wins overwrite silently dropped earlier patterns (live:
+    # `--domain rhodawkai.com --domain '*.rhodawkai.com'` compiled 1 allow
+    # pattern and then scope-blocked the bare-domain target).
     p_scope_compile.add_argument(
-        "--domain", "--patterns", dest="patterns", default="",
-        metavar="PATTERN[,PATTERN...]",
-        help="Pattern mode: comma-separated allow patterns (hosts, "
-             "*.wildcards, host:port, CIDRs) for self-owned/private "
-             "targets — compiles a cli_flags manifest without any "
-             "platform program; makes the handle positional optional")
+        "--domain", "--patterns", dest="patterns", default=None,
+        action="append", metavar="PATTERN[,PATTERN...]",
+        help="Pattern mode: repeatable and/or comma-separated allow "
+             "patterns (hosts, *.wildcards, host:port, CIDRs) for "
+             "self-owned/private targets — compiles a cli_flags manifest "
+             "without any platform program; makes the handle positional "
+             "optional")
     p_scope_compile.add_argument(
-        "--exclude", dest="exclude", default="",
+        "--exclude", dest="exclude", default=None, action="append",
         metavar="PATTERN[,PATTERN...]",
-        help="Comma-separated exclude patterns (pattern mode only)")
+        help="Repeatable and/or comma-separated exclude patterns "
+             "(pattern mode only)")
     p_scope_compile.add_argument(
         "--handle", dest="handle_override", default="",
         help="Program handle for pattern-mode manifests (default: the "

@@ -50,13 +50,27 @@ except ImportError:  # flat layout (pythonpath=rhodawk)
     from policy import ProxyPolicyEngine
     from socks_server import ScopedSOCKS5Server
 
-__all__ = ["Supervisor", "main", "EXIT_OK", "EXIT_BOOT_FAILURE",
-           "EXIT_RUNTIME_FAILURE"]
+__all__ = ["Supervisor", "main", "find_mitmdump", "EXIT_OK",
+           "EXIT_BOOT_FAILURE", "EXIT_RUNTIME_FAILURE"]
 
 EXIT_OK = 0
 EXIT_BOOT_FAILURE = 3      # matches the MANIFEST_EXIT_CODE convention
 EXIT_RUNTIME_FAILURE = 1
 _SUPERVISOR_SHUTDOWN_GRACE = 10.0
+
+
+def find_mitmdump() -> "str | None":
+    """v2.3.3 (live-VPS Issue 6): the ONE shared Plane-1 binary resolver for
+    the supervisor AND the engine (`rhodawk proxy start`).
+
+    ``rhodawk`` launched via /usr/local/bin/rhodawk -> ~/.rhodawk/venv/bin/
+    rhodawk (or under sudo's secure_path) has the venv bin dir OFF $PATH
+    even though mitmdump is installed right beside sys.executable — so
+    PATH-only resolution died with "mitmdump not found" the moment a user
+    installed the [proxy] extra into the managed venv. Delegates to
+    addon.resolve_mitmdump(): sys.executable's raw parent first, then the
+    resolved parent, then $PATH; ``None`` when absent everywhere."""
+    return resolve_mitmdump()
 
 
 class Supervisor:
@@ -85,7 +99,7 @@ class Supervisor:
         #    a half-open PEP (HTTP plane absent) is a containment hole, and
         #    pipx installs never have mitmdump on the operator PATH.
         if not self.mitm_command:
-            self._mitm_bin = resolve_mitmdump()
+            self._mitm_bin = find_mitmdump()
             if not self._mitm_bin:
                 raise BootFailure(MITMDUMP_MISSING_HINT)
         # 1. Manifest integrity + 9-gate engine construction. Any failure
@@ -122,7 +136,7 @@ class Supervisor:
             return list(self.mitm_command)
         addon_path = Path(__file__).resolve().parent / "addon.py"
         argv = [
-            self._mitm_bin or resolve_mitmdump() or "mitmdump",
+            self._mitm_bin or find_mitmdump() or "mitmdump",
             "-s", str(addon_path),
             "--listen-host", self.config.listen_host,
             "--listen-port", str(self.config.listen_port),
@@ -338,7 +352,7 @@ def main(argv=None) -> int:
         # venv/pipx bin dir is checked too (mitmdump is not on PATH there),
         # and a missing binary exits 1 with ONE actionable line — never a
         # traceback.
-        if resolve_mitmdump() is None:
+        if find_mitmdump() is None:
             print(f"[supervisor] FATAL: {MITMDUMP_MISSING_HINT} "
                   "(fail-closed)", file=sys.stderr, flush=True)
             return EXIT_RUNTIME_FAILURE

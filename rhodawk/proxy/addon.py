@@ -398,15 +398,23 @@ def resolve_mitmdump() -> "str | None":
     the managed venv's bin dir NEXT TO the ``rhodawk`` entry point — it is
     never on the operator's PATH, so a bare ``shutil.which("mitmdump")``
     broke ``rhodawk proxy start`` for every pipx/standalone-venv install.
-    Resolution order: the ACTIVE interpreter's bin dir first (covers venvs,
-    pipx and ./install.sh --agent standalone), then $PATH."""
-    try:
-        cand = Path(sys.executable).resolve().parent / "mitmdump"
-        if cand.is_file() and os.access(str(cand), os.X_OK):
-            return str(cand)
-    except Exception:
-        pass
+
+    v2.3.3 (live-VPS Issue 6): resolution order —
+      1. ``Path(sys.executable).parent / "mitmdump"``  (the raw interpreter
+         dir — covers ./install.sh --agent standalone where the launched
+         console-script shebang already points at the managed venv);
+      2. ``Path(sys.executable).resolve().parent / "mitmdump"`` (symlinked
+         entry points / relocatable venvs);
+      3. ``shutil.which("mitmdump")`` (system PATH).
+    ``None`` when absent everywhere."""
     import shutil
+    for cand in (Path(sys.executable).parent / "mitmdump",
+                 Path(sys.executable).resolve().parent / "mitmdump"):
+        try:
+            if cand.is_file() and os.access(str(cand), os.X_OK):
+                return str(cand)
+        except Exception:
+            pass
     try:
         return shutil.which("mitmdump")
     except Exception:
