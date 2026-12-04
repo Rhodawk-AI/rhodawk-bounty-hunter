@@ -24,9 +24,12 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,9 +47,44 @@ except ImportError:  # flat layout (pythonpath=rhodawk)
 __all__ = ["EnclaveOrchestrator", "EnclaveSession", "EnclaveError",
            "resolve_manifest_arg", "MANIFEST_EXIT_CODE",
            "ENCLAVE_FILES_MISSING_HINT",
-           "derive_proxy_ip", "DEFAULT_PENTEST_SUBNET", "DEFAULT_PROXY_IP"]
+           "derive_proxy_ip", "DEFAULT_PENTEST_SUBNET", "DEFAULT_PROXY_IP",
+           "_install_graceful_signal_handlers", "_restore_signal_handlers"]
 
 MANIFEST_EXIT_CODE = 3          # fail-closed exit for scope authority issues
+
+# v2.3.2: handle validation — session dirs live ONLY under <home>/proxy/<h>/.
+_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,118}$")
+
+
+def _install_graceful_signal_handlers() -> dict:
+    """SIGTERM/SIGINT → KeyboardInterrupt so the ``run_reconftw`` /
+    ``run_sandboxed`` ``finally: down()`` teardown ALWAYS runs.
+
+    v2.3.2 orphaned-containers fix (live VPS): Python's DEFAULT SIGTERM
+    disposition terminates the interpreter WITHOUT unwinding — no ``finally``
+    block executes, so the 3 containers kept running after the harness
+    killed the CLI (RC=124). Installing raising handlers makes a kill
+    unwind into the teardown path; the previous handlers are returned for
+    restoration. No-op ({} ) when not on the main thread."""
+    def _raise_interrupt(signum, _frame):
+        raise KeyboardInterrupt(f"rhodawk: received signal {signum}")
+
+    prev: dict = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                prev[sig] = signal.signal(sig, _raise_interrupt)
+            except (ValueError, OSError):
+                pass
+    return prev
+
+
+def _restore_signal_handlers(prev: dict) -> None:
+    for sig, old in prev.items():
+        try:
+            signal.signal(sig, old)
+        except (ValueError, OSError):
+            pass
 
 # v2.1.2 CLI UX: the canonical single-line hint shown whenever
 # docker/enclave/docker-compose.yml cannot be located (the exact condition
@@ -346,7 +384,55 @@ class EnclaveOrchestrator:
     # ── layout ───────────────────────────────────────────────────────────
 
     def session_dir(self, handle: str) -> Path:
-        return self._home / "proxy" / (handle or "default")
+        """The per-handle state dir under ``<home>/proxy/<handle>/``.
+
+        v2.3.2 fail-closed hardening: handles are validated against
+        ``_HANDLE_RE`` — empty handles degrade to ``default`` (unchanged),
+        but absolute paths, ``/`` / ``\\`` separators and ``..`` traversal
+        segments raise :class:`EnclaveError` instead of silently producing
+        nested dirs OUTSIDE the proxy root (the live bug: passing
+        ``/path/to/h1_url_scope.json`` to `proxy down` looked for state in
+        ``<home>/proxy//path/to/h1_url_scope.json`` and reported success
+        while the containers kept running)."""
+        h = str(handle or "").strip() or "default"
+        if not _HANDLE_RE.match(h) or ".." in h:
+            raise EnclaveError(
+                f"invalid enclave handle {handle!r} — handles must match "
+                f"{_HANDLE_RE.pattern} (no path separators, no '..', "
+                "never empty). Pass the program handle or let "
+                "`rhodawk proxy up --scope <manifest>` derive it.")
+        return self._home / "proxy" / h
+
+    def normalize_scope_value(self, value) -> "str | None":
+        """``<handle|manifest path>`` → program handle (v2.3.2, fix 7).
+
+        ONE shared resolution for ``proxy up`` / ``status`` / ``exec`` /
+        ``down``: `up` always resolved ``--scope`` via
+        :func:`resolve_manifest_arg` and keyed the session dir by
+        ``program_handle`` — but ``status``/``exec``/``down`` took the RAW
+        value, so passing the manifest PATH back missed the state dir
+        (``no enclave state for handle '/path/h1_url_scope.json'``) and
+        ``down`` printed ``[+] enclave down`` (rc=0) with both containers
+        still running. Path-shaped values (existing files, ``/``- or
+        ``\\``-containing, ``*.json``) are resolved through the verified
+        manifest; anything else is treated as a plain handle (and remains
+        subject to :meth:`session_dir` validation)."""
+        v = str(value or "").strip()
+        if not v:
+            return None
+        looks_like_path = ("/" in v or "\\" in v
+                           or v.lower().endswith(".json")
+                           or os.path.isfile(v))
+        if looks_like_path:
+            manifest = resolve_manifest_arg(v, self._home)
+            handle = str(_load_manifest_strict(manifest).program_handle
+                         or "").strip()
+            if not handle:
+                raise EnclaveError(
+                    f"manifest {v} has no program_handle — pass the "
+                    "enclave handle used at `proxy up` time instead")
+            return handle
+        return v
 
     def _prepare_dirs(self, handle: str) -> Path:
         base = self.session_dir(handle)
@@ -666,7 +752,17 @@ class EnclaveOrchestrator:
         if proc.returncode != 0:
             raise EnclaveError(self._up_failure_message(session, proc))
 
-        self._wait_healthy(session, quiet=quiet)
+        try:
+            self._wait_healthy(session, quiet=quiet)
+        except EnclaveError:
+            # v2.3.2: never leave a half-healthy enclave behind — if the PEP
+            # never became healthy, tear the (running) containers down
+            # before propagating the error; the caller still sees it.
+            try:
+                self.down(handle)
+            except Exception:
+                pass
+            raise
         if not quiet:
             print(f"[+] enclave up: handle={handle} proxy={session.proxy_url()}"
                   f" dns={session.dns_addr()} socks5={session.socks_url()}"
@@ -729,10 +825,18 @@ class EnclaveOrchestrator:
         """Run a command inside a runner container (pentest_net only),
         streaming stdout/stderr live; returns the child's exit code.
         ``service`` selects the runner (rhodawk-runner or
-        rhodawk-enclave-reconftw)."""
+        rhodawk-enclave-reconftw).
+
+        v2.3.2 (fix 7): ``handle`` may be a manifest path (resolved via
+        :meth:`normalize_scope_value`, same contract as `up`); the docker
+        client runs in its own process group; on KeyboardInterrupt the
+        LOCAL client is killed AND the runner service is stopped, so the
+        exec'd process inside the container dies with it (killing only the
+        client used to leave the recon run executing in the container)."""
         if not command:
             raise EnclaveError("exec_in_runner: empty command")
-        session = self._session_from_state(handle, project=project)
+        session = self._session_from_state(
+            self.normalize_scope_value(handle) or "", project=project)
         if extra_env:
             for key, value in extra_env.items():
                 if value is None:
@@ -747,11 +851,28 @@ class EnclaveOrchestrator:
                 if value is not None:
                     cmd += ["-e", f"{key}={value}"]
         cmd += ["-T", service, *command]
+        proc = None
         try:
-            proc = subprocess.Popen(cmd, env=session.env)
+            proc = subprocess.Popen(cmd, env=session.env,
+                                    start_new_session=True)
             return proc.wait()
         except KeyboardInterrupt:
-            proc.terminate()
+            if proc is not None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            # Stopping the SERVICE kills the in-container exec process too
+            # (it lives in the container's PID namespace). The caller's
+            # `finally: down()` then tears down the rest of the enclave.
+            try:
+                subprocess.run(
+                    ["docker", "compose", "--project-name", session.project,
+                     "-f", str(session.compose_file), "stop", "-t", "10",
+                     service],
+                    env=session.env, capture_output=True, timeout=60)
+            except (OSError, subprocess.TimeoutExpired, Exception):
+                pass  # best-effort — down() in the caller remains the guarantee
             return 130
 
     def status(self, handle: str | None = None) -> dict:
@@ -763,9 +884,15 @@ class EnclaveOrchestrator:
         except EnclaveError as exc:
             out["error"] = str(exc)
             return out
-        handles = [handle] if handle else self._known_handles()
+        resolved = self.normalize_scope_value(handle)
+        handles = [resolved] if resolved else self._known_handles()
         for h in handles:
-            base = self.session_dir(h)
+            try:
+                base = self.session_dir(h)
+            except EnclaveError as exc:
+                out["enclaves"].append({"handle": h, "state_file": False,
+                                        "error": str(exc)})
+                continue
             state_path = base / "enclave_state.json"
             entry: dict = {"handle": h, "state_file": state_path.is_file()}
             if state_path.is_file():
@@ -808,13 +935,34 @@ class EnclaveOrchestrator:
 
     def down(self, handle: str | None = None) -> int:
         """Tear the enclave down (containers + network; host dirs retained
-        as the tamper-evident audit receipt)."""
-        handles = [handle] if handle else self._known_handles()
+        as the tamper-evident audit receipt).
+
+        v2.3.2 (fix 7): an EXPLICIT ``--scope`` (handle or manifest path —
+        resolved via :meth:`normalize_scope_value`) that owns no
+        ``enclave_state.json`` now FAILS with a non-zero error listing the
+        known handles, instead of silently printing ``[+] enclave down``
+        with rc=0 while the containers kept running. ``down(None)`` (the
+        all-known form) still tears down every recorded enclave and stays
+        rc=0 when there is simply nothing to tear down."""
+        resolved = self.normalize_scope_value(handle)
+        handles = [resolved] if resolved else self._known_handles()
         rc = 0
         for h in handles:
-            base = self.session_dir(h)
+            try:
+                base = self.session_dir(h)
+            except EnclaveError as exc:
+                # A legacy dir name outside the handle charset: skip with a
+                # warning instead of blocking teardown of the other enclaves.
+                print(f"[-] skipping invalid enclave dir: {exc}",
+                      file=sys.stderr)
+                continue
             state_path = base / "enclave_state.json"
             if not state_path.is_file():
+                if resolved is not None:
+                    raise EnclaveError(
+                        f"no enclave state for handle {h!r} — nothing to "
+                        f"tear down; known enclaves: "
+                        f"{', '.join(self._known_handles()) or '(none)'}")
                 continue
             state = json.loads(state_path.read_text(encoding="utf-8"))
             session = EnclaveSession(
@@ -896,11 +1044,32 @@ class EnclaveOrchestrator:
         except ImportError:
             from tools.reconftw_compiler import (compile_bundle,
                                                  ReconftwCompilerError)
+        try:
+            from rhodawk.tools.target_normalize import normalize_target
+        except ImportError:
+            try:
+                from tools.target_normalize import normalize_target
+            except ImportError:
+                from target_normalize import normalize_target
         # Resolve + verify the manifest FIRST (exit 3 before any Docker).
         manifest = resolve_manifest_arg(str(manifest_path), self._home)
+        # v2.3.2 (fix 8): normalize scheme://user@host:port/path inputs ONCE
+        # here — reconftw.sh -d only accepts a bare host, the old code built
+        # the bundle dir from the RAW target ("http://127.0.0.1:18080".replace
+        # → "http://127_0_0_1:18080", a path docker bind-mounts reject) and
+        # the compiler wrapped the scheme into "https://http://127.0.0.1:18080/"
+        # (guaranteed fail-closed garbage). A trailing :port is dropped for
+        # the run (compile_bundle still evaluates scope with the port when
+        # given one, and native runs key dirs by recon_dirname).
+        _norm_host, _norm_port = normalize_target(str(target or ""))
+        run_target = _norm_host or str(target or "").strip().rstrip(".")
         session = None
         bundle = None
         rc = 1
+        # v2.3.2 (fix 6): SIGTERM/SIGINT now raise KeyboardInterrupt so the
+        # `finally` below ALWAYS tears the enclave down — a harness kill at
+        # any point used to orphan all 3 containers (no finally on SIGTERM).
+        _prev_handlers = _install_graceful_signal_handlers()
         try:
             session = self.up(manifest, policy_path=policy_path,
                               build=build, subnet=subnet, proxy_ip=proxy_ip,
@@ -912,12 +1081,12 @@ class EnclaveOrchestrator:
             # (rel relative to runner_home()) — computed BEFORE the compile
             # so the cfg can render in-container resolvers paths.
             bundle_out = self.runner_home(session.handle) / "recon" / \
-                target.replace(".", "_").strip("._-") / "reconftw_run"
+                run_target.replace(".", "_").strip("._-") / "reconftw_run"
             rel = bundle_out.relative_to(self.runner_home(session.handle))
             container_run_dir = f"{self.RECONFTW_CONTAINER_HOME}/{rel}"
             try:
                 bundle = compile_bundle(
-                    manifest, target, proxy_ip=session.proxy_ip,
+                    manifest, run_target, proxy_ip=session.proxy_ip,
                     http_port=session.proxy_port, dns_port=session.dns_port,
                     socks_port=session.socks_port,
                     out_dir=bundle_out, mode=mode,
@@ -949,12 +1118,15 @@ class EnclaveOrchestrator:
                       f"{','.join(bundle.disabled_modules) or 'none'})")
             # Host-side bundle path -> in-container path under the runner
             # data mount (mount root == container $RHODAWK_HOME).
-            argv = [self.RECONFTW_SHIM,
-                    "-d", bundle.target, f"-{bundle.mode}",
-                    "-f", f"{container_run_dir}/rhodawk_reconftw.cfg",
-                    "-i", f"{container_run_dir}/in_scope.txt",
-                    "-x", f"{container_run_dir}/out_of_scope.txt",
-                    "-o", f"{container_run_dir}/out"]
+            # v2.3.2 fix (live-VPS): the canonical bundle argv, at the
+            # IN-CONTAINER paths — and -i/-x only when the pattern lists are
+            # non-empty (0-byte files fail upstream's `file` MIME check
+            # before Phase 0: "[FAIL] Out of Scope file is not a text
+            # file", rc=3). Scope stays enforced by the 3-plane PEP +
+            # recon_fusion regardless of the argv.
+            argv = [self.RECONFTW_SHIM, *bundle.reconftw_argv(
+                out_dir=f"{container_run_dir}/out",
+                base_dir=container_run_dir)]
             print(f"[sandbox] running FULL reconFTW inside the enclave "
                   f"(profile=reconftw, mode -{bundle.mode}) ...")
             # Live-Docker Fix 2 (v2.2.0): deliver the LOCKED proxychains
@@ -986,6 +1158,11 @@ class EnclaveOrchestrator:
                     rc = rc or 1
             return rc, bundle, session
         finally:
+            # Restore the caller's signal disposition FIRST, then tear the
+            # enclave down (on a signal-driven KeyboardInterrupt this code
+            # runs INSIDE the raise — the teardown itself must not be
+            # re-interrupted by our own handler).
+            _restore_signal_handlers(_prev_handlers)
             if session is not None:
                 self.down(session.handle)
                 if not quiet:
@@ -1004,6 +1181,9 @@ class EnclaveOrchestrator:
                           build=build, subnet=subnet, proxy_ip=proxy_ip,
                           port=port, quiet=True)
         rc = 1
+        # v2.3.2 (fix 6): same SIGTERM/SIGINT → KeyboardInterrupt contract as
+        # run_reconftw — the finally: down() must run on any kill.
+        _prev_handlers = _install_graceful_signal_handlers()
         try:
             print(f"[sandbox] enclave up (handle={session.handle}, "
                   f"proxy={session.proxy_url()})")
@@ -1030,6 +1210,7 @@ class EnclaveOrchestrator:
                     rc = rc or 1
             return rc
         finally:
+            _restore_signal_handlers(_prev_handlers)
             self.down(session.handle)
             print("[sandbox] enclave down")
 

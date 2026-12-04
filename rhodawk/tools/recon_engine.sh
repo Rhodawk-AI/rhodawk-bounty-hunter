@@ -237,6 +237,11 @@ _rhodawk_scope_filter() {
     rm -f "$_tmp_in" "$_tmp_drop"
 }
 
+# v2.3.2 (fix 13): port-scope bleed guard — sourced helper (testable in
+# isolation, same pattern as _auth_helper.sh / _dep_hint.sh).
+# shellcheck source=tools/_port_pin.sh
+. "$(dirname "$0")/_port_pin.sh"
+
 # Auth-aware hunting: load RHODAWK_AUTH_HEADERS / RHODAWK_SESSION_ID into
 # RHODAWK_AUTH_ARGS=(-H 'Name: val' ...). Empty session = no-op.
 # shellcheck source=tools/_auth_helper.sh
@@ -883,7 +888,16 @@ _rhodawk_scope_filter "$RECON_DIR/subdomains/all.txt"
 # ============================================================
 echo ""
 log_info "Phase 1.5: reconFTW Subdomain/Infra Gap-Fill"
-if _rtw_ready; then
+# v2.3.2 (fix 12): DNS permutation / ASN / CDN delegation is meaningless on
+# an IP, loopback or CIDR target — Phase 1 correctly skips enum for these,
+# but Phase 1.5 still ran sub_permut, treating the ADDRESS as a domain name.
+# The live run merged 2,550 unresolved .tmp/gotator1.txt "hosts" into the
+# probe list (2551 host(s) on recon 127.0.0.1). Skip the whole block for
+# non-domain targets; the adapter enforces the same guard (defense in depth).
+if [ "$TARGET_TYPE" = "ip" ] || [ "$TARGET_TYPE" = "local" ] \
+        || [ "$TARGET_TYPE" = "cidr" ]; then
+    log_step "Phase 1.5 skipped: DNS/ASN/CDN gap-fill is domain-only (target type: $TARGET_TYPE)"
+elif _rtw_ready; then
     if [ "$SCOPE_OPT_OUT" = "1" ]; then
         log_warn "reconFTW gap-fill running UNSCOPED (--no-scope-check) — demo/testing only"
     elif [ ${#SCOPE_DOMAIN_ARGS[@]} -eq 0 ]; then
@@ -912,6 +926,8 @@ fi
 # B3 filter point 2/4: after the Phase 1.5 merge (gap-fill output was already
 # post-call filtered by the adapter; this re-checks the merged probe list).
 _rhodawk_scope_filter "$RECON_DIR/subdomains/all.txt"
+# v2.3.2 (fix 13): explicit-port targets never bleed onto the bare host.
+_rhodawk_pin_target_port "$RECON_DIR/subdomains/all.txt" "host"
 
 # ── C6: pre-probe third-party SaaS CNAME quarantine (Commit 3) ────────────────
 # httpx is about to probe subdomains/all.txt. A subdomain whose CNAME points
@@ -1066,6 +1082,9 @@ if [ -x "$HTTPX_BIN" ] && [ -s "$RECON_DIR/subdomains/all.txt" ]; then
 
     # Extract just the URLs for other tools
     awk '{print $1}' "$RECON_DIR/live/httpx_full.txt" > "$RECON_DIR/live/urls.txt" 2>/dev/null || true
+    # v2.3.2 (fix 13): pin the live corpus to the explicitly targeted port —
+    # ffuf / nuclei / config-exposure all consume urls.txt.
+    _rhodawk_pin_target_port "$RECON_DIR/live/urls.txt" "url"
 
     LIVE_COUNT=$(wc -l 2>/dev/null < "$RECON_DIR/live/urls.txt" || echo 0)
     log_done "Live hosts: $LIVE_COUNT"
@@ -1136,6 +1155,7 @@ if [ -x "$HTTPX_BIN" ] && [ -s "$RECON_DIR/subdomains/all.txt" ]; then
             [ -s "$RECON_DIR/live/httpx_redirect_probe.txt" ] && \
                 cat "$RECON_DIR/live/httpx_redirect_probe.txt" >> "$RECON_DIR/live/httpx_full.txt"
             awk '{print $1}' "$RECON_DIR/live/httpx_full.txt" 2>/dev/null | sort -u > "$RECON_DIR/live/urls.txt" || true
+            _rhodawk_pin_target_port "$RECON_DIR/live/urls.txt" "url"
             LIVE_COUNT=$(wc -l 2>/dev/null < "$RECON_DIR/live/urls.txt" || echo 0)
         fi
     fi

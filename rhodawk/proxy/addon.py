@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -439,6 +440,14 @@ def run_local_proxy(config: ProxyConfig) -> int:
 
     Raises a clean, actionable error when the ``[proxy]`` extra (mitmproxy)
     is not installed. Returns the mitmdump process exit code.
+
+    v2.3.2 orphan fix: the child runs in its OWN process group
+    (``start_new_session=True``), SIGTERM/SIGINT are FORWARDED to that
+    group, and a ``finally`` block guarantees ``os.killpg`` teardown. The
+    old ``subprocess.call`` left the ``mitmdump -s .../addon.py`` grandchild
+    alive whenever the ``rhodawk proxy start`` wrapper was SIGTERM'd from a
+    script (default disposition kills the parent only — the verify scripts
+    leaked one orphan mitmdump per run).
     """
     addon_path = Path(__file__).resolve().parent / "addon.py"
     # v2.2.2 P1-1: resolve mitmdump from the active venv/pipx bin dir first
@@ -478,7 +487,43 @@ def run_local_proxy(config: ProxyConfig) -> int:
         # missing credentials module can never leak operator secrets into
         # the proxy child.
         env = strict_minimal_env(overrides)
-    return subprocess.call(cmd, env=env)
+
+    proc = subprocess.Popen(cmd, env=env, start_new_session=True)
+
+    def _forward_to_pep_group(signum, _frame) -> None:
+        """Forward SIGTERM/SIGINT to the mitmdump process group."""
+        try:
+            os.killpg(os.getpgid(proc.pid), signum)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    _prev_handlers = {}
+    if threading.current_thread() is threading.main_thread():
+        for _sig in (signal.SIGTERM, signal.SIGINT):
+            _prev_handlers[_sig] = signal.signal(_sig, _forward_to_pep_group)
+    try:
+        return proc.wait()
+    finally:
+        for _sig, _old in _prev_handlers.items():
+            try:
+                signal.signal(_sig, _old)
+            except (ValueError, OSError):  # not main thread anymore
+                pass
+        # Belt & braces: stopping the wrapper can NEVER leave the PEP group
+        # alive, even when the forwarded signal was ignored by a wedged
+        # child (SIGTERM first, SIGKILL after a bounded grace period).
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                proc.wait(timeout=5)
+            except (subprocess.TimeoutExpired, ProcessLookupError,
+                    PermissionError, OSError):
+                pass
+        except (ProcessLookupError, PermissionError, OSError):
+            pass  # child already reaped — nothing to tear down
 
 
 # ── `mitmdump -s <this file>` entry point ────────────────────────────────────

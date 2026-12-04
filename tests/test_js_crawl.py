@@ -298,16 +298,29 @@ def test_engine_has_opt_in_phase_block():
     assert "SCOPE_OPT_OUT" in script and "js-crawl invoked without any scope authority" in script
 
 
-def test_engine_flag_reaches_recon_and_hunt():
-    """engine.py forwards --js-crawl for both recon and hunt subcommands."""
-    engine = (REPO / "rhodawk" / "engine.py").read_text(encoding="utf-8")
-    # 2 parser flags + the literal inside _js_crawl_args() + the v2.1.0
-    # sandboxed forward in _run_pipeline_in_sandbox (the enclave
-    # runner receives the same opt-in flag verbatim)
-    assert engine.count('"--js-crawl"') == 4
-    assert engine.count('add_argument("--js-crawl"') == 2  # recon + hunt parsers
-    assert "_js_crawl_args(args)" in engine
-    assert 'command.append("--js-crawl")' in engine  # sandbox forwarding
+def test_engine_flag_reaches_recon_and_hunt(tmp_path):
+    """engine.py forwards --js-crawl for both recon and hunt subcommands.
+
+    v2.3.2: the previous version asserted magic source-string counts
+    (engine.count('"--js-crawl"') == 4), which broke on any refactor of the
+    forwarding call sites. Assert the BEHAVIOR instead: the shared flag
+    builder emits the opt-in verbatim for a parsed CLI namespace, and the
+    sandboxed runner path still contains its forwarding call."""
+    sys.path.insert(0, str(REPO / "rhodawk"))
+    import engine  # noqa: PLC0415 — cheap import, mirrors tests that import agent
+
+    class _ParsedReconArgs:  # recon/hunt parsers both set dest="js_crawl"
+        js_crawl = True
+
+    class _ParsedOffArgs:
+        js_crawl = False
+
+    assert engine._js_crawl_args(_ParsedReconArgs()) == ["--js-crawl"]
+    assert engine._js_crawl_args(_ParsedOffArgs()) == []
+
+    # The sandbox path forwards the same flag to the enclave runner.
+    engine_src = (REPO / "rhodawk" / "engine.py").read_text(encoding="utf-8")
+    assert 'command.append("--js-crawl")' in engine_src
 
 
 def test_engine_rejects_js_crawl_without_scope_authority(tmp_path):
@@ -317,15 +330,32 @@ def test_engine_rejects_js_crawl_without_scope_authority(tmp_path):
     list_file = tmp_path / "targets.txt"
     list_file.write_text("127.0.0.1\n", encoding="utf-8")
     script = str(REPO / "rhodawk" / "tools" / "recon_engine.sh")
-    # Hermetic run: stub curl so Phase 4's wayback fallback (a live
-    # archive.org call on tool-less machines) fails instantly instead of
-    # stalling the pipeline — the point under test is the Phase 5.75 gate.
+    # Hermetic run (v2.3.2): the gate under test fires at Phase 5.75 — AFTER
+    # Phases 1-9 — so every recon binary on PATH must be an instant stub.
+    # The old env leaked the host's real httpx/nuclei/ffuf (the engine re-
+    # prepends /usr/local/bin when RHODAWK_NO_BIN_PATH is unset, and the stub
+    # list only covered curl): on a VPS with live localhost services the
+    # pipeline scanned them until the test's 120s timeout expired.
     stub = tmp_path / "stubbin"
     stub.mkdir()
     (stub / "curl").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     (stub / "curl").chmod(0o755)
+    for name in ("subfinder", "amass", "httpx", "nmap", "nuclei", "ffuf",
+                 "dnsx", "puredns", "gau", "gotator", "waybackurls", "katana",
+                 "anew", "unfurl", "subzy", "arjun", "dalfox", "crlfuzz",
+                 "naabu", "alterx", "cdncheck", "mapcidr", "notify",
+                 # v2.3.2 live-VPS fix: shadow the REAL /usr/bin network
+                 # tools too (Phase 6.5 curl, CNAME-quarantine dig/host).
+                 "wget", "dig", "host", "nslookup"):
+        tool = stub / name
+        tool.write_text("#!/bin/sh\n# hermetic stub: no-op recon tool\nexit 0\n",
+                        encoding="utf-8")
+        tool.chmod(0o755)
     env = {
         "PATH": f"{stub}:/usr/bin:/bin",
+        # The engine must not re-prepend the host tool dirs (~/go/bin,
+        # /usr/local/bin) ahead of the stub dir.
+        "RHODAWK_NO_BIN_PATH": "1",
         "RECON_OUT_DIR": str(tmp_path / "recon"),
         "RHODAWK_HOME": str(tmp_path / "home"),
         "HOME": str(tmp_path / "home"),

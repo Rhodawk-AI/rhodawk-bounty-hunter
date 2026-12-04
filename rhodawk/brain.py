@@ -83,7 +83,7 @@ import shlex
 import signal
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -198,7 +198,8 @@ def configure_brain_telemetry(target: str, ledger=None, home=None) -> None:
             ledger = TokenLedger(target_slug(target), home=home)
         _BRAIN_TELEMETRY["ledger"] = ledger
         _BRAIN_TELEMETRY["target"] = target
-        _BRAIN_TELEMETRY["run_id"] = f"brain-{datetime.utcnow().strftime('%Y%m%dT%H%M%S')}"
+        _BRAIN_TELEMETRY["run_id"] = (
+        f"brain-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}")  # noqa: E501 (v2.3.2: tz-aware, Py3.12-clean)
     except Exception:  # noqa: BLE001 - telemetry is best-effort
         _BRAIN_TELEMETRY["ledger"] = None
 
@@ -1007,7 +1008,18 @@ class LLMClient:
                 f"to a supported one."
             )
         r.raise_for_status()
-        msg = r.json()["choices"][0]["message"] or {}
+        payload = r.json()
+        choice = (payload.get("choices") or [{}])[0]
+        msg = choice.get("message") or {}
+        # v2.3.2 (fix 14): surface the truncation state so the 7-Question
+        # Gate can retry instead of parsing a half-thought as UNKNOWN.
+        #   finish_reason "length"  → the completion budget was exhausted;
+        #   _last_content_empty     → the answer channel was null and the
+        #                             reasoning_content fallback below fed
+        #                             raw (possibly truncated) deliberation
+        #                             into the verdict parser.
+        self._last_finish_reason = str(choice.get("finish_reason") or "")
+        self._last_content_empty = not (msg.get("content") or "").strip()
         # Reasoning models (e.g. NVIDIA NIM nemotron) can return
         # {"content": null, "reasoning_content": "..."} when max_tokens is
         # small or while still reasoning. Fall back to reasoning_content so a
@@ -1287,6 +1299,40 @@ def _pick_triage_model(preferred: str = None) -> str | None:
     return _pick_model()  # fall back to analysis model
 
 
+# ── v2.3.2 (fix 14): reasoning-model budgeting + tolerant gate parsing ────────
+# Reasoning-capable models (NVIDIA NIM nemotron, deepseek-r1, "thinking" /
+# "reasoning" variants, o1/o3-class, QwQ) burn most of the completion budget
+# inside reasoning_content BEFORE emitting the answer: a 1,000-token gate
+# call truncated mid-deliberation and the verdict parsed as UNKNOWN.
+_REASONING_MODEL_RE = re.compile(
+    r"(nemotron|deepseek[-_]?r1|[-_]r1\b|reasoning|thinking|qwq|o1[-_ ]?(mini|preview|pro)?\b|o3[-_ ]?(mini)?\b|o4-mini)",
+    re.IGNORECASE)
+
+
+def _reasoning_token_budget(base: int, model: str) -> int:
+    """Floor the completion budget at 4096 for reasoning-capable models."""
+    if _REASONING_MODEL_RE.search(str(model or "")):
+        return max(int(base or 0), 4096)
+    return int(base or 0)
+
+
+# The 7-Question Gate's contract is a "VERDICT: SUBMIT|CHAIN|DROP" line, but
+# models decorate it (markdown bold, leading bullets/quotes, extra spaces) or
+# embed it inside reasoning text. The old strict line.startswith("VERDICT:")
+# missed all of those and degraded good verdicts to UNKNOWN.
+_VERDICT_RE = re.compile(
+    r"(?im)^[ \t]*(?:[*>\-`#]+[ \t]*)*\**[ \t]*VERDICT[ \t]*:[ \t]*\**[ \t]*"
+    r"(SUBMIT|CHAIN|DROP)\b")
+
+
+def _parse_gate_verdict(text: str) -> "tuple[str | None, str]":
+    """Tolerant VERDICT extraction. Returns (verdict|None, matched_line)."""
+    m = _VERDICT_RE.search(str(text or ""))
+    if m:
+        return m.group(1).upper(), m.group(0).strip()
+    return None, ""
+
+
 class Brain:
     """
     Multi-provider LLM reasoning layer.
@@ -1399,12 +1445,19 @@ Keep it under 80 words total."""
 
     # ── Internal streaming helper ──────────────────────────────────────────────
     def _stream_fast(self, user_prompt: str, label: str, max_tokens: int = 1500) -> str:
-        """Stream using the fast triage model (BaronLLM if installed)."""
+        """Stream using the fast triage model (BaronLLM if installed).
+
+        v2.3.2 (fix 14): the model swap is restored in ``finally`` — an
+        exception inside _stream used to leave ``self.model`` stuck on the
+        triage model for the rest of the Brain instance's life — and
+        reasoning-capable triage models get a ≥4096 completion budget."""
         orig = self.model
         self.model = self.triage_model
-        result = self._stream(user_prompt, label, max_tokens)
-        self.model = orig
-        return result
+        try:
+            return self._stream(user_prompt, label, _reasoning_token_budget(
+                max_tokens, self.triage_model or self.model))
+        finally:
+            self.model = orig
 
     def _stream(self, user_prompt: str, label: str, max_tokens: int = MAX_RESP,
                 system: str = BRAIN_SYSTEM) -> str:
@@ -2355,6 +2408,17 @@ Be concise. Flag only what's actually interesting."""
         if not self.enabled:
             return "UNKNOWN", ""
 
+        # v2.3.2 (fix 16): standalone validate/triage MUST be metered — the
+        # ledger used to be attached only by cmd_recon/hunt/report/chain, so
+        # a live gate call wrote ZERO telemetry rows (targets: [], spend
+        # $0.0) and the <$5/day breaker never saw the spend. Attach lazily;
+        # never overwrites an engine-attached ledger; best-effort only.
+        if _BRAIN_TELEMETRY.get("ledger") is None:
+            try:
+                configure_brain_telemetry("standalone")
+            except Exception:  # noqa: BLE001 — metering must never break the gate
+                pass
+
         prompt = f"""Validate this finding against VAPT quality criteria:
 
 ---
@@ -2388,15 +2452,23 @@ VERDICT REASONING: Why this verdict in 2-3 sentences
 IF CHAIN: What other finding would elevate this to SUBMIT?
 IF DROP: What would need to change for this to become viable?"""
 
+        # v2.3.2 (fix 14): reasoning-capable models get a ≥4096 budget via
+        # _stream_fast; a run still truncated mid-reasoning (finish_reason
+        # "length", or a reasoning-only response with an empty answer
+        # channel) retries ONCE with a doubled budget before the gate
+        # degrades to UNKNOWN — the live NVIDIA NIM run burned all 1,000
+        # tokens inside reasoning_content and every verdict came back
+        # UNKNOWN.
         result = self._stream_fast(prompt, "Finding Triage", 1000)
-
-        verdict = "UNKNOWN"
-        for line in result.splitlines():
-            if line.startswith("VERDICT:"):
-                v = line.split(":", 1)[1].strip().split()[0]
-                if v in ("SUBMIT", "CHAIN", "DROP"):
-                    verdict = v
-                break
+        verdict, _matched = _parse_gate_verdict(result)
+        if verdict is None and (
+                getattr(self._llm, "_last_finish_reason", "") == "length"
+                or getattr(self._llm, "_last_content_empty", False)):
+            result = self._stream_fast(prompt, "Finding Triage (retry — "
+                                       "completion truncated, 2× budget)",
+                                       2000)
+            verdict, _matched = _parse_gate_verdict(result)
+        verdict = verdict or "UNKNOWN"
 
         # Persist the full Q1-Q7 worksheet to brain/gate_workings.md when
         # auto_triage_and_exploit() has primed `_gate_workings_path`. The

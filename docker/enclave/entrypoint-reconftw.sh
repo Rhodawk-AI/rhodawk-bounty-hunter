@@ -76,6 +76,24 @@ fi
 echo "[reconftw-runner] egress locked to 3-plane PEP ${PROXY_IP} " \
      "(http:${HTTP_PORT} dns:${DNS_PORT} socks5:${SOCKS_PORT})" >&2
 
+# ── offline resolver pre-bake (v2.3.2) ───────────────────────────────────────
+# The locked cfg sets update_resolvers=false + generate_resolvers=false, but
+# upstream still READS resolvers.txt from its checkout at startup; a missing
+# file sent preflight down the "fetch resolvers from trickest (github)" path
+# (BLOCKed → preflight stall) or left DNS resolution with no resolver pool at
+# all. Bake the Plane 2 Scoped-DNS address as the single resolver BEFORE any
+# reconFTW code runs. The checkout is chowned to the runner UID at build time,
+# so the runner can (re)write this file on every start (covers custom subnets).
+RTW_RESOLVERS="${RTW_HOME}/resolvers.txt"
+if ! printf '%s\n' "${PROXY_IP}" > "${RTW_RESOLVERS}" 2>/dev/null; then
+    echo "[reconftw-runner] WARN: could not pre-bake ${RTW_RESOLVERS} " \
+         "(read-only checkout) — the locked cfg bundle resolvers remain " \
+         "authoritative" >&2
+else
+    echo "[reconftw-runner] resolvers pre-baked to Plane 2 Scoped DNS " \
+         "${PROXY_IP}:${DNS_PORT} (${RTW_RESOLVERS})" >&2
+fi
+
 # Tail dispatch (Live-Docker Fix 1, v2.2.0 — the rc=128→rc=137 race):
 # compose runs the ENTRYPOINT with CMD ["sleep", "infinity"], so $#=2 and a
 # bare `[ "$#" -eq 0 ]` test fell through to `reconftw.sh sleep infinity` —

@@ -575,10 +575,12 @@ class TestEngineWiring:
 
         engine.cmd_setup(_setup_args())
 
-        stored = credentials.parse_env_text(
-            credentials.vault_env_file().read_text())
-        assert stored["H1_USERNAME"] == "setup-user"
-        assert stored["H1_API_TOKEN"] == SECRET_TOKEN
+        # v2.3.2 (fix 15): flag-driven setup is non-interactive ON A TTY —
+        # the 15-field wizard never runs, the vault stays untouched, and the
+        # provider/model still persist to config.json.
+        out = capsys.readouterr().out
+        assert "credential-vault onboarding skipped" in out
+        assert not credentials.vault_env_file().exists()
         assert json.loads((vault_home / "config.json").read_text())["provider"] \
             == "ollama"
 
@@ -598,7 +600,7 @@ class TestEngineWiring:
         engine.cmd_setup(_setup_args())
 
         out = capsys.readouterr().out
-        assert "Skipping interactive credential bootstrap" in out
+        assert "credential-vault onboarding skipped" in out
         assert not credentials.vault_env_file().exists()
 
     def test_doctor_shows_tool_to_credential_status(self, vault_home, capsys):

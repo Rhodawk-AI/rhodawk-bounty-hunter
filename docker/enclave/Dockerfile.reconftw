@@ -29,12 +29,27 @@
 #      Fix 3, v2.2.0) — with a build-time run-as-10002 verification of
 #      the exact shim preconditions (executable reconftw.sh + WRITABLE
 #      checkout + readable shim).
-ARG RECONFTW_IMAGE=six2dez/reconftw:main
+# v2.3.2 (live-VPS P0 fix): PIN the base image by content digest. The bare
+# `six2dez/reconftw:main` float silently changed upstream behavior under us:
+# the revision tested live performed mode-independent preflight egress
+# (git-based update checks → github.com, https://www.google.com internet
+# liveness probe) that the air-gapped PEP blocks with HOST_NOT_IN_ALLOWLIST,
+# stalling every run (including `-p`) in preflight forever. The digest below
+# is the Docker Hub `main` manifest-list digest verified during the v2.3.2
+# investigation (amd64 sha256:191cbf65cc6922a383d614ded2b6aa85e79d77e80ece486
+# a182d220b0a84d680 / arm64 sha256:0c13551de250c5666822b57fbeb165e8d2d26db6
+# a5904aae26b6e82b534a5ba3). Bumping it REQUIRES re-verifying the offline
+# preflight neutralization layer (section 1b below) against the new revision.
+ARG RECONFTW_IMAGE=six2dez/reconftw:main@sha256:77d70fa6452db6603eb1f001f92547a1ad8a7240c2e57bd4ad196a66865e73c7
 FROM ${RECONFTW_IMAGE}
 
 ARG RECONFTW_UID=10002
 ARG RECONFTW_GROUP=reconftw-runner
 ARG RECONFTW_HOME=/opt/reconftw
+# PEP address used by the offline probe patch in section 1b (defaults match
+# enclave.py DEFAULT_PROXY_IP / docker-compose.yml).
+ARG RHODAWK_PROXY_IP=10.208.0.2
+ARG RHODAWK_PROXY_PORT=8080
 
 USER root
 
@@ -72,6 +87,44 @@ RUN set -eux; \
         ln -sfn "${FOUND}" "${RECONFTW_HOME}"; \
     fi; \
     ln -sfn "${RECONFTW_HOME}/reconftw.sh" /usr/local/bin/reconftw.sh
+
+# ── 1b. Offline preflight neutralization (v2.3.2, pinned-revision patch) ────
+# The pinned upstream revision performs mode-independent startup egress that
+# the air-gapped enclave can never allow (by design — see Plane 1b in
+# rhodawk/proxy/config.py: github.com and www.google.com are deliberately
+# NOT in DEFAULT_PASSIVE_INTEL_HOSTS). Unpatched, reconftw.sh stalls in
+# preflight on BLOCKed CONNECTs in EVERY mode (-r/-p/-s/-w/-a). Patch the
+# PINNED tree at build time; because the base image is digest-pinned above,
+# this sed is deterministic. Re-verify on any digest bump.
+RUN set -eux; \
+    RTW_REAL="$(readlink -f "${RECONFTW_HOME}")"; \
+    # 1. Drop git metadata: upstream's git fetch/pull/version-check paths
+    #    degrade to fast local no-ops instead of egressing to github.com.
+    rm -rf "${RTW_REAL}/.git"; \
+    # 2. Point the www.google.com liveness probe at the PEP itself: the
+    #    request stays INSIDE the enclave (no egress, fails fast) and the
+    #    "no internet" result only gates upstream's update paths, which the
+    #    locked rhodawk_reconftw.cfg disables anyway (upgrade_tools=false,
+    #    update_resolvers=false, generate_resolvers=false, CHECK_UPDATES=false).
+    if grep -rq "www\.google\.com" "${RTW_REAL}/modules" "${RTW_REAL}/reconftw.sh" 2>/dev/null; then \
+        grep -rl "www\.google\.com" "${RTW_REAL}/modules" "${RTW_REAL}/reconftw.sh" 2>/dev/null \
+            | xargs -r sed -i \
+                "s#https://www\.google\.com#http://${RHODAWK_PROXY_IP}:${RHODAWK_PROXY_PORT}#g"; \
+    fi; \
+    if grep -rq "www\.google\.com" "${RTW_REAL}/modules" "${RTW_REAL}/reconftw.sh" 2>/dev/null; then \
+        echo "FATAL: www.google.com preflight patch failed for the pinned revision" >&2; \
+        exit 1; \
+    fi; \
+    # 3. _is_behind_nat() is CALLED but UNDEFINED in the pinned revision
+    #    (modules/utils.sh DNS-resolver auto-selection) — the delegated
+    #    sub_permut run died with "_is_behind_nat: command not found". The
+    #    locked cfg also sets DNS_RESOLVER=dnsx to skip the auto path; this
+    #    stub is the belt-and-braces for any other caller.
+    if grep -q "_is_behind_nat" "${RTW_REAL}/modules/utils.sh" 2>/dev/null && \
+       ! grep -rq "_is_behind_nat()" "${RTW_REAL}/modules" 2>/dev/null; then \
+        printf '\n# rhodawk enclave (v2.3.2): offline stub — NAT detection cannot\n# work in an air-gapped container; report dnsx (Plane-2 scoped DNS).\n_is_behind_nat() { return 0; }\n' \
+            >> "${RTW_REAL}/modules/utils.sh"; \
+    fi
 
 # ── 2. Make the toolchain readable/executable for the non-root runner ───────
 # reconFTW installs its Go tools under /root/go/bin (or $GOPATH/bin) and

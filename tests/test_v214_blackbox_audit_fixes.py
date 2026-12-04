@@ -76,6 +76,38 @@ def iso_home(tmp_path):
     return home
 
 
+# Names of the recon/attack binaries whose HOST installs (go install puts
+# them in ~/go/bin or /usr/local/bin — both reachable via the run_cli PATH
+# or the engine's own PATH re-prepend) turned the bin-less pipeline tests
+# into multi-minute live scans on developer VPSes (v2.3.2 hermetic fix).
+_SCANNER_BINARIES = (
+    "subfinder", "amass", "httpx", "nmap", "nuclei", "ffuf", "dnsx",
+    "puredns", "gau", "gotator", "waybackurls", "katana", "anew", "unfurl",
+    "subzy", "arjun", "dalfox", "crlfuzz", "gowitness", "naabu",
+    "alterx", "cdncheck", "mapcidr", "notify", "google-web-tool",
+    # v2.3.2 live-VPS fix: /usr/bin/{curl,wget,dig,host,nslookup} are REAL
+    # on an Ubuntu VPS and sit on the test PATH (stub dir is first, but
+    # these names were simply missing) — Phase 6.5's config-exposure curl
+    # then hit live localhost services and the 90s timeout expired.
+    "curl", "wget", "dig", "host", "nslookup",
+)
+
+
+def make_scanner_stubs(tmp_path):
+    """A PATH dir whose scanner binaries are instant no-op stubs, so a test
+    that intentionally walks the real pipeline (pre-flight opt-out paths,
+    Phase 5.75 gating) exercises SHELL CONTROL FLOW — never the host's live
+    recon toolset or its localhost services."""
+    stub = tmp_path / "scanner-stubs"
+    stub.mkdir(exist_ok=True)
+    for name in _SCANNER_BINARIES:
+        tool = stub / name
+        tool.write_text("#!/bin/sh\n# test stub: hermetic no-op scanner\nexit 0\n",
+                        encoding="utf-8")
+        tool.chmod(0o755)
+    return stub
+
+
 @pytest.fixture
 def probe_manifest(tmp_path):
     """A hash-verified compiled manifest covering *.target.local only."""
@@ -226,12 +258,22 @@ class TestBug4HuntPreflightAuthority:
         assert "--scope-manifest" in combined
         assert "RHODAWK_SCOPE_UNSAFE=1" in combined
 
-    def test_unsafe_opt_out_passes_preflight(self, iso_home):
+    def test_unsafe_opt_out_passes_preflight(self, iso_home, tmp_path):
+        # v2.3.2 hermetic fix: with the opt-out the run enters the real
+        # pipeline, so PATH must not carry the host's live scanners. run_cli's
+        # PATH includes /usr/local/bin (where go-installed recon tools live on
+        # a VPS) and RHODAWK_NO_BIN_PATH=1 only stops the engine's own
+        # re-prepend — the pipeline then invoked real httpx/nmap/nuclei
+        # against target.local and the 90s timeout expired. Point PATH at
+        # instant no-op stubs instead: the test asserts shell control flow,
+        # not scanner behavior.
+        stub = make_scanner_stubs(tmp_path)
         proc = run_cli(["hunt", "target.local"], iso_home,
-                       extra_env={"RHODAWK_SCOPE_UNSAFE": "1"},
+                       extra_env={"RHODAWK_SCOPE_UNSAFE": "1",
+                                  "PATH": f"{stub}:/usr/bin:/bin"},
                        timeout=90)
         # With the explicit opt-out the pre-flight authority check passes;
-        # the run then proceeds into the (bin-less) pipeline instead of the
+        # the run then proceeds into the (stubbed) pipeline instead of the
         # pre-flight abort. Assert the pre-flight block is gone.
         assert "no scope authority for hunt" not in (proc.stdout + proc.stderr)
 
@@ -402,7 +444,14 @@ class TestBug10AgentStartupFailure:
             env={"PATH": "/usr/bin:/bin", "HOME": str(iso_home),
                  "RHODAWK_HOME": str(iso_home),
                  "PYTHONPATH": str(stub_dir),
-                 "PYTHONDONTWRITEBYTECODE": "1"})
+                 "PYTHONDONTWRITEBYTECODE": "1",
+                 # v2.3.2 hermetic fix: pin OLLAMA_HOST to a dead port HERE —
+                 # the docstring always claimed the iso_home fixture does this,
+                 # but iso_home only creates a directory. On a host running a
+                 # real local Ollama on :11434 the preflight probe SUCCEEDED,
+                 # the agent walked into the pipeline and the 60s timeout
+                 # expired (TimeoutExpired) instead of the clean exit 1.
+                 "OLLAMA_HOST": "http://127.0.0.1:1"})
         assert proc.returncode == 1
         assert "Traceback" not in proc.stderr
         combined = proc.stdout + proc.stderr

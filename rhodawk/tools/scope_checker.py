@@ -93,6 +93,23 @@ def _warn(msg: str) -> None:
 # keep warning.
 _PATTERN_WARNINGS_SUPPRESSED = False
 
+# v2.3.2 (fix 11): process-wide once-per-pattern memo. ScopeChecker is
+# re-constructed on EVERY load (engine pre-flight, resolver auto-match, the
+# rtw_adapter, _scope_gate.sh calls, the PEP) — a manifest with a
+# path-constrained pattern (e.g. https://hackerone.com/mcp from H1's
+# structured scopes) re-printed the identical WARNING on every construction,
+# spamming stderr on every run. The DEDUP applies only to the stderr line;
+# the fail-closed host-level semantics are untouched (the rule is still
+# retained, still matches URL checks, still fails host-level checks).
+_SEEN_PATTERN_WARNINGS: set = set()
+
+
+def _warn_once(msg: str) -> None:
+    if msg in _SEEN_PATTERN_WARNINGS:
+        return
+    _SEEN_PATTERN_WARNINGS.add(msg)
+    _warn(msg)
+
 
 class suppressed_pattern_warnings:
     """Context manager: silence the :port//path pattern-construction warnings.
@@ -487,7 +504,10 @@ class ScopeChecker:
         # immediately instead of "everything got dropped and nothing said why".
         for rule in self._allow_domain_rules:
             if rule.get("port") is not None or rule.get("path"):
-                _warn(
+                # v2.3.2: _warn_once — identical repeat constructions (every
+                # manifest load re-runs this loop) used to re-print the
+                # identical warning on stderr; the semantics are unchanged.
+                _warn_once(
                     f"allow pattern {rule['raw']!r} carries a :port or /path "
                     "constraint — host-level checks (pre-flight gate, adapter "
                     "target check, bare-host filtering) can never match it, so "
@@ -496,7 +516,7 @@ class ScopeChecker:
                 )
         for rule in self._exclude_domain_rules:
             if rule.get("port") is not None or rule.get("path"):
-                _warn(
+                _warn_once(
                     f"exclusion pattern {rule['raw']!r} carries a :port or "
                     "/path constraint — host-level exclusion matching ignores "
                     "port/path, so the exclusion effectively applies to the "

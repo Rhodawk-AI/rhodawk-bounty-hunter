@@ -128,7 +128,14 @@ if ! rhodawk_scope_gate_init "$RECON_DIR" "$TARGET"; then
     exit 3
 fi
 
-export PATH="$HOME/go/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
+# v2.3.2 (live-VPS): this prepend ran UNCONDITIONALLY and jumped
+# /usr/local/bin + $HOME/go/bin ahead of the test-suite stub PATH, so
+# Phase 2 executed the real nuclei on a VPS and timed out at 90s
+# (recon_engine.sh already honours RHODAWK_NO_BIN_PATH for the same
+# reason). Mirror it exactly.
+if [ -z "${RHODAWK_NO_BIN_PATH:-}" ]; then
+    export PATH="$HOME/go/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
+fi
 export PRIORITY_DIR="$RECON_DIR/priority"
 export FINDINGS_DIR
 

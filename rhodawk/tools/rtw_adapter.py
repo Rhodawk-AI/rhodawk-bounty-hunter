@@ -465,13 +465,28 @@ def upsert_entry(manifest: dict, entry: dict) -> None:
 # ── Output harvesting + post-call scope filter (step 5, post-call) ────────────
 
 def harvest_outputs(workdir: Path) -> List[str]:
-    """Every file reconFTW produced in the workdir (relative paths)."""
+    """Every RESULT file reconFTW produced in the workdir (relative paths).
+
+    v2.3.2 (fix 12): dot-prefixed scratch trees are NEVER harvested —
+    upstream's intermediate candidates live in ``.tmp/`` (e.g.
+    ``.tmp/gotator1.txt``, the UNRESOLVED permutation output written BEFORE
+    ``puredns``/``dnsx`` resolve it into ``.tmp/permute1.txt``), run
+    bookkeeping in ``.called_fn/``/``.log/``. Publishing those turned
+    2,550 unresolved permutation candidates into "findings" on the live
+    run. Only non-dot files/dirs are results; ``rtw_override.cfg`` (our own
+    generated input) stays excluded."""
     outputs = []
     if not workdir.is_dir():
         return outputs
     for path in sorted(workdir.rglob("*")):
-        if path.is_file() and path.name != "rtw_override.cfg" and path.stat().st_size > 0:
-            outputs.append(str(path.relative_to(workdir)))
+        if not path.is_file() or path.stat().st_size <= 0:
+            continue
+        rel = path.relative_to(workdir)
+        if str(rel) == "rtw_override.cfg":
+            continue
+        if any(part.startswith(".") for part in rel.parts):
+            continue  # .tmp/, .log/, .called_fn/, dotfiles: scratch, not results
+        outputs.append(str(rel))
     return outputs
 
 
@@ -880,6 +895,22 @@ def run_capability(capability_id: str, target: str,
         if not decision.get("in_scope", False):
             reason = ("out-of-scope target blocked BEFORE reconFTW subprocess: "
                       f"{decision.get('reason', 'not on program allowlist')}")
+            # v2.3.2 (fix 12): IP-literal targets are only ever authorized by
+            # IP/CIDR scope rules — give the operator the actionable one-liner
+            # instead of the generic "matches no in-scope rule" (domain-only
+            # scopes can never authorize an IP, and the self-scoped engine
+            # path passes the target as its own rule so it keeps working).
+            try:
+                import ipaddress as _ipaddress
+                _ipaddress.ip_address(target_host)
+                _is_ip_literal = True
+            except ValueError:
+                _is_ip_literal = False
+            if _is_ip_literal and not getattr(checker, "_allow_ip_rules", ()):
+                reason = (f"IP target {target_host} requires an IP/CIDR scope "
+                          f"rule (e.g. {target_host}/32 or the enclosing "
+                          "CIDR via --scope-domain) — the configured scope "
+                          "is domain-only and can never authorize it")
             audit_scope_block(target, reason)
             return _result(RESULT_SKIPPED, capability_id, target, digest=digest,
                            reason=reason, blocked=True)
@@ -1026,9 +1057,20 @@ def run_capability(capability_id: str, target: str,
         else:
             status = RESULT_COMPLETED_EMPTY
 
-        published = publish_outputs(spec, target, workdir, recon_dir, outputs)
-        standard_counts = write_standard_outputs(recon_dir, spec.rtw_function,
-                                                 workdir, outputs)
+        # v2.3.2 (fix 12): DEGRADED / SKIPPED_SILENT runs NEVER publish or
+        # standardize. The live run detected "_is_behind_nat: command not
+        # found" (→ DEGRADED) and then published the harvest anyway — the
+        # engine's blind file-existence merge then flooded the probe list
+        # with unverified output. Honesty accounting must gate publishing,
+        # not just the manifest row. The raw workdir stays on disk for
+        # operator inspection; nothing reaches <recon_dir>/rtw/<fn>/.
+        if status in (RESULT_COMPLETED_WITH_FINDINGS, RESULT_COMPLETED_EMPTY):
+            published = publish_outputs(spec, target, workdir, recon_dir, outputs)
+            standard_counts = write_standard_outputs(recon_dir, spec.rtw_function,
+                                                     workdir, outputs)
+        else:
+            published = []
+            standard_counts = {}
 
     entry = _entry(spec, target_host, digest, status, started_iso, argv=argv,
                    workdir=str(workdir), seeded=seeded, outputs=outputs,
@@ -1078,6 +1120,27 @@ def run_phase(phase: str, target: str, **kwargs) -> List[dict]:
                "5.5": PHASE_5_5_CAPABILITIES}.get(str(phase))
     if cap_ids is None:
         raise ValueError(f"unknown phase: {phase} (expected '1.5' or '5.5')")
+    # v2.3.2 (fix 12, defense in depth beside recon_engine.sh's TARGET_TYPE
+    # guard): Phase 1.5's DNS permutation / ASN / CDN delegation is
+    # meaningless on an IP, loopback or CIDR target — upstream's sub_permut
+    # treats the ADDRESS as a domain name and the engine merge then floods
+    # the probe list with bogus hosts. Skip the whole group without
+    # spawning reconftw.sh.
+    if str(phase) == "1.5":
+        try:
+            from target_normalize import detect_target_type
+        except ImportError:
+            try:
+                from rhodawk.tools.target_normalize import detect_target_type
+            except ImportError:
+                detect_target_type = None
+        if detect_target_type is not None and \
+                detect_target_type(target) in ("ip", "local", "cidr"):
+            return [_result(RESULT_SKIPPED, cap_id, target,
+                            reason=f"Phase 1.5 DNS/ASN/CDN gap-fill is "
+                            f"domain-only (target type: "
+                            f"{detect_target_type(target)})")
+                    for cap_id in cap_ids]
     state = load_state()
     results = []
     for cap_id in cap_ids:

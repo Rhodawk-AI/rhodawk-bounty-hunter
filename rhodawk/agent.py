@@ -46,7 +46,7 @@ import re
 import sys
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -1365,7 +1365,7 @@ class ToolDispatcher:
             "repro_request": str(args.get("repro_request") or "")[:2000],
             "confidence": str(args.get("confidence") or "low").lower(),
             "severity_hint": str(args.get("severity_hint") or "INFO").upper(),
-            "ts_utc": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+            "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
         }
         # 1) HuntMemory — findings_log gets the structured summary (add_finding
         #    previously had ZERO callers, so the agent-visible findings list

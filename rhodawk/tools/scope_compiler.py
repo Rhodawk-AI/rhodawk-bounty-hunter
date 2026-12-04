@@ -95,6 +95,7 @@ __all__ = [
     "parse_huntdeck_db",
     "parse_bbscope_cache",
     "compile_and_save",
+    "compile_from_patterns",
     "resolve_output_paths",
     "main",
 ]
@@ -913,8 +914,26 @@ def fetch_program_scope(handle_or_url: str, *, creds: dict | None = None,
     # simply raised ProgramNotFoundError for them).
     platform = detect_platform(handle_or_url)
     if platform != "hackerone":
+        # v2.3.2 (fix 9): pass the DEFAULT HTTP fetcher here — the old code
+        # forwarded `bounty_targets_fn` (which defaults to
+        # fetch_bounty_targets_program, an H1 HANDLE-MATCHER with an
+        # incompatible signature) as fetch_bounty_targets_entry's fetch_fn.
+        # That fetched hackerone_data.json, searched it for the
+        # bugcrowd_data.json URL as a HANDLE, and raised
+        # "program 'https://raw.githubusercontent.com/.../bugcrowd_data.json'
+        # not found in bounty-targets-data" — 100% of Bugcrowd / Intigriti /
+        # YesWeHack compiles failed and the DATASET URL was printed as the
+        # missing program name.
+        # v2.3.2: an EXPLICITLY provided bounty_targets_fn is forwarded as
+        # the per-platform dump fetcher (hermetic test loaders inject one);
+        # the DEFAULT (the H1 handle-matcher fetch_bounty_targets_program,
+        # incompatible signature) must NEVER be forwarded — the entry lookup
+        # then uses its own default HTTP fetcher (_rest_request).
+        explicit_fetch = (bounty_targets_fn
+                          if bounty_targets_fn is not fetch_bounty_targets_program
+                          else None)
         result = _scope_from_platform_entry(
-            fetch_bounty_targets_entry(handle, platform, bounty_targets_fn),
+            fetch_bounty_targets_entry(handle, platform, explicit_fetch),
             platform)
         result.update({
             "handle": handle,
@@ -1008,6 +1027,63 @@ def fetch_program_scope(handle_or_url: str, *, creds: dict | None = None,
 
 
 # ── Compilation + output ──────────────────────────────────────────────────────
+
+def compile_from_patterns(handle: str, allow_patterns, exclude_patterns=(),
+                          *, output=None,
+                          program_name: str = "") -> dict:
+    """Seal a valid CompiledScopeManifest from explicit operator patterns.
+
+    v2.3.2 (fix 10): `--sandbox` requires a compiled manifest, but
+    scope-compile only accepted platform program handles — self-owned /
+    private targets had NO legitimate route to a hash-sealed authority
+    (hand-crafting compiled_scope.json is a tamper trap). This is the
+    deliberate, audited route: the manifest is sealed with the standard
+    save() (SHA-256 chain) under auth_mode="cli_flags", exactly like the
+    engine's ephemeral --scope-domain manifests.
+
+    Returns the same redacted summary dict as compile_and_save."""
+    allow = [str(p).strip() for p in (allow_patterns or []) if str(p).strip()]
+    exclude = [str(p).strip() for p in (exclude_patterns or [])
+               if str(p).strip()]
+    if not allow:
+        raise ValueError(
+            "no allow patterns given — --domain/--patterns must name at "
+            "least one in-scope host/CIDR (fail-closed: an empty "
+            "allowlist authorizes nothing and is rejected)")
+    manifest = CompiledScopeManifest(
+        program_handle=handle,
+        program_name=program_name or f"cli patterns ({handle})",
+        auth_mode="cli_flags",
+        sources=["cli-patterns (operator-supplied)"],
+        allow_patterns=allow,
+        exclude_patterns=exclude,
+    )
+    paths = resolve_output_paths(handle, output)
+    manifest.save(paths["primary"])
+    mirror_dir = Path(paths["mirror"]).parent
+    try:
+        mirror_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(mirror_dir, 0o700)
+    except OSError:
+        pass
+    if Path(paths["mirror"]).resolve() != Path(paths["primary"]).resolve():
+        manifest.save(paths["mirror"])
+    return {
+        "program_handle": handle,
+        "program_name": manifest.program_name,
+        "auth_mode": manifest.auth_mode,
+        "sources": manifest.sources,
+        "allow_patterns": len(manifest.allow_patterns),
+        "exclude_patterns": len(manifest.exclude_patterns),
+        "excluded_classes": list(manifest.excluded_classes),
+        "mandatory_headers": dict(manifest.mandatory_headers),
+        "max_rps": manifest.max_rps,
+        "manifest": str(paths["primary"]),
+        "mirror": str(paths["mirror"]),
+        "manifest_sha256": manifest.manifest_sha256[:16],
+        "drift_count": 0,
+    }
+
 
 def resolve_output_paths(handle: str, output=None) -> dict:
     """Primary manifest path (--output / RECON_OUT_DIR / <data home>/recon/<handle>) + mirror."""
@@ -1147,7 +1223,41 @@ def main(argv: list[str] | None = None) -> int:
                         help="HuntDeck SQLite DB (opened read-only)")
     parser.add_argument("--bbscope-cache", default=None, dest="bbscope_cache",
                         help="bbscope '-o tu' cache for reconciliation")
+    # v2.3.2 (fix 10): pattern mode — seal a manifest for a custom /
+    # self-owned target without any platform handle. Mutually exclusive
+    # with the platform branch: --domain/--patterns given ⇒ --handle names
+    # the authority (default "private").
+    parser.add_argument("--domain", "--patterns", dest="patterns", default=None,
+                        metavar="PATTERN[,PATTERN...]",
+                        help="comma-separated allow patterns (hosts, "
+                             "*.wildcards, host:port, CIDRs) — compiles a "
+                             "cli_flags manifest for self-owned/private "
+                             "targets without a platform program")
+    parser.add_argument("--exclude", dest="exclude", default=None,
+                        metavar="PATTERN[,PATTERN...]",
+                        help="comma-separated exclude patterns (with "
+                             "--domain/--patterns only)")
+    parser.add_argument("--handle", dest="handle_override", default=None,
+                        help="program handle for pattern-mode manifests "
+                             "(default: the first --domain value)")
     args = parser.parse_args(argv)
+
+    if args.patterns:
+        allow = [p.strip() for p in args.patterns.split(",") if p.strip()]
+        exclude = [p.strip() for p in (args.exclude or "").split(",")
+                   if p.strip()]
+        handle = (args.handle_override or "").strip() or (allow[0] or "")
+        handle = re.sub(r"[^A-Za-z0-9._-]+", "_", handle).strip("._-") \
+            or "private"
+        try:
+            summary = compile_from_patterns(
+                handle, allow, exclude, output=args.output)
+        except (ValueError, OSError) as exc:
+            print(f"scope compile failed: {exc}", file=sys.stderr)
+            print(json.dumps({"error": str(exc)}))
+            return 1
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
 
     try:
         summary = compile_and_save(

@@ -295,6 +295,39 @@ def _get_brain(provider: str | None = None):
     return Brain(model=model, provider=provider)
 
 
+def _kill_process_tree(proc: "subprocess.Popen") -> None:
+    """Terminate a Popen and its WHOLE process group (SIGTERM, then SIGKILL).
+
+    v2.3.2: scanner phases run under bash wrappers whose tool grandchildren
+    inherit the stdout pipe — killing only the wrapper (the old
+    ``proc.kill()``) orphaned the scanners and let the drain read block on a
+    pipe that was still open. The child is spawned with
+    ``start_new_session=True`` so a single ``killpg`` reaches the tree."""
+    import signal as _signal
+    import time as _time
+    try:
+        os.killpg(os.getpgid(proc.pid), _signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+    try:
+        proc.wait(timeout=5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(os.getpgid(proc.pid), _signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _run_shell(cmd: list[str], cwd: str | None = None, timeout: int = 3600,
                env: dict | None = None, full_env: bool = False) -> tuple[bool, str]:
     """Run a command with live output, return (success, combined_output).
@@ -306,24 +339,63 @@ def _run_shell(cmd: list[str], cwd: str | None = None, timeout: int = 3600,
     scanner spawns (cmd_recon/cmd_hunt) pass full_env=True with an env that
     went through tools.credentials.redact_env_for_scanners(): vault/platform/
     LLM secrets must not reach scanner subprocesses (mission fix 4), which a
-    merge could never achieve."""
+    merge could never achieve.
+
+    v2.3.2 hang/orphan fix: output is drained by a daemon thread and the
+    wall-clock deadline bounds the child's TOTAL lifetime — the old
+    ``for line in proc.stdout:`` + ``proc.wait(timeout=...)`` pattern could
+    block FOREVER on a silent child (the timeout only started after EOF),
+    and the timeout path killed only the bash wrapper, leaking every tool
+    grandchild. The child now runs in its own process group and the
+    timeout/error paths call :func:`_kill_process_tree`."""
     proc_env = env if (env is not None and full_env) else (
         {**os.environ, **env} if env else None)
+    proc = None
     try:
         proc = subprocess.Popen(
             cmd, shell=False, cwd=cwd or str(HERE), env=proc_env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            start_new_session=True,  # own group: killpg reaches grandchildren
         )
-        lines = []
-        for line in proc.stdout:
-            print(line, end="", flush=True)
-            lines.append(line)
-        proc.wait(timeout=timeout)
+
+        import threading as _threading
+        import time as _time
+
+        lines: list[str] = []
+
+        def _drain_stdout() -> None:
+            try:
+                for line in proc.stdout:  # type: ignore[union-attr]
+                    print(line, end="", flush=True)
+                    lines.append(line)
+            except (ValueError, OSError):  # closed pipe on teardown
+                pass
+
+        _drain = _threading.Thread(target=_drain_stdout, daemon=True)
+        _drain.start()
+
+        deadline = _time.monotonic() + max(1, int(timeout))
+        while True:
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            try:
+                proc.wait(timeout=min(remaining, 1.0))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        # Success path: give the drain thread 5s to see EOF. A grandchild
+        # that inherited the pipe keeps it open — bound the join so we still
+        # return promptly with the exit code.
+        _drain.join(timeout=5)
         return proc.returncode == 0, "".join(lines)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        if proc is not None:
+            _kill_process_tree(proc)
         return False, "timed out"
     except Exception as e:
+        if proc is not None and proc.poll() is None:
+            _kill_process_tree(proc)
         return False, str(e)
 
 
@@ -463,7 +535,13 @@ def cmd_setup(args):
             from credentials import run_interactive_onboarding as _run_onboarding  # noqa: PLC0415
         except ImportError:
             _run_onboarding = None
-    if _run_onboarding is not None:
+    # v2.3.2 (fix 15): flag-driven setup is GENUINELY non-interactive — the
+    # 15-field credential onboarding used to run BEFORE the flag-driven
+    # early return whenever stdin was a TTY, so the README's documented
+    # `rhodawk setup --provider nvidia --model ...` prompted through the
+    # whole vault wizard on any real terminal. The onboarding is now
+    # strictly wizard mode; flag mode prints the opt-in hint instead.
+    if not flag_driven and _run_onboarding is not None:
         if sys.stdin.isatty():
             try:
                 _run_onboarding()
@@ -473,6 +551,10 @@ def cmd_setup(args):
         else:
             info("Skipping interactive credential bootstrap (no TTY) — run later:")
             info("  rhodawk setup")
+    elif flag_driven:
+        info("Flag-driven setup: credential-vault onboarding skipped "
+             "(run plain `rhodawk setup` any time to configure the "
+             "platform credential vault interactively).")
 
     if flag_driven:
         # v2.1.2 parity path: explicit --provider/--model flags persist
@@ -1549,17 +1631,23 @@ def cmd_validate(args):
         enabled=getattr(brain, "enabled", True),
         allow_unverified=getattr(args, "allow_unverified", False))
 
-    # v2.1.4 Bug #8: an unverified finding must never exit 0. Offline (no LLM
-    # provider) triage returns UNKNOWN, and the old exit 0 let unverified
-    # findings flow into automated pipelines as if vetted. Fail closed with
-    # exit 1 unless the operator explicitly passes --allow-unverified.
+    # v2.1.4 Bug #8, v2.3.2 (fix 14): an unverified finding must never exit
+    # 0. Offline (no LLM provider) triage returns UNKNOWN, AND a live
+    # reasoning-model run can still end UNKNOWN (truncated deliberation the
+    # gate could not parse even after the doubled-budget retry). Either way
+    # the gate FAILS CLOSED (exit 1) unless the operator explicitly passes
+    # --allow-unverified.
     if (decision == "UNKNOWN"
-            and not getattr(brain, "enabled", True)
             and not getattr(args, "allow_unverified", False)):
         print(f"\n{BOLD}{'─'*60}{NC}")
         print(f"{RED}{BOLD}DECISION: {decision}{NC}")
-        print(f"{YELLOW}Unverified — no LLM provider available, and this gate "
-              f"FAILS CLOSED (exit 1) on an UNKNOWN verdict.{NC}")
+        if not getattr(brain, "enabled", True):
+            print(f"{YELLOW}Unverified — no LLM provider available, and this gate "
+                  f"FAILS CLOSED (exit 1) on an UNKNOWN verdict.{NC}")
+        else:
+            print(f"{YELLOW}Unverified — the gate could not parse a verdict "
+                  f"(truncated/malformed model output), and this gate FAILS "
+                  f"CLOSED (exit 1) on an UNKNOWN verdict.{NC}")
         print(f"{BOLD}{'─'*60}{NC}")
         warn("Options: configure a provider (rhodawk setup) and re-run, or "
              "pass --allow-unverified to knowingly accept an unverified "
@@ -1574,7 +1662,13 @@ def cmd_validate(args):
     else:
         color = RED
     print(f"{color}{BOLD}DECISION: {decision}{NC}")
-    if explanation:
+    # v2.3.2 (fix 14): when the brain streamed the answer live (every enabled
+    # provider path does — brain._stream prints the full transcript under the
+    # '[BRAIN/...] Finding Triage' header), re-printing the returned
+    # explanation duplicated the ENTIRE transcript under the decision block.
+    # The streamed body is the single render; the explanation is re-printed
+    # only for non-streamed results (offline/local edge paths with a body).
+    if explanation and not getattr(brain, "enabled", False):
         print(f"\n{explanation}")
     print(f"{BOLD}{'─'*60}{NC}\n")
 
@@ -1618,10 +1712,17 @@ def cmd_report(args):
             err("Report generation BLOCKED by the report gate — no report "
                 "was written. Gate rejection note (diagnostic, NOT a "
                 "submission report):")
+            # The gate note never streamed (it is produced before the LLM
+            # call) — printing it in full is correct and NOT a duplicate.
             print(f"\n{result}")
             sys.exit(1)
-        print(f"\n{result}")
+        # v2.3.2 (fix 14): the report body was already streamed live by
+        # brain._stream ("[BRAIN/...] Report Writer → <target>") and saved to
+        # findings/04_h1_reports.md — re-printing the returned text
+        # duplicated the entire report. One status line here.
         ok("Report written.")
+        info("Full report streamed above; saved to "
+             "findings/04_h1_reports.md")
     else:
         # No report was produced (AI disabled / provider unavailable): an
         # honest exit 1, never a silent success.
@@ -1646,7 +1747,10 @@ def cmd_chain(args):
         _configure_brain_telemetry(Path(findings_dir).name)
         result = brain.build_chains(findings_dir)
         if result:
-            print(f"\n{result}")
+            # v2.3.2 (fix 14): build_chains streams via brain._stream — do
+            # not re-print the returned body (the old duplicate rendered the
+            # entire chain transcript twice).
+            ok("Chain analysis complete (streamed above).")
             return
 
     # Fallback: agent-prompt mode with finding description
@@ -1658,6 +1762,15 @@ def cmd_chain(args):
     if not client.available:
         err("No AI provider available. Run: rhodawk setup")
         sys.exit(1)
+    # v2.3.2 (fix 16): the standalone chat fallback is metered too — attach
+    # the ledger when the engine never did (best-effort, never raises).
+    try:
+        sys.path.insert(0, str(HERE))
+        import brain as _brain_mod  # noqa: PLC0415
+        if getattr(_brain_mod, "_BRAIN_TELEMETRY", {}).get("ledger") is None:
+            _brain_mod.configure_brain_telemetry("standalone")
+    except Exception:  # noqa: BLE001 — metering must never break the run
+        pass
     sys.path.insert(0, str(HERE))
     from brain import BRAIN_SYSTEM  # noqa: PLC0415
     result = client.chat(None, system or BRAIN_SYSTEM,
@@ -1673,6 +1786,15 @@ def cmd_chat(args):
     if not client.available:
         err("No AI provider available. Run: rhodawk setup")
         sys.exit(1)
+    # v2.3.2 (fix 16): chat sessions are metered too — attach the ledger
+    # under the "standalone" bucket when nothing else did (best-effort).
+    try:
+        sys.path.insert(0, str(HERE))
+        import brain as _brain_mod  # noqa: PLC0415
+        if getattr(_brain_mod, "_BRAIN_TELEMETRY", {}).get("ledger") is None:
+            _brain_mod.configure_brain_telemetry("standalone")
+    except Exception:  # noqa: BLE001 — metering must never break the run
+        pass
 
     sys.path.insert(0, str(HERE))
     from brain import BRAIN_SYSTEM  # noqa: PLC0415
@@ -1729,7 +1851,11 @@ def cmd_status(args):
     for t in recon_targets[:5]:
         subs = t / "subdomains" / "all.txt"
         live = t / "live" / "urls.txt"
-        n_subs = sum(1 for _ in subs.open()) if subs.exists() else 0
+        # v2.3.2 (fix 17): tolerate byte-odd scanner artifacts — a stray
+        # non-UTF8 byte in subdomains/all.txt crashed `rhodawk status`.
+        n_subs = sum(1 for _ in subs.open(encoding="utf-8",
+                                          errors="replace")) \
+            if subs.exists() else 0
         n_live = sum(1 for _ in live.open()) if live.exists() else 0
         print(f"    {GREEN}•{NC} {t.name}: {n_subs} subdomains, {n_live} live hosts")
 
@@ -1866,6 +1992,38 @@ def _doctor_mcp_check() -> tuple:
     return ("PASS", "cli.py imports cleanly, mcp SDK available", "")
 
 
+def _doctor_llm_probe(client, timeout: float = 4.0) -> str:
+    """One bounded LLM health probe ("READY" or "" on timeout/failure).
+
+    v2.3.2 stall fix: the previous probe ran inside
+    ``with ThreadPoolExecutor(...)`` — on ``fut.result(timeout=4)`` timing
+    out, the ``with`` block's ``__exit__`` called ``shutdown(wait=True)``,
+    which JOINED the worker thread while its ``client.chat`` request was
+    still inside the provider's 120s HTTP timeout: doctor's "<5s" contract
+    broke into a ~2-minute stall on any hung-but-unreachable endpoint.
+    A daemon thread + bounded join returns in <= timeout in every case and
+    the still-running daemon dies with the process instead of delaying
+    interpreter exit."""
+    import threading as _threading
+
+    result: dict = {}
+
+    def _ask() -> None:
+        try:
+            result["reply"] = client.chat(
+                None, "You are a health probe.",
+                "Reply with the single word READY") or ""
+        except Exception as exc:  # noqa: BLE001 — probe: any failure ⇒ ""
+            result["error"] = str(exc)
+
+    probe = _threading.Thread(target=_ask, daemon=True)
+    probe.start()
+    probe.join(timeout=timeout)
+    if probe.is_alive():
+        return ""  # never join a hung request — doctor must stay <5s
+    return (result.get("reply") or "").strip().upper()
+
+
 def cmd_doctor(args):
     """Step 3: `rhodawk doctor` — fast (<5s) environment diagnostic.
     PASS / WARN / FAIL per check with the exact one-line fix command.
@@ -1874,7 +2032,6 @@ def cmd_doctor(args):
     row when --strict is passed. --quiet collapses the per-row PASS/WARN
     output to FAIL rows + a grouped optional-WARN summary + the status line."""
     import shutil  # noqa: PLC0415
-    import concurrent.futures  # noqa: PLC0415
 
     sys.path.insert(0, str(HERE))
     try:
@@ -2012,6 +2169,20 @@ def cmd_doctor(args):
     cfg = load_config()
     provider = (os.environ.get("BRAIN_PROVIDER") or cfg.get("provider") or "")
     if not provider:
+        # v2.3.2 (fix 17): auto-detect an env-only configured provider. A
+        # fully-working NVIDIA_API_KEY / GROQ_API_KEY export with no
+        # `rhodawk setup` run used to report "LLM provider not configured —
+        # AI analysis disabled" while validate/triage worked fine.
+        try:
+            sys.path.insert(0, str(HERE))
+            from brain import LLMClient as _LLMC  # noqa: PLC0415
+            for _p, _env in _LLMC.PROVIDER_KEY_ENV.items():
+                if os.environ.get(_env):
+                    provider = _p
+                    break
+        except Exception:  # noqa: BLE001 — detection is best-effort
+            pass
+    if not provider:
         record("WARN", "LLM provider", "not configured — AI analysis disabled",
                "rhodawk setup")
     else:
@@ -2027,15 +2198,9 @@ def cmd_doctor(args):
                        "configured but unavailable (key/endpoint)",
                        "rhodawk setup")
             else:
-                reply = ""
-                try:
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-                        fut = ex.submit(client.chat, None,
-                                        "You are a health probe.",
-                                        "Reply with the single word READY")
-                        reply = (fut.result(timeout=4) or "").strip().upper()
-                except Exception:
-                    reply = ""
+                # v2.3.2: bounded daemon-thread probe (was a ThreadPoolExecutor
+                # `with`-block that could stall doctor ~120s on exit).
+                reply = _doctor_llm_probe(client)
                 if "READY" in reply:
                     record("PASS", f"LLM provider {provider}", "responded READY")
                 else:
@@ -2158,7 +2323,12 @@ def cmd_scope_compile(args):
     when the credential vault has HackerOne credentials, cursor-paginated
     public GraphQL (then bounty-targets-data) when keyless. Zero secret
     leakage — output carries counts, headers, RPS and paths only.
-    """
+
+    v2.3.2 (fix 10): pattern mode — `--domain/--patterns` (+ optional
+    `--exclude`, `--handle`) seals a valid hash-sealed cli_flags manifest
+    for self-owned/private targets, closing the gap where --sandbox
+    REQUIRED a compiled manifest but no route existed to compile one
+    without a H1/BC/IT/YWH program."""
     try:
         sys.path.insert(0, str(HERE))
         from tools import scope_compiler
@@ -2169,7 +2339,47 @@ def cmd_scope_compile(args):
             err("scope_compiler not found — expected rhodawk/tools/scope_compiler.py")
             sys.exit(1)
 
+    patterns_raw = (getattr(args, "patterns", "") or "").strip()
+    if patterns_raw:
+        allow = [p.strip() for p in patterns_raw.split(",") if p.strip()]
+        exclude = [p.strip() for p in (getattr(args, "exclude", "") or "").split(",")
+                   if p.strip()]
+        handle = (getattr(args, "handle_override", "") or "").strip() \
+            or (allow[0] if allow else "") or "private"
+        import re as _re
+        handle = _re.sub(r"[^A-Za-z0-9._-]+", "_", handle).strip("._-") \
+            or "private"
+        output = args.output or str(RECON / handle / "scope"
+                                    / "compiled_scope.json")
+        info(f"Compiling pattern-mode scope for '{handle}'...")
+        try:
+            summary = scope_compiler.compile_from_patterns(
+                handle, allow, exclude, output=output)
+        except SystemExit:
+            raise
+        except Exception as exc:  # noqa: BLE001 — clean CLI error
+            print(f"{RED}{BOLD}[-]{NC} scope compile failed: {exc}",
+                  file=sys.stderr)
+            sys.exit(2)
+        header(f"Scope manifest: {summary['program_handle']} "
+               f"({summary['auth_mode']})")
+        ok(f"allow patterns: {summary['allow_patterns']}")
+        ok(f"exclude patterns: {summary['exclude_patterns']}")
+        info(f"max RPS: {summary['max_rps']}")
+        info(f"sources: {'; '.join(summary['sources'])}")
+        ok(f"manifest: {summary['manifest']}")
+        info(f"mirror:   {summary['mirror']}")
+        info(f"sha256:   {summary['manifest_sha256']}...")
+        info("Next: rhodawk recon <target> --scope-manifest <manifest> "
+             "(or --sandbox) uses scope_checker against these patterns.")
+        return
+
     try:
+        if not (getattr(args, "handle", "") or "").strip():
+            err("no program handle given — pass a platform handle/URL, or "
+                "use pattern mode: rhodawk scope-compile --domain "
+                "\"lab.local,*.lab.local\" [--exclude ...] [--handle private]")
+            sys.exit(2)
         handle = scope_compiler.normalize_handle(args.handle)
     except ValueError as exc:
         err(f"invalid program handle: {exc}")
@@ -2366,7 +2576,15 @@ def _proxy_up(args):
 def _proxy_down(args):
     enclave_mod = _import_proxy_module("enclave")
     orch = enclave_mod.EnclaveOrchestrator()
-    rc = orch.down(args.scope or None)
+    try:
+        # v2.3.2 (fix 7): down resolves <handle|manifest path> the same way
+        # `up` does (orchestrator-side normalize_scope_value) and FAILS
+        # closed when an explicit scope owns no enclave state — the old
+        # silent `[+] enclave down` (rc=0) left both containers running.
+        rc = orch.down(args.scope or None)
+    except enclave_mod.EnclaveError as exc:
+        _fail_enclave(exc)
+        sys.exit(2)
     if rc == 0:
         ok("enclave down")
     sys.exit(rc)
@@ -2391,7 +2609,13 @@ def _proxy_status(args):
 def _proxy_exec(args):
     enclave_mod = _import_proxy_module("enclave")
     orch = enclave_mod.EnclaveOrchestrator()
-    cmd = [c for c in (args.cmd or []) if c != "--"]
+    # v2.3.2: strip only the FIRST `--` separator (the conventional
+    # "end of rhodawk options" marker) — the old comprehension removed
+    # EVERY `--` token, mangling container commands that legitimately
+    # contain one as a value or nested separator.
+    cmd = list(args.cmd or [])
+    if "--" in cmd:
+        cmd.pop(cmd.index("--"))
     if not cmd:
         err("no command given — usage: rhodawk proxy exec --scope <handle> "
             "-- <command...>")
@@ -2563,18 +2787,23 @@ def _reconftw_mode_default(phase: str) -> str:
     return "a" if str(phase) == "hunt" else "r"
 
 
-def _run_reconftw_in_sandbox(args, target: str, phase: str) -> None:
+def _run_reconftw_in_sandbox(args, target: str, phase: str,
+                             manifest_path: str | None = None) -> None:
     """--engine reconftw path: FULL 80/80 reconFTW inside the 3-Plane
     air-gapped enclave, then recon_fusion ingestion + brain analysis.
 
     Fail-closed everywhere: exit 3 for scope-authority problems, exit 1
     with an actionable 1-line fix when Docker or the reconftw runner image
-    is missing — NEVER a silent bypass onto the host network."""
-    manifest_path, manifest_block = _resolve_scope_manifest_for(args, target)
-    if manifest_block:
-        err(f"SCOPE BLOCK: {manifest_block}")
-        _audit_scope_block(target, manifest_block, manifest_path or "")
-        sys.exit(3)
+    is missing — NEVER a silent bypass onto the host network.
+    ``manifest_path`` (v2.3.2): pre-resolved by _run_pipeline_in_sandbox
+    (which already sealed the --scope-domain fallback authority) — skipped
+    re-resolution when provided."""
+    if manifest_path is None:
+        manifest_path, manifest_block = _resolve_scope_manifest_for(args, target)
+        if manifest_block:
+            err(f"SCOPE BLOCK: {manifest_block}")
+            _audit_scope_block(target, manifest_block, manifest_path or "")
+            sys.exit(3)
     try:
         enclave_mod = _import_proxy_module("enclave")
     except Exception as exc:
@@ -2616,6 +2845,14 @@ def _run_reconftw_in_sandbox(args, target: str, phase: str) -> None:
     except enclave_mod.EnclaveError as exc:
         _fail_enclave(exc)
         sys.exit(1)
+    except KeyboardInterrupt:
+        # v2.3.2 (fix 6): run_reconftw's raising signal handlers unwind into
+        # its `finally: down()` BEFORE this point — the enclave is already
+        # torn down; just report the interrupt cleanly (no traceback).
+        err("interrupted — sandboxed reconFTW aborted and the enclave was "
+            "torn down (audit chain kept under "
+            "$RHODAWK_HOME/proxy/<handle>/audit/)")
+        sys.exit(130)
     if rc != 0:
         err(f"reconFTW run exited rc={rc} (audit chain verified; outputs "
             "kept under $RHODAWK_HOME/recon)")
@@ -2655,6 +2892,43 @@ def _run_reconftw_in_sandbox(args, target: str, phase: str) -> None:
     sys.exit(0)
 
 
+def _sandbox_manifest_from_scope_flags(args, target: str) -> "tuple[str, str]":
+    """v2.3.2 (fix 10): seal a PERSISTENT hash-verified manifest under
+    ``$RHODAWK_HOME/scope/`` from the CLI ``--scope-domain/--scope-exclude``
+    flags so `recon/hunt --sandbox` accepts the SAME authority the native
+    pipeline does. The sandbox needs a real file the PEP bind-mounts; the
+    non-sandbox branch's TemporaryDirectory manifest cannot outlive the
+    process. Same fail-closed block contract as _resolve_scope_manifest_for
+    (returns ("", block) — the caller must exit 3 BEFORE any spawn)."""
+    scope_domain_vals = _cli_pattern_values(getattr(args, "scope_domain", []))
+    if not scope_domain_vals:
+        return "", ("no scope authority for the sandboxed run — pass "
+                    "--scope-manifest <path|handle> or --scope-domain "
+                    "<patterns>")
+    manifest, block = _build_ephemeral_scope_manifest(
+        scope_domain_vals,
+        _cli_pattern_values(getattr(args, "scope_exclude", [])),
+        base_manifest_path=(getattr(args, "scope_manifest", "") or "").strip()
+        or None,
+        target=target)
+    if block or manifest is None:
+        return "", (block or "invalid scope authority")
+    import re as _re
+    slug = _re.sub(r"[^A-Za-z0-9._-]+", "_", str(target).strip().lower()) \
+        .strip("._-") or "target"
+    scope_dir = DATA_HOME / "scope"
+    try:
+        scope_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(scope_dir, 0o700)
+    except OSError:
+        pass
+    path = scope_dir / f"cli_{slug}_compiled_scope.json"
+    try:
+        return str(manifest.save(path)), ""
+    except OSError as exc:
+        return "", f"cannot persist the sandbox scope manifest: {exc}"
+
+
 def _run_pipeline_in_sandbox(args, target: str, phase: str) -> None:
     """Run recon/hunt inside the air-gapped Docker enclave.
 
@@ -2665,14 +2939,32 @@ def _run_pipeline_in_sandbox(args, target: str, phase: str) -> None:
     Fail-closed order: the scope manifest is resolved and verified HERE
     (exit 3) before Docker is ever touched; then up → exec → audit-verify →
     down, with recon/findings outputs mapped back into $RHODAWK_HOME."""
-    if _effective_engine(args) == "reconftw":
-        _run_reconftw_in_sandbox(args, target, phase)  # exits
-        return
     manifest_path, manifest_block = _resolve_scope_manifest_for(args, target)
-    if manifest_block:
+    if not manifest_path and _cli_pattern_values(getattr(args, "scope_domain", [])):
+        # v2.3.2 (fix 10): --sandbox now honors --scope-domain/--scope-exclude
+        # by sealing a persistent cli_flags manifest under $RHODAWK_HOME/scope/
+        # (the old path rejected the flags outright — --sandbox REQUIRED a
+        # pre-compiled manifest that pattern-mode targets had no way to get).
+        # NOTE: the resolver returns ("", "") for an authority-less local
+        # target (native self-scoping) — gate on the FLAGS, not on a block.
+        # A tampered EXPLICIT manifest lands in Case B of the builder and
+        # still fails closed (never widened).
+        manifest_path, sandbox_block = \
+            _sandbox_manifest_from_scope_flags(args, target)
+        if sandbox_block:
+            err(f"SCOPE BLOCK: {sandbox_block}")
+            _audit_scope_block(target, sandbox_block, manifest_path or "")
+            sys.exit(3)
+        info("Scope authority: sealed --scope-domain manifest for the "
+             "sandbox (cli_flags, SHA-256 verified)")
+    elif manifest_block:
         err(f"SCOPE BLOCK: {manifest_block}")
         _audit_scope_block(target, manifest_block, manifest_path or "")
         sys.exit(3)
+    if _effective_engine(args) == "reconftw":
+        _run_reconftw_in_sandbox(args, target, phase,
+                                 manifest_path=manifest_path)  # exits
+        return
     try:
         enclave_mod = _import_proxy_module("enclave")
     except Exception as exc:
@@ -2691,6 +2983,12 @@ def _run_pipeline_in_sandbox(args, target: str, phase: str) -> None:
     except enclave_mod.EnclaveError as exc:
         _fail_enclave(exc)
         sys.exit(1)
+    except KeyboardInterrupt:
+        # v2.3.2 (fix 6): run_sandboxed's raising signal handlers unwind
+        # into its `finally: down()` before we get here — report cleanly.
+        err("interrupted — sandboxed run aborted and the enclave was torn "
+            "down (audit chain kept under $RHODAWK_HOME/proxy/<handle>/audit/)")
+        sys.exit(130)
     sys.exit(rc)
 
 
@@ -2939,7 +3237,7 @@ def main():
              "YesWeHack) into a typed, hashed manifest (authenticated "
              "paginated REST for HackerOne / keyless public fallback)")
     p_scope_compile.add_argument(
-        "handle",
+        "handle", nargs="?", default="",
         help="Program handle or full program URL — the platform is "
              "auto-detected from the URL for HackerOne, Bugcrowd, Intigriti "
              "and YesWeHack (e.g. acme, "
@@ -2947,7 +3245,7 @@ def main():
              "https://bugcrowd.com/engagements/<slug>, "
              "https://app.intigriti.com/researcher/program/<c>/<p>, "
              "https://yeswehack.com/programs/<id>; a bare handle compiles "
-             "as HackerOne)")
+             "as HackerOne). OPTIONAL when --domain/--patterns is used")
     p_scope_compile.add_argument(
         "--output", default="",
         help="Primary manifest path (default: <recon>/<handle>/scope/"
@@ -2961,6 +3259,24 @@ def main():
     p_scope_compile.add_argument(
         "--bbscope-cache", dest="bbscope_cache", default="",
         help="bbscope '-o tu' cache to reconcile")
+    # v2.3.2 (fix 10): pattern mode for custom / self-owned targets — the
+    # only route to a hash-sealed manifest --sandbox accepts without a
+    # platform program handle.
+    p_scope_compile.add_argument(
+        "--domain", "--patterns", dest="patterns", default="",
+        metavar="PATTERN[,PATTERN...]",
+        help="Pattern mode: comma-separated allow patterns (hosts, "
+             "*.wildcards, host:port, CIDRs) for self-owned/private "
+             "targets — compiles a cli_flags manifest without any "
+             "platform program; makes the handle positional optional")
+    p_scope_compile.add_argument(
+        "--exclude", dest="exclude", default="",
+        metavar="PATTERN[,PATTERN...]",
+        help="Comma-separated exclude patterns (pattern mode only)")
+    p_scope_compile.add_argument(
+        "--handle", dest="handle_override", default="",
+        help="Program handle for pattern-mode manifests (default: the "
+             "first --domain value)")
 
     p_mcp = sub.add_parser("mcp", help="MCP server / doctor / tool catalog")
     p_mcp.add_argument(
@@ -3165,16 +3481,26 @@ def main():
             warn(f"credential vault load failed: {exc}")
 
     # Load saved API keys into environment before any LLM call
+    # v2.3.2 (fix 17): NVIDIA NIM keys (saved by `setup` into config.json)
+    # were missing here — brain.py re-loaded them privately, but scanner
+    # children / agent_providers reading os.environ saw nothing.
     cfg = load_config()
     for env_var in ("GROQ_API_KEY", "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY",
                     "OPENAI_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY",
                     "ORCAROUTER_API_KEY", "REQUESTY_API_KEY",
-                    "GEMINI_API_KEY"):
+                    "GEMINI_API_KEY", "NVIDIA_API_KEY",
+                    "NVIDIA_NIM_BASE_URL", "MISTRAL_API_KEY",
+                    "CEREBRAS_API_KEY", "LITELLM_API_KEY"):
         if not os.environ.get(env_var) and cfg.get(env_var):
             os.environ[env_var] = cfg[env_var]
 
+    # v2.3.2 (fix 16): `telemetry --json` printed the ASCII banner before
+    # the JSON object, breaking `| jq`. telemetry/telem join the quiet set,
+    # AND any invocation that declares structured output (--json anywhere
+    # in argv) suppresses the banner so machine piping always parses.
     quiet_cmds = {"status", "providers", "models", "mcp", "login", "auth",
-                  "doctor", "scope-compile", "sc", "proxy", None}
+                  "doctor", "scope-compile", "sc", "proxy", "telemetry",
+                  "telem", None}
     # v2.1.2: flag-driven non-interactive setup prints a single clean
     # confirmation line — no banner. Interactive `rhodawk setup` (no flags)
     # keeps the banner, exactly as before.
@@ -3184,7 +3510,9 @@ def main():
                  or getattr(args, "provider", None)
                  or getattr(args, "model", None))):
         quiet_cmds = quiet_cmds | {args.command}
-    if not getattr(args, "no_banner", False) and args.command not in quiet_cmds:
+    if (not getattr(args, "no_banner", False)
+            and args.command not in quiet_cmds
+            and "--json" not in sys.argv):
         _print_banner()
 
     dispatch = {

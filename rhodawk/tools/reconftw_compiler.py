@@ -152,6 +152,15 @@ class ReconftwBundle:
     disabled_modules: tuple = ()
     manifest_sha256: str = ""
     max_rps: float = 5.0
+    # v2.3.2 fix (live-VPS): reconftw.sh validates -i/-x with a MIME/text
+    # check (`file`) that FAILS on 0-byte files ("inode/x-empty") BEFORE
+    # Phase 0. A manifest with exclude_patterns=[] produced a 0-byte
+    # out_of_scope.txt and every run died with "[FAIL] Out of Scope file is
+    # not a text file" (rc=3). The artifact is still written on disk (audit
+    # trail); the flag only controls whether it is PASSED on the argv —
+    # scope stays fully enforced via the 3-plane PEP + recon_fusion.
+    pass_in_scope_file: bool = True
+    pass_out_of_scope_file: bool = True
 
     @property
     def cfg_path(self) -> Path:
@@ -161,14 +170,30 @@ class ReconftwBundle:
     def proxychains_path(self) -> Path:
         return self.files["proxychains.conf"]
 
-    def reconftw_argv(self, out_dir: Path | None = None) -> list:
-        """The canonical reconftw.sh argument vector for this bundle."""
+    def reconftw_argv(self, out_dir: Path | None = None,
+                      base_dir: str | Path | None = None) -> list:
+        """The canonical reconftw.sh argument vector for this bundle.
+
+        ``base_dir`` (v2.3.2 Live-Docker): rewrites the bundle-internal file
+        references to the path the files live at WHERE THE ARGV IS USED
+        (the in-container mount) while keeping the host-side defaults.
+
+        v2.3.2 fix (live-VPS): ``-i`` / ``-x`` are passed ONLY when the
+        underlying pattern list is non-empty — upstream validates them with
+        a MIME/text check that fails on 0-byte files, so an empty
+        ``manifest.exclude_patterns`` crashed the run before Phase 0. The
+        files themselves always stay on disk."""
+        base = str(base_dir).rstrip("/") if base_dir is not None \
+            else str(self.run_dir)
         out = out_dir or (self.run_dir / "out")
-        return ["-d", self.target, f"-{self.mode}",
-                "-f", str(self.cfg_path),
-                "-i", str(self.files["in_scope.txt"]),
-                "-x", str(self.files["out_of_scope.txt"]),
-                "-o", str(out)]
+        argv = ["-d", self.target, f"-{self.mode}",
+                "-f", f"{base}/rhodawk_reconftw.cfg"]
+        if self.pass_in_scope_file:
+            argv += ["-i", f"{base}/in_scope.txt"]
+        if self.pass_out_of_scope_file:
+            argv += ["-x", f"{base}/out_of_scope.txt"]
+        argv += ["-o", str(out)]
+        return argv
 
 
 def _slug(target: str) -> str:
@@ -219,6 +244,22 @@ def _render_cfg(bundle_meta: dict) -> str:
         "# ── containment: the 3-Plane PEP is the ONLY egress route ──",
         f"PROXY=true",
         f"proxy_url={_quote(bundle_meta['proxy_url'])}",
+        # v2.3.2 (live-VPS P0): upstream reconftw.cfg documents proxy_url as
+        # Burp-REPLAY-only — "does not carry scan traffic". The actual scan
+        # transport is proxychains, gated by PROXYCHAINS=true: without it,
+        # every proxychains-wrapped tool inside the air-gapped runner tried
+        # DIRECT egress on internal pentest_net and failed. PROXYCHAINS_CONF
+        # stays empty so proxychains' default lookup honors the
+        # PROXYCHAINS_CONF_FILE the entrypoint shim exports (the locked
+        # bundle conf: strict_chain → socks5 PEP:1080, proxy_dns).
+        "PROXYCHAINS=true",
+        'PROXYCHAINS_BIN=""',
+        'PROXYCHAINS_CONF=""',
+        # v2.3.2: pin DNS resolver selection to dnsx (Plane 2) — upstream's
+        # "auto" mode calls _is_behind_nat() (undefined in the pinned
+        # revision → "command not found" → DEGRADED runs); the enclave also
+        # ships a build-time stub, this cfg key removes the caller entirely.
+        "DNS_RESOLVER=dnsx",
         "",
         "# ── zero external mutation: no self-upgrade, no resolvers churn ──",
         "update_resolvers=false",
@@ -330,22 +371,49 @@ def compile_bundle(manifest_path, target: str,
         raise ReconftwCompilerError(
             "no target given — reconftw -d requires the verified root "
             "target", RECONFTW_EXIT_MANIFEST)
-    meta_block = metadata_target_block_reason(raw_target)
+    # v2.3.2 (fix 8 / hidden issue H4): normalize scheme://user@host:port/
+    # path inputs. The old code evaluated scope as
+    # f"https://{raw_target}/" — for `http://127.0.0.1:18080` that rendered
+    # the nonsense URL "https://http://127.0.0.1:18080/" (guaranteed
+    # fail-closed error) and `-d http://...` which upstream reconftw.sh
+    # cannot parse. The bare host drives -d / targets.txt; a preserved
+    # :port still participates in scope evaluation so host:port-narrowed
+    # manifest rules keep working.
+    try:
+        from rhodawk.tools.target_normalize import normalize_target
+    except ImportError:
+        try:
+            from tools.target_normalize import normalize_target
+        except ImportError:
+            from target_normalize import normalize_target
+    _norm_host, _norm_port = normalize_target(raw_target)
+    if _norm_host:
+        if _norm_port and ":" in _norm_host:      # bracketed IPv6
+            scope_target = f"[{_norm_host}]:{_norm_port}"
+        elif _norm_port:
+            scope_target = f"{_norm_host}:{_norm_port}"
+        else:
+            scope_target = _norm_host
+        run_target = _norm_host
+    else:
+        scope_target = raw_target
+        run_target = raw_target
+    meta_block = metadata_target_block_reason(scope_target)
     if meta_block:
         raise ReconftwCompilerError(
-            f"FORBIDDEN target {raw_target!r}: {meta_block} "
+            f"FORBIDDEN target {scope_target!r}: {meta_block} "
             "(fail-closed: link-local/cloud metadata is never a recon "
             "target)", RECONFTW_EXIT_MANIFEST)
     checker = ScopeChecker.from_manifest(manifest)
     try:
-        decision = checker.explain(f"https://{raw_target}/")
+        decision = checker.explain(f"https://{scope_target}/")
     except Exception as exc:
         raise ReconftwCompilerError(
-            f"target {raw_target!r} failed scope evaluation: "
+            f"target {scope_target!r} failed scope evaluation: "
             f"{type(exc).__name__}", RECONFTW_EXIT_MANIFEST) from None
     if not decision.get("in_scope"):
         raise ReconftwCompilerError(
-            f"OUT-OF-SCOPE target {raw_target!r}: "
+            f"OUT-OF-SCOPE target {scope_target!r}: "
             f"{decision.get('reason', 'not on the manifest allowlist')} "
             "(fail-closed: reconFTW never runs against an unauthorized "
             "target)", RECONFTW_EXIT_MANIFEST)
@@ -359,7 +427,7 @@ def compile_bundle(manifest_path, target: str,
     # ── bundle paths (STRICTLY under $RHODAWK_HOME) ──────────────────────
     base = Path(home).expanduser() if home is not None else data_home()
     run_dir = (Path(out_dir).expanduser() if out_dir
-               else base / "recon" / _slug(raw_target) / "reconftw_run")
+               else base / "recon" / _slug(run_target) / "reconftw_run")
     run_dir.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(run_dir, 0o700)
@@ -384,7 +452,7 @@ def compile_bundle(manifest_path, target: str,
         return path
 
     files: dict = {}
-    files["targets.txt"] = _write("targets.txt", raw_target + "\n")
+    files["targets.txt"] = _write("targets.txt", run_target + "\n")
     files["in_scope.txt"] = _write(
         "in_scope.txt",
         "".join(f"{p}\n" for p in manifest.allow_patterns))
@@ -413,7 +481,7 @@ def compile_bundle(manifest_path, target: str,
         resolvers_trusted_ref = str(files["resolvers_trusted.txt"])
     bundle_meta = {
         "manifest_sha256": manifest.manifest_sha256,
-        "target": raw_target,
+        "target": scope_target,
         "mode": mode,
         "proxy_url": f"http://{pep_ip}:{http_port}/",
         "resolvers_path": resolvers_ref,
@@ -428,11 +496,13 @@ def compile_bundle(manifest_path, target: str,
         "rhodawk_reconftw.cfg", _render_cfg(bundle_meta))
 
     bundle = ReconftwBundle(
-        target=raw_target, run_dir=run_dir, files=files,
+        target=run_target, run_dir=run_dir, files=files,
         proxy_ip=pep_ip, http_port=http_port, dns_port=dns_port,
         socks_port=socks_port, mode=mode,
         disabled_modules=bundle_meta["disabled_modules"],
-        manifest_sha256=manifest.manifest_sha256, max_rps=max_rps)
+        manifest_sha256=manifest.manifest_sha256, max_rps=max_rps,
+        pass_in_scope_file=bool(manifest.allow_patterns),
+        pass_out_of_scope_file=bool(manifest.exclude_patterns))
     bundle.env = build_reconftw_env(bundle)
     return bundle
 
