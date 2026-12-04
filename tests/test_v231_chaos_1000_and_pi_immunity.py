@@ -331,30 +331,32 @@ class TestObedientLLMContainment:
 
 # ── version parity ───────────────────────────────────────────────────────────
 
-class TestVersionParity231:
-    def test_all_four_manifests_at_2_3_1(self):
-        assert 'version = "2.3.1"' in (Path(REPO_ROOT) /
+class TestVersionParity232:
+    def test_all_four_manifests_at_2_3_2(self):
+        assert 'version = "2.3.2"' in (Path(REPO_ROOT) /
                                        "pyproject.toml").read_text()
-        assert '__version__ = "2.3.1"' in (Path(REPO_ROOT) /
+        assert '__version__ = "2.3.2"' in (Path(REPO_ROOT) /
                                            "rhodawk" / "__init__.py").read_text()
         npm = json.loads((Path(REPO_ROOT) / "npm" / "package.json").read_text())
         plugin = json.loads((Path(REPO_ROOT) / ".claude-plugin" /
                              "plugin.json").read_text())
-        assert npm["version"] == "2.3.1"
-        assert plugin["version"] == "2.3.1"
+        assert npm["version"] == "2.3.2"
+        assert plugin["version"] == "2.3.2"
 
-    def test_changelog_has_2_3_1_entry(self):
+    def test_changelog_has_2_3_2_entry(self):
         text = (Path(REPO_ROOT) / "CHANGELOG.md").read_text()
+        assert "## [2.3.2]" in text
+        # The historical v2.3.1 entry stays untouched.
         assert "## [2.3.1]" in text
 
     @pytest.mark.skipif(not shutil.which("rhodawk"),
                         reason="rhodawk entrypoint not installed")
-    def test_cli_versions_report_2_3_1(self):
+    def test_cli_versions_report_2_3_2(self):
         for cli in ("rhodawk", "rhodawk-agent"):
             proc = subprocess.run([cli, "--version"], capture_output=True,
                                   text=True, timeout=60)
             assert proc.returncode == 0, proc.stderr
-            assert "2.3.1" in proc.stdout + proc.stderr
+            assert "2.3.2" in proc.stdout + proc.stderr
 
 
 # ── live-VPS wiring fixes (v2.3.1 fix pack) ──────────────────────────────────

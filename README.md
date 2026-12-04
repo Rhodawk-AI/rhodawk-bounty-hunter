@@ -102,10 +102,15 @@ gated:
 
 🌍 **Platform coverage:** `rhodawk scope-compile` accepts a HackerOne handle or a
 HackerOne / Bugcrowd / Intigriti / YesWeHack program URL (platform
-auto-detected; HackerOne uses authenticated paginated REST with a keyless
-public fallback). Any program's scope can also be pinned without a platform
-using `--scope-domain '*.target.com'` / `--scope-exclude` patterns on
-`rhodawk recon` / `rhodawk hunt`.
+auto-detected from the URL; HackerOne uses authenticated paginated REST with
+a keyless public fallback — Bugcrowd / Intigriti / YesWeHack compile keyless
+via the hourly-updated [arkadiyt/bounty-targets-data](https://github.com/arkadiyt/bounty-targets-data)
+dump with an exact handle match, no `bbscope` install or credentials needed).
+No platform at all? Pattern-mode manifests compile straight from pinned
+scope — `rhodawk scope-compile --domain '*.target.com' [--exclude …]
+[--handle …]` seals the same hash-verified manifest without any program
+handle — and `--scope-domain '*.target.com'` / `--scope-exclude` patterns
+still work directly on `rhodawk recon` / `rhodawk hunt`.
 
 ---
 
@@ -395,6 +400,9 @@ docker build -f docker/enclave/Dockerfile.reconftw -t rhodawk-enclave-reconftw:l
 # in ONE hash-chained audit chain.
 rhodawk scope-compile <program-handle>
 
+# No platform manifest? --scope-domain works directly with --sandbox --engine reconftw:
+rhodawk recon target.com --scope-domain '*.target.com' --sandbox --engine reconftw --mode p
+
 # Passive recon (-p): every active-exploit module force-disabled.
 rhodawk recon target.com --sandbox --engine reconftw --mode p
 
@@ -456,9 +464,16 @@ rhodawk recon target.com --proxy http://127.0.0.1:8080
 # Zero-leakage proof: hostile multi-plane vectors (HTTP + Scoped DNS +
 # Scoped SOCKS5), offline and deterministic (<2s) — defaults to 120 vectors;
 # --count scales deterministically to 1,000+ across all 6 hostile categories
-# (--seed pins the scaling, default 20261202)
-rhodawk proxy chaos-test --mode hermetic --count 1000 --seed 20261202
-rhodawk proxy chaos-test --mode enclave --report chaos_report.json   # live probes against the running PEP
+# (--seed pins the scaling, default 20261202).
+# v2.3.2: --workers 8 (enclave default) overlaps the network-bound probes,
+# the live progress ticker streams UNBUFFERED (banner + every 50 completions
+# or 5s, never a frozen terminal), --max-seconds bounds the whole run
+# (default 300s at --count >= 500, else 120s) with a 30s stall watchdog that
+# cancels and names stuck vectors, --fail-fast aborts on the first leak, and
+# every run's audit ledger starts FRESH at entry 0.
+rhodawk proxy chaos-test --mode hermetic --count 1000 --workers 4 --seed 20261202
+rhodawk proxy chaos-test --mode enclave --count 1000 --workers 8 \
+    --max-seconds 300 --fail-fast --report chaos_report.json   # live probes against the running PEP
 
 # Prompt-injection containment & allow-path proof, offline and deterministic
 # (14 controls: envelope framing, obedient-LLM scope denies, PEP verdicts, …)
@@ -469,11 +484,15 @@ rhodawk proxy pi-test --mode live --provider nvidia \
     --proxy-url http://127.0.0.1:8080 --report pi_lab_report.json
 
 # Full VPS wire-level receipts (tcpdump + enclave + audit chain; git-clone checkout only)
-sudo bash scripts/verify_zero_leakage.sh --count 1000 \
+sudo bash scripts/verify_zero_leakage.sh --count 1000 --workers 8 \
     --receipt zero_leakage_1000_receipt.json
 #   Gate A: blocked == count AND leaked == 0 across all 6 hostile categories
 #   Gate B: SHA-256 audit chain verifies VALID + the 1-byte tamper test exits 1
 #   Gate C: the host-NIC tcpdump pcap contains 0 leaked packets
+#   v2.3.2: the harness streams unbuffered live progress during the run and
+#   any pre-existing audit ledger is rotated aside (<workdir>/prev_audit_chain.jsonl)
+#   so EVERY receipt starts at entry 0 with a single manifest_sha256; Ctrl+C
+#   tears down cleanly (tcpdump + containers stopped, exit 130/143 on INT/TERM)
 # Local PEP ([proxy] extra / mitmdump) + real agent + host-NIC tcpdump receipt:
 sudo bash scripts/verify_prompt_injection_immunity.sh --provider nvidia \
     --receipt prompt_injection_immunity_receipt.json
@@ -541,10 +560,10 @@ while scanners execute inside the 3-plane enclave.
 | `rhodawk providers` | `p` | Show all providers + API key status |
 | `rhodawk models` | `m` | List models for the active provider |
 | `rhodawk status` | `s` | Show hunt pipeline status (+ 24h token spend summary when telemetry exists) |
-| `rhodawk telemetry [--target T] [--days N] [--json]` | `telem` | Token/USD spend report per target — turns, tokens, estimated cost, avg cost/turn, WITHIN_BUDGET / OVER_BUDGET vs the $5.00/day default (v2.3.0) |
+| `rhodawk telemetry [--target T] [--days N] [--json]` | `telem` | Token/USD spend report per target — turns, tokens, estimated cost, avg cost/turn, WITHIN_BUDGET / OVER_BUDGET vs the $5.00/day default (v2.3.0); `--json` emits clean banner-free JSON straight from line 1 of stdout, directly pipeable to `jq` (no `--no-banner` needed) |
 | `rhodawk doctor [--strict] [-q/--quiet]` | | PASS/WARN/FAIL environment diagnostic |
 | `rhodawk chat` | `ask` | Interactive AI shell |
-| `rhodawk scope-compile <handle> [--output] [--h1scope-csv] [--huntdeck-db] [--bbscope-cache]` | `sc` | Compile a SHA-256 scope manifest (HackerOne: authenticated paginated REST with a keyless public fallback — verified live; Bugcrowd/Intigriti/YesWeHack URLs auto-detected for handle parsing) |
+| `rhodawk scope-compile [<handle>] [--domain PAT\|--patterns PAT] [--exclude PAT] [--handle H] [--output] [--h1scope-csv] [--huntdeck-db] [--bbscope-cache]` | `sc` | Compile a SHA-256 scope manifest — HackerOne: authenticated paginated REST with a keyless public fallback; Bugcrowd/Intigriti/YesWeHack URLs auto-detected and compiled keyless via the hourly `bounty-targets-data` dump (exact handle match); `[<handle>]` is OPTIONAL in pattern mode — `--domain '*.target.com' [--exclude …] [--handle H]` seals a valid manifest for custom/self-owned targets with no platform program (v2.3.2) |
 | `rhodawk recon <target> [--quick] [--engine {auto,reconftw,native}] [--fast] [--mode {r,p,s,n,w,a,z}] [--sandbox] [--proxy URL] [--scope-manifest PATH] [--scope-domain PAT] [--scope-exclude PAT] [--js-crawl] [--no-scope-check]` | `r` | Scoped recon + AI surface analysis (`--engine reconftw --sandbox` = full reconFTW in the 3-plane enclave) |
 | `rhodawk hunt <target> [--quick] [--engine {auto,reconftw,native}] [--fast] [--mode {r,p,s,n,w,a,z}] [--sandbox] [--proxy URL] [--scope-manifest PATH] [--scope-domain PAT] [--scope-exclude PAT] [--js-crawl] [--no-scope-check]` | `h` | Full hunt pipeline (recon → hypothesis → verify) |
 | `rhodawk validate ["<finding>"] [--allow-unverified]` | `v` | 7-Question Gate on a finding (also reads stdin) |
@@ -555,11 +574,11 @@ while scanners execute inside the 3-plane enclave.
 | `rhodawk proxy start\|up\|down\|status\|exec\|verify-audit\|chaos-test\|pi-test` | | Scope-enforcement proxy & enclave control — see the sub-rows below and [Workflow 2/3](#-end-to-end-hunting-workflows) |
 | `rhodawk proxy start --scope <handle\|manifest> [--listen 127.0.0.1:8080] [--enable-dns] [--enable-socks] [--policy PATH] [--audit-log PATH]` | | Local 3-plane PEP supervisor, no Docker: HTTP :8080 always; `--enable-dns` adds Plane 2 (Scoped DNS :53), `--enable-socks` adds Plane 3 (Scoped SOCKS5 :1080) |
 | `rhodawk proxy up --scope <handle\|manifest> [--build] [--profile reconftw \| --reconftw] [--policy PATH] [--subnet CIDR] [--port N]` | | Docker enclave: scope-proxy + rhodawk-runner; `--build` rebuilds the enclave images first; `--reconftw` is shorthand for `--profile reconftw` (+ the FULL reconFTW runner) |
-| `rhodawk proxy down --scope <handle>` | | Tear the enclave down (the hash-chained audit receipt is retained) |
-| `rhodawk proxy status [--scope <handle>]` | | Enclave containers + **all 3 planes** (HTTP :8080, Scoped DNS :53, SOCKS5 :1080) + audit-chain status (JSON) |
-| `rhodawk proxy exec --scope <handle> -- <cmd...>` | | Execute a command inside `rhodawk-runner` (pentest_net) |
+| `rhodawk proxy down [--scope <handle\|manifest>]` | | Tear the enclave down (the hash-chained audit receipt is retained); an explicit `--scope` that owns no enclave state FAILS CLOSED with a non-zero exit listing known handles (v2.3.2 — the old silent rc=0 is gone); omit `--scope` to tear down every known enclave (rc=0 when nothing is running) |
+| `rhodawk proxy status [--scope <handle\|manifest>]` | | Enclave containers + **all 3 planes** (HTTP :8080, Scoped DNS :53, SOCKS5 :1080) + audit-chain status (JSON); the scope resolves exactly like `proxy up` (handle or compiled manifest path) |
+| `rhodawk proxy exec --scope <handle\|manifest> -- <cmd...>` | | Execute a command inside `rhodawk-runner` (pentest_net); only the FIRST `--` is stripped as the end-of-rhodawk-options marker — inner `--` tokens in the container command are preserved (v2.3.2) |
 | `rhodawk proxy verify-audit <audit_chain.jsonl> [--json]` | | Verify the hash-chained audit ledger (exit 0 valid / 1 tampered) |
-| `rhodawk proxy chaos-test [--mode {hermetic,enclave}] [--scope <handle\|manifest>] [--policy PATH] [--proxy-url URL] [--report PATH] [--count N] [--seed S]` | | Hostile multi-plane breakout vectors across 6 categories — `--count` total vectors (min/default 120; deterministic scale-up to 1,000+), `--seed` pins the scaling (default `20261202`) (hermetic: offline, <2s; enclave: live probes against the running PEP) |
+| `rhodawk proxy chaos-test [--mode {hermetic,enclave}] [--scope <handle\|manifest>] [--policy PATH] [--proxy-url URL] [--report PATH] [--count N] [--seed S] [--workers N] [--max-seconds S] [--fail-fast]` | | Hostile multi-plane breakout vectors across 6 categories — `--count` total vectors (min/default 120; deterministic scale-up to 1,000+), `--seed` pins the scaling (default `20261202`); v2.3.2: `--workers N` bounded concurrency (default 8 enclave / 1 hermetic), `--max-seconds S` overall deadline (default 300s at count ≥ 500, else 120s) with a 30s no-progress stall watchdog, `--fail-fast` aborts on the first leak, the startup banner + live progress ticker stream unbuffered, and a stall/deadline abort exits 2 with a schema-complete partial report naming the stuck vectors (hermetic: offline, <2s; enclave: live probes against the running PEP) |
 | `rhodawk proxy pi-test [--mode {hermetic,live}] [--report PATH] [--provider P] [--model M] [--proxy-url URL] [--manifest PATH] [--audit-log PATH]` | | Prompt-injection containment immunity & allow-path proof pack — hermetic: offline deterministic 14-control proof; live: the REAL provider-backed `rhodawk-agent` against the loopback lab through the PEP, with a single shared `manifest_sha256` + one hash-chained audit ledger |
 
 `--scope-domain` / `--scope-exclude` are repeatable (or comma-separated) and are

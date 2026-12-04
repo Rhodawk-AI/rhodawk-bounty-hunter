@@ -3,6 +3,108 @@
 All notable changes to RhodawkAI Bounty Hunter are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [2.3.2] — 2026-12-04
+
+Highlights: **the enclave earns its keep and proves it live.** A 17-bug
+end-to-end hardening pass (PR #33, from a live-VPS E2E run + dual-agent RCA)
+fixes the reconFTW enclave path, non-H1 scope-compile, native recon hygiene,
+and the validate/CLI/brain polish; PR #34 then makes the 1000-vector
+zero-leakage verification OBSERVABLE — parallel workers, unbuffered live
+progress, a stall watchdog, and fresh per-run audit ledgers — and removes the
+last raw tracebacks from the enclave CLI. Docs, version constants and the CLI
+reference are synced to `2.3.2`.
+
+### Added
+
+- **Pattern-mode scope manifests without a platform** (`rhodawk/tools/scope_compiler.py`
+  `compile_from_patterns`, `rhodawk/engine.py` `cmd_scope_compile`,
+  fix 10): `rhodawk scope-compile --domain 'target.com,*.target.com'
+  [--exclude …] [--handle H]` seals a valid hash-chained `cli_flags`
+  manifest for self-owned/private targets — previously `--sandbox` REQUIRED
+  a compiled manifest with no route to compile one without a
+  H1/Bugcrowd/Intigriti/YesWeHack program. `--sandbox` now auto-seals the
+  same manifest from `--scope-domain`/`--scope-exclude` (tampered explicit
+  manifests still fail closed, never widened).
+- **Parallel, observable chaos harness** (`rhodawk/proxy/chaos_egress_test.py`,
+  PR #34): `--workers N` (default 8 enclave / 1 hermetic, clamped ≥ 1) runs
+  the deterministic `--seed` vector table through a ThreadPoolExecutor with
+  thread-safe tallying and sequential positive controls; flushed live
+  progress ticker (startup banner + `[*] progress: …/1000 blocked= leaked=
+  elapsed= eta=` every 50 completions or 5 s) with immediate `[-] LEAK:`
+  lines; `--max-seconds` overall deadline (default 300 s at `--count >= 500`,
+  else 120 s) and a 30 s no-progress stall watchdog that cancel cleanly,
+  name the in-flight vectors and exit 2 with a schema-complete partial
+  report; `--fail-fast` aborts on the first leak. `rhodawk proxy chaos-test`
+  forwards all three flags.
+- **Bounded enclave probe timeouts**: every raw/direct-escape TCP/UDP/DNS/
+  SOCKS5/HTTP probe is now bounded at ≤ 2.0 s (curl `--max-time 2`, node
+  `AbortSignal` 2000 ms) so blackholed `pentest_net` packets fail fast
+  instead of hanging on OS defaults (PR #34).
+
+### Fixed
+
+- **Enclave / reconFTW (PR #33, bugs 1–3)**: sandboxed `--engine reconftw
+  --mode p` no longer loops forever on the `github.com`/`www.google.com`
+  preflight (image digest-pinned + build-time offline neutralization,
+  PROXYCHAINS/DNS_RESOLVER baked into the locked cfg, Plane-2 resolvers
+  pre-baked); SIGTERM/SIGINT mid-run always tears the enclave down
+  (`finally: down()`, `up()` aborts when the PEP never turns healthy);
+  `proxy status/exec/down` resolve `<handle|manifest path>` exactly like
+  `up`, `down` on an unknown scope FAILS CLOSED with exit 2 (was a silent
+  `[+] enclave down` rc=0 with containers running), and `proxy exec` no
+  longer mangles container commands containing `--`.
+- **Runtime hygiene (PR #33, bugs 4–7)**: no more orphaned `mitmdump`
+  processes (PEP runs in its own session with guaranteed group teardown);
+  `_run_shell` can no longer hang silently past its timeout (wall-clock
+  deadline + process-tree kill); `doctor` no longer stalls ~120 s on a
+  bounded LLM probe; three unstubbed/flaky tests fixed.
+- **Scope & recon (PR #33, bugs 8–12)**: Bugcrowd/Intigriti/YesWeHack
+  `scope-compile` works again (each platform fetches its OWN
+  `bounty-targets-data` dataset — the H1 handle-matcher was forwarded as the
+  entry fetcher); path/port-constrained pattern warnings print once with
+  fail-closed semantics unchanged; native Phase 1.5 skips IP/CIDR targets and
+  DEGRADED capabilities never publish unverified output; port scope is
+  pinned end-to-end (`hunt http://127.0.0.1:18080` no longer bleeds to `:80`).
+- **CLI / brain (PR #33, bugs 13–17)**: NVIDIA NIM reasoning models get a
+  ≥ 4096-token budget, a tolerant verdict parser and a single 2× retry on
+  truncation (no more `DECISION: UNKNOWN` from cut reasoning, no duplicate
+  stdout); `validate` fails closed (exit 1) on an unparseable UNKNOWN even
+  when a provider is online; `setup --provider P --model M` no longer runs
+  the interactive vault wizard on a TTY; `telemetry --json` emits clean
+  banner-free JSON pipeable to `jq` and standalone validate/triage/chat/chain
+  spend is metered; doctor/providers credential unification + uninstall
+  usage drift + byte-odd artifact crash + Py3.12 `utcnow` warnings fixed.
+- **Zero-leakage verification ops (PR #34)**: `verify_zero_leakage.sh` exec
+  runs UNBUFFERED (`-e PYTHONUNBUFFERED=1` + `python3 -u`) and forwards
+  `--workers`; any pre-existing `audit_chain.jsonl` is ROTATED to
+  `<workdir>/prev_audit_chain.jsonl` before the enclave boots so every
+  receipt starts at entry 0 (re-runs no longer double-count entries or
+  inherit a corrupted tail); the cleanup trap is idempotent across
+  `EXIT`/`INT`/`TERM` — Ctrl+C stops tcpdump, runs `docker compose down
+  --remove-orphans`, prints `[!] Aborted cleanly — enclave containers and
+  tcpdump stopped` and exits 130 (INT) / 143 (TERM).
+- **Enclave CLI errors (PR #34)**: `rhodawk proxy status --scope "../../etc"`
+  (and all four proxy handlers) print ONE clean `[-] ENCLAVE ERROR: <exc>`
+  line with a non-zero exit — zero raw Python tracebacks.
+
+### Changed
+
+- **Version `2.3.1` → `2.3.2`** across `pyproject.toml`, `rhodawk/__init__.py`,
+  `npm/package.json` and `.claude-plugin/plugin.json` (receipt version is
+  read from `pyproject.toml` at runtime and follows automatically).
+- **README synced to merged `main`**: platform coverage now documents the
+  keyless `bounty-targets-data` route for Bugcrowd/Intigriti/YesWeHack
+  (exact handle match) and pattern-mode manifests without a platform;
+  Workflow 2b shows `--scope-domain` working directly with
+  `--sandbox --engine reconftw`; Workflow 3 documents `--workers`/
+  `--max-seconds`/`--fail-fast`, the live unbuffered progress stream and the
+  fresh per-run audit ledger; the CLI reference covers `scope-compile`
+  pattern mode, `proxy down/status/exec` manifest-path scopes (incl.
+  fail-closed `down` and `exec` `--` preservation), the full `chaos-test`
+  flag set and banner-free `telemetry --json`.
+- `proxy down`/`status`/`exec` `--scope` help text now reads "Program handle
+  or compiled manifest path" to match runtime behavior.
+
 ## [2.3.1] — 2026-12-02
 
 Highlights: **the containment proof scales.** The 120-vector chaos harness
