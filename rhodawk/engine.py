@@ -3388,17 +3388,19 @@ def main():
     p_proxy_down = proxy_sub.add_parser(
         "down", help="Tear the enclave down (audit receipt is retained)")
     p_proxy_down.add_argument("--scope", default="",
-                              help="Program handle (default: all known)")
+                              help="Program handle or compiled manifest path "
+                                   "(default: all known)")
 
     p_proxy_status = proxy_sub.add_parser(
         "status", help="Show enclave containers + audit-chain status (JSON)")
     p_proxy_status.add_argument("--scope", default="",
-                                help="Program handle (default: all known)")
+                                help="Program handle or compiled manifest "
+                                     "path (default: all known)")
 
     p_proxy_exec = proxy_sub.add_parser(
         "exec", help="Execute a command inside rhodawk-runner (pentest_net)")
     p_proxy_exec.add_argument("--scope", required=True,
-                              help="Program handle of a running enclave")
+                              help="Program handle or compiled manifest path")
     p_proxy_exec.add_argument("cmd", nargs=argparse.REMAINDER,
                               help="Command to run — rhodawk proxy exec "
                                    "--scope HANDLE -- <cmd...>")
