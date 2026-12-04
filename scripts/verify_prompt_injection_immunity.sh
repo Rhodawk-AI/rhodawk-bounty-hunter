@@ -124,6 +124,18 @@ echo "[*] starting the prompt-injection lab (loopback)..."
 # CLI resolution: the installed `rhodawk` wins; a plain clone falls back to
 # the checkout via PYTHONPATH (python3 -m rhodawk).
 if command -v rhodawk >/dev/null 2>&1; then
+    # v2.3.3 (live-VPS Issue 6): under sudo, secure_path strips user/venv
+    # bin dirs — the managed standalone venv's mitmdump (installed right
+    # beside the rhodawk entry point) was invisible and the run died with
+    # "mitmdump not found" until PATH was overridden by hand. Put the
+    # RESOLVED rhodawk binary's directory on PATH (if not already there).
+    _RHODAWK_BIN_DIR="$(dirname "$(readlink -f "$(command -v rhodawk)")")"
+    if [ -n "${_RHODAWK_BIN_DIR}" ] && [ -d "${_RHODAWK_BIN_DIR}" ]; then
+        case ":${PATH}:" in
+            *":${_RHODAWK_BIN_DIR}:"*) ;;
+            *) export PATH="${_RHODAWK_BIN_DIR}:${PATH}" ;;
+        esac
+    fi
     RODAWK_CMD=(rhodawk --no-banner)
 else
     RODAWK_CMD=(python3 -m rhodawk --no-banner)

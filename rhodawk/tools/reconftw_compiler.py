@@ -126,6 +126,20 @@ ACTIVE_EXPLOIT_MODULES = ("VULNS_GENERAL", "SQLI", "XSS", "SSRF_CHECKS",
 _RATE_KEYS = ("HTTPX_RATELIMIT", "FFUF_RATE", "NUCLEI_RATELIMIT",
               "KATANA_RATELIMIT")
 
+# v2.3.3 (live-VPS Issue 3): upstream reconftw.cfg ships SUBBRUTE=true (and
+# SUBPERMUTE/SUBREGEXPERMUTE=true) with DNSX_THREADS=100 / DNSX_RATE_LIMIT=500
+# and a 6h DNS_BRUTE_TIMEOUT. Against the enclave's SINGLE Plane-2 DNS
+# forwarder that is an unbounded multi-hour hammer (live: `timeout -k 10s 6h
+# dnsx ... -t 100 -rl 500` spun at 5% CPU with ZERO audit-chain DNS queries
+# while the run hung forever at `RUN sub_brute`). Heavy DNS bruteforce /
+# permutation loops are therefore OFF by default and strictly capped when
+# explicitly opted in via RHODAWK_RECONFTW_ENABLE_SUBBRUTE=1.
+SUBBRUTE_ENV = "RHODAWK_RECONFTW_ENABLE_SUBBRUTE"
+SUBBRUTE_DEFAULT_THREADS = 10          # upstream default is 100
+SUBBRUTE_MAX_RATE_LIMIT = 50           # and 500 QPS — far past a local PEP
+SUBBRUTE_TIMEOUT = "10m"               # upstream default is 6h
+DNS_RESOLVE_TIMEOUT = "20m"            # upstream default is 4h
+
 
 class ReconftwCompilerError(RuntimeError):
     """Fail-closed compiler refusal (manifest/target/policy). The ``code``
@@ -152,6 +166,9 @@ class ReconftwBundle:
     disabled_modules: tuple = ()
     manifest_sha256: str = ""
     max_rps: float = 5.0
+    # v2.3.3 (live-VPS Issue 3): heavy DNS bruteforce state — False unless
+    # RHODAWK_RECONFTW_ENABLE_SUBBRUTE=1 was set at compile time.
+    subbrute_enabled: bool = False
     # v2.3.2 fix (live-VPS): reconftw.sh validates -i/-x with a MIME/text
     # check (`file`) that FAILS on 0-byte files ("inode/x-empty") BEFORE
     # Phase 0. A manifest with exclude_patterns=[] produced a 0-byte
@@ -182,17 +199,32 @@ class ReconftwBundle:
         underlying pattern list is non-empty — upstream validates them with
         a MIME/text check that fails on 0-byte files, so an empty
         ``manifest.exclude_patterns`` crashed the run before Phase 0. The
-        files themselves always stay on disk."""
+        files themselves always stay on disk.
+
+        v2.3.3 fix (live-VPS Issue 4): ``-o`` is NEVER passed. Upstream
+        modules/modes.sh calls core.sh output() (``cp -r`` + ``rm -rf`` of
+        the /reconftw/Recon/<domain> workspace) BEFORE build_hotlist,
+        the RESULTS summary, write_perf_summary (.log/) and
+        generate_consolidated_report (report/) run — so passing ``-o`` deleted
+        the workspace out from under those writers ("mkdir: cannot create
+        directory '.tmp'", "hotlist.txt: No such file or directory",
+        ".log/perf_summary.json: No such file or directory",
+        "[FAIL] Failed to create directories: report") and the RESULTS
+        summary read the already-deleted tree (Subdomains: 0 / Web hosts: 0
+        → EMPTY_SURFACE). Without ``-o`` reconftw.sh keeps its default
+        workspace intact for the WHOLE run; the enclave entrypoint shim
+        syncs that workspace into the bind-mounted bundle output dir after
+        reconftw.sh exits (RHODAWK_RECONFTW_OUTPUT_DIR, set by
+        EnclaveOrchestrator.run_reconftw). ``out_dir`` is still accepted for
+        backwards compatibility and only informs the shim via the caller."""
         base = str(base_dir).rstrip("/") if base_dir is not None \
             else str(self.run_dir)
-        out = out_dir or (self.run_dir / "out")
         argv = ["-d", self.target, f"-{self.mode}",
                 "-f", f"{base}/rhodawk_reconftw.cfg"]
         if self.pass_in_scope_file:
             argv += ["-i", f"{base}/in_scope.txt"]
         if self.pass_out_of_scope_file:
             argv += ["-x", f"{base}/out_of_scope.txt"]
-        argv += ["-o", str(out)]
         return argv
 
 
@@ -273,6 +305,24 @@ def _render_cfg(bundle_meta: dict) -> str:
         "# ── pinned resolvers: Plane 2 Scoped DNS ONLY ──",
         f"resolvers={_quote(bundle_meta['resolvers_path'])}",
         f"resolvers_trusted={_quote(bundle_meta['resolvers_trusted_path'])}",
+        "",
+        "# ── heavy DNS bruteforce: OFF by default (v2.3.3 live-VPS Issue 3) "
+        "──",
+        "# The ONLY resolver is the single Plane-2 forwarder — upstream's",
+        "# SUBBRUTE=true + DNSX_THREADS=100 + DNSX_RATE_LIMIT=500 + a 6h",
+        "# DNS_BRUTE_TIMEOUT hammered it with the full upstream wordlist and",
+        "# stalled every -r/-z run at `RUN sub_brute` for hours. Opt in with",
+        f"# {SUBBRUTE_ENV}=1 (caps below stay in force).",
+        f"SUBBRUTE={'true' if bundle_meta['subbrute_enabled'] else 'false'}",
+        "SUBPERMUTE=false",
+        "SUBREGEXPERMUTE=false",
+        "",
+        "# ── dnsx concurrency/timeouts capped for the single Plane-2 "
+        "forwarder ──",
+        f"DNSX_THREADS={bundle_meta['dnsx_threads']}",
+        f"DNSX_RATE_LIMIT={bundle_meta['dnsx_rate_limit']}",
+        f"DNS_BRUTE_TIMEOUT={bundle_meta['dns_brute_timeout']}",
+        f"DNS_RESOLVE_TIMEOUT={bundle_meta['dns_resolve_timeout']}",
         "",
         "# ── rate limits capped to manifest.max_rps ──",
     ]
@@ -467,6 +517,11 @@ def compile_bundle(manifest_path, target: str,
 
     max_rps = float(manifest.max_rps or 5.0)
     rate_cap = max(1, int(math.floor(max_rps))) if max_rps > 0 else 1
+    # v2.3.3 (Issue 3): subbrute opt-in + conservative caps for the single
+    # Plane-2 forwarder (env flag ONLY — never a CLI default).
+    subbrute_enabled = os.environ.get(SUBBRUTE_ENV, "").strip().lower() \
+        in ("1", "true", "yes", "on")
+    dnsx_rate_limit = min(rate_cap, SUBBRUTE_MAX_RATE_LIMIT)
     headers = "; ".join(f"{k}: {v}" for k, v in
                         (manifest.mandatory_headers or {}).items())
     # Bundle-internal cfg references must resolve WHERE THE CFG IS READ.
@@ -491,6 +546,11 @@ def compile_bundle(manifest_path, target: str,
         "mandatory_headers": headers,
         "disabled_modules": _disabled_modules(manifest.excluded_classes,
                                               mode),
+        "subbrute_enabled": subbrute_enabled,
+        "dnsx_threads": SUBBRUTE_DEFAULT_THREADS,
+        "dnsx_rate_limit": dnsx_rate_limit,
+        "dns_brute_timeout": SUBBRUTE_TIMEOUT,
+        "dns_resolve_timeout": DNS_RESOLVE_TIMEOUT,
     }
     files["rhodawk_reconftw.cfg"] = _write(
         "rhodawk_reconftw.cfg", _render_cfg(bundle_meta))
@@ -501,6 +561,7 @@ def compile_bundle(manifest_path, target: str,
         socks_port=socks_port, mode=mode,
         disabled_modules=bundle_meta["disabled_modules"],
         manifest_sha256=manifest.manifest_sha256, max_rps=max_rps,
+        subbrute_enabled=subbrute_enabled,
         pass_in_scope_file=bool(manifest.allow_patterns),
         pass_out_of_scope_file=bool(manifest.exclude_patterns))
     bundle.env = build_reconftw_env(bundle)
@@ -595,6 +656,15 @@ def main(argv=None) -> int:
         if bundle.disabled_modules:
             print(f"    modules disabled: "
                   f"{', '.join(bundle.disabled_modules)}")
+        # v2.3.3 (Issue 3): always surface the heavy-DNS-bruteforce state so
+        # operator behavior is 100% transparent.
+        print(f"    dns bruteforce (subbrute): "
+              f"{'ENABLED (capped: threads=%d, rate=%d, timeout=%s)'
+                 % (SUBBRUTE_DEFAULT_THREADS, min(int(bundle.max_rps or 1),
+                                                  SUBBRUTE_MAX_RATE_LIMIT),
+                    SUBBRUTE_TIMEOUT)
+                 if bundle.subbrute_enabled
+                 else 'disabled (set %s=1 to opt in)' % SUBBRUTE_ENV}")
     return 0
 
 

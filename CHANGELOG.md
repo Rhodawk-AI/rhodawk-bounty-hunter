@@ -3,6 +3,89 @@
 All notable changes to RhodawkAI Bounty Hunter are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [2.3.3] — 2026-12-04
+
+Highlights: **eight live-verified VPS end-to-end defects fixed** (second
+live-E2E hotfix pass on top of v2.3.2). Zero security regressions: the
+`CompiledScopeManifest` / `ScopeChecker` / `safe_http.py` / 3-plane PEP
+gates are untouched; `tests/check_wheel_clean.py` stays CLEAN and the
+core wheel keeps zero mandatory proxy deps.
+
+### Fixed
+
+- **`rhodawk-agent --sandbox` credential leak via `repr(EnclaveSession)`**
+  (CRITICAL): `EnclaveSession.env` is now `repr=False` AND hold an
+  allowlist-based, secret-scrubbed compose environment
+  (`_clean_compose_env()` — POSIX basics + `DOCKER_*`/`COMPOSE_*`/`XDG_*`/
+  `RHODAWK_*` + proxy transport vars, then
+  `credentials.redact_env_for_scanners()` denylist). The agent startup
+  banner prints the handle + plane endpoints (`http=/dns=/socks5=`), never
+  the session object.
+- **`rhodawk-agent --sandbox` `[Errno 36] File name too long` on every tool
+  call + orphaned enclave containers** (HIGH): `main()` now keeps the typed
+  `EnclaveSession` and its `str` handle apart (`enclave_handle =
+  enclave_session.handle`); every `EnclaveOrchestrator` method accepting a
+  handle (`exec_in_runner`, `status`, `down`, `runner_home`,
+  `sync_runner_outputs`) coerces via `_coerce_handle()` so an
+  `EnclaveSession` can never be str()-ed into a filename; SIGTERM joins
+  SIGINT in raising KeyboardInterrupt around `run_agent_hunt`; the
+  `finally` block always tears the enclave down and verifies
+  `audit_chain.jsonl` before returning.
+- **Enclave reconFTW `-r`/`-z` hung forever at `RUN sub_brute`** (HIGH):
+  the compiled `rhodawk_reconftw.cfg` now sets `SUBBRUTE=false`,
+  `SUBPERMUTE=false`, `SUBREGEXPERMUTE=false` by default (upstream shipped
+  `SUBBRUTE=true` with `DNSX_THREADS=100`, `DNSX_RATE_LIMIT=500` and a 6h
+  `DNS_BRUTE_TIMEOUT` against the single Plane-2 forwarder), caps
+  `DNSX_THREADS=10`, `DNSX_RATE_LIMIT<=max_rps`, `DNS_BRUTE_TIMEOUT=10m`,
+  `DNS_RESOLVE_TIMEOUT=20m` always, and re-enables a capped subbrute only
+  via `RHODAWK_RECONFTW_ENABLE_SUBBRUTE=1`. The `[sandbox] reconftw bundle
+  locked` line and the compiler output state the dns-subbrute decision.
+- **Enclave reconFTW `-p`/`-w` EMPTY_SURFACE (`mkdir .tmp`, `hotlist.txt`,
+  `.log/perf_summary.json`, `report/` failures + `Subdomains: 0`)** (HIGH):
+  root cause was upstream `modules/modes.sh` calling core.sh `output()`
+  (which `cp -r`'s and `rm -rf`'s the `/reconftw/Recon/<domain>` workspace)
+  BEFORE `build_hotlist`, the RESULTS summary, `write_perf_summary` and
+  `generate_consolidated_report` — triggered by our `-o` argv. The locked
+  argv no longer passes `-o`; the workspace stays intact for the whole run
+  and `entrypoint-reconftw.sh` syncs it into the bind-mounted bundle output
+  dir after reconftw exits (`RHODAWK_RECONFTW_OUTPUT_DIR`);
+  `Dockerfile.reconftw` pre-creates a UID-10002-writable `Recon/` workspace
+  dir; `recon_fusion` now also ingests `webs/webs_all.txt` (v4.1 probe
+  layout). `SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE`/`CURL_CA_BUNDLE` +
+  `HTTP(S)_PROXY` are asserted for the reconftw service (compose +
+  entrypoint) by regression tests.
+- **`rhodawk scope-compile --domain A --domain B` silently dropped A**
+  (MEDIUM): `--domain/--patterns` and `--exclude` are now repeatable
+  (`action="append"`) AND comma-separated in both `rhodawk/engine.py` and
+  `rhodawk/tools/scope_compiler.py`, flattened through the new
+  `scope_compiler.flatten_cli_patterns()` (strip, drop empties, dedupe,
+  order-preserving).
+- **`rhodawk proxy start` / `verify_prompt_injection_immunity.sh` failed
+  with `mitmdump not found` under managed-venv installs** (MEDIUM):
+  `addon.resolve_mitmdump()` now checks `sys.executable`'s raw bin dir,
+  then the resolved bin dir, then `$PATH`; `supervisor.find_mitmdump()` is
+  the shared helper (supervisor + engine `proxy start` fail fast with one
+  actionable line); the PI-immunity script prepends the resolved `rhodawk`
+  bin dir to `PATH` so `sudo bash scripts/verify_prompt_injection_immunity.sh`
+  works out of the box.
+- **`CAP_DNS_PERMUT` failed with `SKIPPED_SILENT: _is_behind_nat: command
+  not found`** (LOW): delegated reconFTW runs now spawn through a generated
+  prelude wrapper (`rtw_delegate.sh`) that defines a guarded
+  `_is_behind_nat() { return 1; }` fallback before exec'ing the real
+  command, and the override cfg pins `DNS_RESOLVER=dnsx` (auto mode was the
+  caller).
+- **`install_tools.sh` failed Python deps on Ubuntu 24.04 / Debian 12+
+  (PEP 668)** (LOW): when the managed standalone venv
+  (`$RHODAWK_HOME/venv/bin/python`) exists and is healthy, dependencies
+  install into it (`uv pip install --python "$VENV_PY"`); `--system` stays
+  only the no-venv fallback.
+
+### Changed
+
+- `reconftw_bundle.reconftw_argv()` no longer emits `-o` (Issue 4 — the
+  output dir travels via `RHODAWK_RECONFTW_OUTPUT_DIR` to the enclave shim,
+  which syncs the intact workspace post-run).
+
 ## [2.3.2] — 2026-12-04
 
 Highlights: **the enclave earns its keep and proves it live.** A 17-bug

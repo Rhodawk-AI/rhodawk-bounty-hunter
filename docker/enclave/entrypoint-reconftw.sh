@@ -115,4 +115,56 @@ case "${1:-}" in
         ;;
 esac
 cd "${RTW_HOME}"
-exec bash ./reconftw.sh "$@"
+
+# v2.3.3 (live-VPS Issue 4): reconftw.sh runs WITHOUT `exec` so the shim can
+# sync outputs after it exits. Upstream modes.sh calls core.sh output() when
+# -o is passed — which DELETES the /reconftw/Recon/<domain> workspace before
+# build_hotlist / the RESULTS summary / write_perf_summary (.log/) /
+# generate_consolidated_report (report/) run, leaving "mkdir: cannot create
+# directory '.tmp'", "hotlist.txt: No such file or directory",
+# ".log/perf_summary.json: No such file or directory" and
+# "[FAIL] Failed to create directories: report" plus a 0/0 RESULTS block
+# (EMPTY_SURFACE) even on productive runs. The LOCKED run path (enclave.py)
+# no longer passes -o; reconftw.sh keeps its default workspace intact for the
+# WHOLE run, and the shim copies it into the bind-mounted bundle output dir
+# (RHODAWK_RECONFTW_OUTPUT_DIR) afterwards — the host-side
+# sync_runner_outputs()/recon_fusion path reads from there as before.
+# An explicit `-o` in a MANUAL shim invocation is still forwarded verbatim.
+for _a in "$@"; do
+    if [ "$_a" = "-o" ]; then
+        exec bash ./reconftw.sh "$@"   # legacy manual -o: upstream behavior
+    fi
+done
+
+if [ -n "${RHODAWK_RECONFTW_OUTPUT_DIR:-}" ]; then
+    mkdir -p "${RHODAWK_RECONFTW_OUTPUT_DIR}" 2>/dev/null || true
+fi
+
+set +e
+bash ./reconftw.sh "$@"
+RTW_RC=$?
+set -e
+
+if [ -n "${RHODAWK_RECONFTW_OUTPUT_DIR:-}" ]; then
+    # Default reconFTW workspace: ${RTW_HOME}/Recon/<domain> (domain from -d).
+    RTW_DOMAIN=""
+    _prev=""
+    for _a in "$@"; do
+        if [ "${_prev}" = "-d" ]; then RTW_DOMAIN="${_a}"; break; fi
+        _prev="${_a}"
+    done
+    RTW_WS="${RTW_HOME}/Recon/${RTW_DOMAIN}"
+    if [ -n "${RTW_DOMAIN}" ] && [ -d "${RTW_WS}" ]; then
+        if cp -a "${RTW_WS}/." "${RHODAWK_RECONFTW_OUTPUT_DIR}/" 2>/dev/null; then
+            echo "[reconftw-runner] workspace synced intact: ${RTW_WS} -> " \
+                 "${RHODAWK_RECONFTW_OUTPUT_DIR}" >&2
+        else
+            echo "[reconftw-runner] WARN: workspace sync failed " \
+                 "(${RTW_WS} -> ${RHODAWK_RECONFTW_OUTPUT_DIR})" >&2
+        fi
+    else
+        echo "[reconftw-runner] WARN: default reconFTW workspace not found " \
+             "at ${RTW_WS} — nothing to sync" >&2
+    fi
+fi
+exit "${RTW_RC}"

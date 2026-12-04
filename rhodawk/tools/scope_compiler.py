@@ -1199,6 +1199,30 @@ def compile_and_save(handle_or_url: str, *, output=None,
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
+def flatten_cli_patterns(values) -> list:
+    """v2.3.3 (live-VPS Issue 5): normalize repeatable and/or
+    comma-separated CLI pattern flags into ONE ordered, deduplicated list.
+
+    ``rhodawk scope-compile --domain A --domain B`` used to overwrite A
+    with B (plain argparse dest semantics) — only the LAST flag value
+    survived and scope checks silently failed against the dropped
+    patterns. Accepts ``None`` (flag never given), a single string (legacy
+    comma-separated form) or a list of strings (``action="append"``):
+    splits each item on commas, strips whitespace, ignores empty entries
+    and deduplicates while preserving first-seen order."""
+    if values is None:
+        return []
+    if isinstance(values, str):
+        values = [values]
+    out: list = []
+    for item in values:
+        for piece in str(item).split(","):
+            piece = piece.strip()
+            if piece and piece not in out:
+                out.append(piece)
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="scope_compiler.py",
@@ -1208,11 +1232,14 @@ def main(argv: list[str] | None = None) -> int:
                     "(full program URL auto-detection; authenticated REST "
                     "remains HackerOne-only).",
     )
-    parser.add_argument("handle",
+    # v2.3.3 (fix 5): OPTIONAL like the engine subparser — pattern mode
+    # derives the handle from the first --domain value (or --handle).
+    parser.add_argument("handle", nargs="?", default="",
                         help="program handle or full program URL — the "
                              "platform is auto-detected from the URL for "
                              "HackerOne, Bugcrowd, Intigriti and YesWeHack "
-                             "(a bare handle compiles as HackerOne)")
+                             "(a bare handle compiles as HackerOne); "
+                             "OPTIONAL when --domain/--patterns is used")
     parser.add_argument("--output", default=None,
                         help="primary manifest path "
                              "(default: $RECON_OUT_DIR/scope/compiled_scope.json "
@@ -1227,25 +1254,38 @@ def main(argv: list[str] | None = None) -> int:
     # self-owned target without any platform handle. Mutually exclusive
     # with the platform branch: --domain/--patterns given ⇒ --handle names
     # the authority (default "private").
-    parser.add_argument("--domain", "--patterns", dest="patterns", default=None,
+    # v2.3.3 (fix 5): REPEATABLE — `--domain A --domain B` accumulates all
+    # values (each may also carry comma-separated items); the plain
+    # last-flag-wins overwrite silently dropped earlier patterns.
+    parser.add_argument("--domain", "--patterns", dest="patterns",
+                        action="append", default=None,
                         metavar="PATTERN[,PATTERN...]",
-                        help="comma-separated allow patterns (hosts, "
-                             "*.wildcards, host:port, CIDRs) — compiles a "
-                             "cli_flags manifest for self-owned/private "
-                             "targets without a platform program")
-    parser.add_argument("--exclude", dest="exclude", default=None,
-                        metavar="PATTERN[,PATTERN...]",
-                        help="comma-separated exclude patterns (with "
-                             "--domain/--patterns only)")
+                        help="repeatable and/or comma-separated allow "
+                             "patterns (hosts, *.wildcards, host:port, "
+                             "CIDRs) — compiles a cli_flags manifest for "
+                             "self-owned/private targets without a "
+                             "platform program")
+    parser.add_argument("--exclude", dest="exclude", action="append",
+                        default=None, metavar="PATTERN[,PATTERN...]",
+                        help="repeatable and/or comma-separated exclude "
+                             "patterns (with --domain/--patterns only)")
     parser.add_argument("--handle", dest="handle_override", default=None,
                         help="program handle for pattern-mode manifests "
                              "(default: the first --domain value)")
     args = parser.parse_args(argv)
 
+    # v2.3.3: handle is now optional (pattern mode derives it) — fail with
+    # one actionable line when NEITHER a handle nor patterns were given.
+    if not args.patterns and not (args.handle or "").strip():
+        print("scope compile failed: pass a program handle (or full program "
+              "URL) or use pattern mode: --domain <PATTERN[,PATTERN...]> "
+              "[--exclude ...]", file=sys.stderr)
+        print(json.dumps({"error": "no handle or patterns given"}))
+        return 1
+
     if args.patterns:
-        allow = [p.strip() for p in args.patterns.split(",") if p.strip()]
-        exclude = [p.strip() for p in (args.exclude or "").split(",")
-                   if p.strip()]
+        allow = flatten_cli_patterns(args.patterns)
+        exclude = flatten_cli_patterns(args.exclude)
         handle = (args.handle_override or "").strip() or (allow[0] or "")
         handle = re.sub(r"[^A-Za-z0-9._-]+", "_", handle).strip("._-") \
             or "private"

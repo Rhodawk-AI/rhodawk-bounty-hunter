@@ -3131,6 +3131,32 @@ def _start_sandbox_enclave(scope_value: str, target: str):
         raise _ScopeRefusal(f"could not boot the 3-plane enclave: {exc}") from exc
 
 
+def _verify_sandbox_audit_chain(session) -> None:
+    """v2.3.3 (Issue 2): best-effort audit_chain.jsonl verification AFTER
+    teardown, before the agent returns — a tampered ledger must be visible
+    on the exact run that produced it, never only on a later
+    `rhodawk proxy status`. Never raises (best-effort by contract)."""
+    if session is None:
+        return
+    try:
+        from proxy.audit import verify_audit_chain  # noqa: PLC0415
+    except ImportError:
+        try:
+            from rhodawk.proxy.audit import verify_audit_chain  # noqa: PLC0415
+        except ImportError:
+            return
+    try:
+        res = verify_audit_chain(session.audit_log_path)
+        state = "VALID" if res.valid else "TAMPERED"
+        print(f"[Agent] audit chain {state}: {res.total_entries} entries "
+              f"({session.audit_log_path})", flush=True)
+        if not res.valid:
+            print("[Agent] WARNING — audit chain FAILED verification; treat "
+                  "this run as compromised (fail-closed)", flush=True)
+    except Exception:  # noqa: BLE001 - audit verification is best-effort
+        pass
+
+
 class EnclaveToolRunner:
     """Tool-execution channel for --sandbox: runs network tools INSIDE the
     3-plane enclave via EnclaveOrchestrator.exec_in_runner() (`rhodawk proxy
@@ -3444,9 +3470,21 @@ Token budget:
     if args.sandbox:
         try:
             sandbox_ctx = _start_sandbox_enclave(args.scope, args.target)
-            orch, handle = sandbox_ctx
-            sandbox_runner = EnclaveToolRunner(orch, handle)
-            print(f"{GREEN}[Agent] Sandbox: 3-plane enclave '{handle}' up — "
+            # v2.3.3 (live-VPS Issues 1+2): keep the TYPED session and its
+            # str handle apart. Interpolating the EnclaveSession object used
+            # to repr() the compose env (host LLM/platform API keys) into the
+            # startup banner, and passing the object where a handle string
+            # was expected crashed every tool call with
+            # [Errno 36] File name too long and skipped teardown
+            # (orphaned containers).
+            orch, enclave_session = sandbox_ctx
+            enclave_handle = enclave_session.handle
+            sandbox_runner = EnclaveToolRunner(orch, enclave_handle)
+            print(f"{GREEN}[Agent] Sandbox: 3-plane enclave "
+                  f"'{enclave_handle}' up "
+                  f"(http={enclave_session.proxy_url()} "
+                  f"dns={enclave_session.dns_addr()} "
+                  f"socks5={enclave_session.socks_url()}) — "
                   f"LLM keys stay host-side, scanners run enclave-side.{NC}",
                   flush=True)
         except _ScopeRefusal as exc:
@@ -3462,6 +3500,23 @@ Token budget:
             telemetry_ledger = TokenLedger(_target_fs_slug(args.target))
         except Exception:  # noqa: BLE001 - telemetry is best-effort
             telemetry_ledger = None
+
+    # v2.3.3 (Issue 2): when --sandbox is active, SIGTERM joins SIGINT in
+    # raising KeyboardInterrupt so the finally block below ALWAYS tears the
+    # enclave down (a plain `kill` used to bypass the teardown path and
+    # orphan both enclave containers). Handlers are restored afterwards.
+    _prev_agent_handlers = None
+    if sandbox_ctx is not None:
+        try:
+            from proxy.enclave import _install_graceful_signal_handlers  # noqa: PLC0415
+            _prev_agent_handlers = _install_graceful_signal_handlers()
+        except ImportError:
+            try:
+                from rhodawk.proxy.enclave import \
+                    _install_graceful_signal_handlers  # noqa: PLC0415
+                _prev_agent_handlers = _install_graceful_signal_handlers()
+            except ImportError:
+                _prev_agent_handlers = None
 
     try:
         result = run_agent_hunt(
@@ -3500,13 +3555,27 @@ Token budget:
               f"(see `rhodawk-agent --help` for scope/backend options).{NC}")
         sys.exit(1)
     finally:
-        # --sandbox clean teardown on exit AND on SIGINT (KeyboardInterrupt
-        # propagates through the call above); audit_chain.jsonl is preserved.
+        # --sandbox clean teardown on exit, max-steps, budget halt (exit 4),
+        # unhandled exception AND on SIGINT/SIGTERM (both raise
+        # KeyboardInterrupt through the call above). v2.3.3 (Issue 2): the
+        # teardown receives the TYPED EnclaveSession (down() coerces it) and
+        # the audit_chain.jsonl is verified before the process returns.
+        if _prev_agent_handlers is not None:
+            try:
+                from proxy.enclave import _restore_signal_handlers  # noqa: PLC0415
+            except ImportError:
+                from rhodawk.proxy.enclave import \
+                    _restore_signal_handlers  # noqa: PLC0415
+            try:
+                _restore_signal_handlers(_prev_agent_handlers)
+            except Exception:  # noqa: BLE001 - restore is best-effort
+                pass
         if sandbox_ctx is not None:
             try:
                 sandbox_ctx[0].down(sandbox_ctx[1])
             except Exception:  # noqa: BLE001
                 pass
+            _verify_sandbox_audit_chain(sandbox_ctx[1])
 
     if result.get("status") == "budget_halted":
         # v2.3.0 Component 3: clean budget halt — exit 4, checkpoint already

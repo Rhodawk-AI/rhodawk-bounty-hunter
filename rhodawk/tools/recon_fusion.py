@@ -1024,7 +1024,12 @@ _RTW_FILE_MAP: Dict[str, Tuple[str, ...]] = {
     "waf": ("hosts/waf_checking.txt",),
     "vhosts": ("hosts/vhosts.txt",),
     "favirecon": ("hosts/favirecon*.txt",),
-    "webs": ("webs/webs.txt", "webs/webs_uncommon_ports.txt"),
+    # v2.3.3 (live-VPS Issue 4): reconFTW v4.1's webprobe_full also writes
+    # webs/webs_all.txt (the merged probe set incl. uncommon ports). It was
+    # missing here, so -w runs probed fine upstream but fused
+    # hosts=0/urls=0 → a false EMPTY_SURFACE on live targets.
+    "webs": ("webs/webs.txt", "webs/webs_all.txt",
+             "webs/webs_uncommon_ports.txt"),
     "urls": ("webs/url_extract.txt",),
     "js_livelinks": ("webs/js_livelinks.txt",),
     "js_endpoints": ("webs/js_endpoints.txt",),
