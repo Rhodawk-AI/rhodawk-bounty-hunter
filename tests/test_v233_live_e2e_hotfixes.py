@@ -964,3 +964,156 @@ class TestV233VersionParity:
                        "install_tools.sh"):
             assert marker in changelog, marker
 
+
+# ── v2.3.3 follow-up: PD Go tools wired to the Plane 1 HTTP PEP ──────────────
+
+class TestPDProxyConfigs:
+    """The last enclave runtime gap: Go tools ignore proxychains4 and the
+    pinned httpx/katana/subfinder/urlfinder/nuclei builds ignore
+    HTTP_PROXY/HTTPS_PROXY for direct probes — inside air-gapped pentest_net
+    webprobe_full produced ZERO plane:"http" audit entries (Web hosts: 0 →
+    EMPTY_SURFACE). The shim now writes each tool's default config
+    ($HOME/.config/<tool>/config.yaml) with the Plane 1 PEP URL."""
+
+    @staticmethod
+    def _mock_shim_env(tmp_path):
+        home = tmp_path / "home"
+        rtw = tmp_path / "rtw"
+        ca = tmp_path / "ca"
+        for d in (home, rtw, ca):
+            d.mkdir()
+        (ca / "mitmproxy-ca-cert.pem").write_text("dummy cert")
+        script = rtw / "reconftw.sh"
+        script.write_text("#!/bin/bash\nexit 0\n")
+        script.chmod(0o755)
+        return home, rtw, ca
+
+    @staticmethod
+    def _run_shim(tmp_path, home, rtw, ca, argv):
+        return subprocess.run(
+            ["bash", str(REPO_ENCLAVE_DIR / "entrypoint-reconftw.sh"), *argv],
+            capture_output=True, text=True, timeout=60,
+            env={
+                "HOME": str(home),
+                "RHODAWK_RECONFTW_HOME": str(rtw),
+                "RHODAWK_PROXY_CA_PUB_DIR": str(ca),
+                "RHODAWK_PROXY_IP": "10.208.0.2",
+                "RHODAWK_PROXY_PORT": "8080",
+                "PATH": os.environ["PATH"],
+            })
+
+    def test_shim_writes_pd_proxy_configs(self, tmp_path):
+        home, rtw, ca = self._mock_shim_env(tmp_path)
+        proc = self._run_shim(tmp_path, home, rtw, ca,
+                              ["-d", "app.rtwtest.example", "-r",
+                               "-f", str(rtw / "bundle.cfg")])
+        assert proc.returncode == 0, proc.stderr
+        url = "http://10.208.0.2:8080"
+        # exact keys per verified goflags flag types: scalar `proxy:` for the
+        # StringVar flags, YAML LIST for nuclei's StringSlice.
+        expected = {
+            "httpx": f'proxy: "{url}"\n',
+            "katana": f'proxy: "{url}"\n',
+            "subfinder": f'proxy: "{url}"\n',
+            "nuclei": f'proxy:\n  - "{url}"\n',
+            "urlfinder": f'proxy: "{url}"\n',
+        }
+        for tool, content in expected.items():
+            cfg = home / ".config" / tool / "config.yaml"
+            assert cfg.is_file(), tool
+            assert cfg.read_text() == content, tool
+            assert url in cfg.read_text(), tool
+            assert (cfg.stat().st_mode & 0o777) == 0o600, tool
+        # one concise stderr confirmation line
+        lock_lines = [ln for ln in proc.stderr.splitlines()
+                      if "ProjectDiscovery proxy configs locked" in ln]
+        assert len(lock_lines) == 1, proc.stderr
+
+    def test_shim_idle_mode_unbroken(self, tmp_path):
+        """`entrypoint-reconftw.sh sleep 0.1` still execs sleep verbatim
+        (never reconftw.sh) — configs are written first, rc stays 0."""
+        home, rtw, ca = self._mock_shim_env(tmp_path)
+        proc = self._run_shim(tmp_path, home, rtw, ca, ["sleep", "0.1"])
+        assert proc.returncode == 0, proc.stderr
+        assert (home / ".config" / "httpx" / "config.yaml").is_file()
+        assert "ProjectDiscovery proxy configs locked" in proc.stderr
+        # and the empty-arg idle branch never runs reconftw.sh
+        source = (REPO_ENCLAVE_DIR / "entrypoint-reconftw.sh").read_text(
+            encoding="utf-8")
+        assert 'exec "$@"' in source and "exec sleep infinity" in source
+
+    def test_shim_links_nuclei_templates(self, tmp_path):
+        """The live '[FTL] Could not run nuclei: no templates provided for
+        scan' — reconftw passes -t "$HOME/nuclei-templates" explicitly, so
+        the shim repairs the link from any populated candidate."""
+        home, rtw, ca = self._mock_shim_env(tmp_path)
+        tpl = rtw / "nuclei-templates"
+        tpl.mkdir()
+        (tpl / "http-cves.yaml").write_text("id: template\n")
+        proc = self._run_shim(tmp_path, home, rtw, ca,
+                              ["-d", "app.rtwtest.example", "-r",
+                               "-f", str(rtw / "bundle.cfg")])
+        assert proc.returncode == 0, proc.stderr
+        link = home / "nuclei-templates"
+        assert link.is_symlink() and link.resolve() == tpl.resolve()
+        assert "nuclei templates linked" in proc.stderr
+
+    def test_compiler_sets_favirecon_proxy_and_templates_path(
+            self, tmp_path, monkeypatch):
+        monkeypatch.delenv(SUBBRUTE_ENV, raising=False)
+        manifest = _save_manifest(tmp_path)
+        bundle = compile_bundle(manifest, "app.rtwtest.example",
+                                proxy_ip="10.208.0.2", home=tmp_path)
+        cfg = bundle.files["rhodawk_reconftw.cfg"].read_text()
+        # favirecon_tech routes through Plane 1 (parameterized PEP URL)
+        assert "FAVIRECON_PROXY='http://10.208.0.2:8080'" in cfg
+        # nuclei's explicit -t path pinned to the in-container default
+        assert 'NUCLEI_TEMPLATES_PATH="$HOME/nuclei-templates"' in cfg
+
+    def test_fusion_ingests_webprobe_tree_status_ok(self, tmp_path):
+        """Realistic reconFTW v4.1 webprobe output tree → ingest_reconftw_dir
+        produces live HTTP hosts (status/title/tech) + urls, and the truth is
+        status OK (no EMPTY_SURFACE)."""
+        out = tmp_path / "out"
+        for d in ("subdomains", "webs"):
+            (out / d).mkdir(parents=True)
+        (out / "subdomains" / "subdomains.txt").write_text(
+            "rhodawkai.com\nwww.rhodawkai.com\n")
+        # webs/webs_all.txt — the merged probe target list (plain URLs)
+        (out / "webs" / "webs_all.txt").write_text(
+            "https://rhodawkai.com\nhttps://www.rhodawkai.com\n")
+        # webs/webs.txt — bracket-form probed lines
+        (out / "webs" / "webs.txt").write_text(
+            "https://rhodawkai.com [200] [Home] [Nginx] [1234]\n")
+        # webs/web_full_info.txt — httpx -json lines (incl. a failed probe)
+        (out / "webs" / "web_full_info.txt").write_text(
+            '{"url": "https://rhodawkai.com", "status_code": 200, '
+            '"title": "Home", "webserver": "Nginx", '
+            '"tech": ["Bootstrap"], "content_length": 1234, '
+            '"failed": false}\n'
+            '{"url": "https://dead.rhodawkai.com", "failed": true}\n'
+            '{"url": "https://www.rhodawkai.com", "status_code": 403, '
+            '"title": "", "webserver": "", "failed": false}\n')
+        # webs/web_full_info_plain.txt — human-readable bracket form
+        (out / "webs" / "web_full_info_plain.txt").write_text(
+            "https://rhodawkai.com [200] [Home] [Nginx] Bootstrap\n")
+        (out / "webs" / "url_extract.txt").write_text(
+            "https://rhodawkai.com/api/v1/users?utm_source=x\n")
+
+        ingested = ingest_reconftw_dir(out, None, "rhodawkai.com")
+        hosts = {h["host"]: h for h in ingested["hosts"]}
+        assert "rhodawkai.com" in hosts and "www.rhodawkai.com" in hosts
+        assert hosts["rhodawkai.com"]["status_code"] == 200
+        assert hosts["rhodawkai.com"]["title"] == "Home"
+        assert hosts["www.rhodawkai.com"]["status_code"] == 403
+        assert len(ingested["urls"]) >= 1
+
+        truth, _delta = fuse_reconftw_outputs(out, "rhodawkai.com",
+                                              home=tmp_path / "home")
+        counts = truth["counts"]
+        assert counts["live_hosts"] >= 1
+        assert counts["unique_urls"] >= 1
+        assert truth["status"] == "OK"
+        assert truth["tool_health"] == []
+
+

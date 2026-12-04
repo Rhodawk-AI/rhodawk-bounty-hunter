@@ -94,6 +94,87 @@ else
          "${PROXY_IP}:${DNS_PORT} (${RTW_RESOLVERS})" >&2
 fi
 
+# ── ProjectDiscovery Go tools → Plane 1 HTTP PEP (v2.3.3 follow-up) ──────────
+# Go binaries IGNORE proxychains4 (LD_PRELOAD) and the pinned httpx/katana/
+# subfinder/urlfinder/nuclei builds ignore HTTP_PROXY/HTTPS_PROXY env for
+# their direct probes; inside air-gapped pentest_net (internal: true) those
+# direct TCP probes time out silently (live evidence: webprobe_full 38s with
+# ZERO plane:"http" audit entries → Web hosts: 0 → EMPTY_SURFACE). Their ONLY
+# reliable route is each tool's DEFAULT config file
+# ($HOME/.config/<tool>/config.yaml) — verified flag types from tool source:
+#   httpx     -proxy/-http-proxy  StringVar   → scalar YAML  (runner/options.go
+#               StringVarP(&options.Proxy, "proxy", "http-proxy", ...))
+#   katana    -proxy              StringVar   → scalar YAML
+#   subfinder -proxy              StringVar   → scalar YAML
+#   urlfinder -proxy              string      → scalar YAML
+#   nuclei    -proxy              StringSlice → YAML LIST (goflags
+#               StringSliceVarP; goflags setConfigValue handles both scalar
+#               and list, list is the canonical marshaled form for slices)
+# Proxy-only keys: every other knob stays CLI-driven (reconftw passes its own
+# flags; goflags applies the config BEFORE CLI parsing, so explicit CLI flags
+# always win and nothing else can drift). Secret-free by construction: the
+# only value is the Plane 1 PEP URL.
+write_pd_proxy_configs() {
+    local conf_dir="${HOME}/.config"
+    local proxy_url="${HTTP_PROXY_URL}"
+    local tool
+    for tool in httpx katana subfinder nuclei urlfinder; do
+        mkdir -p "${conf_dir}/${tool}" 2>/dev/null || true
+    done
+    printf 'proxy: "%s"\n' "${proxy_url}" \
+        > "${conf_dir}/httpx/config.yaml"
+    printf 'proxy: "%s"\n' "${proxy_url}" \
+        > "${conf_dir}/katana/config.yaml"
+    printf 'proxy: "%s"\n' "${proxy_url}" \
+        > "${conf_dir}/subfinder/config.yaml"
+    printf 'proxy:\n  - "%s"\n' "${proxy_url}" \
+        > "${conf_dir}/nuclei/config.yaml"
+    printf 'proxy: "%s"\n' "${proxy_url}" \
+        > "${conf_dir}/urlfinder/config.yaml"
+    chmod 600 "${conf_dir}/httpx/config.yaml" \
+              "${conf_dir}/katana/config.yaml" \
+              "${conf_dir}/subfinder/config.yaml" \
+              "${conf_dir}/nuclei/config.yaml" \
+              "${conf_dir}/urlfinder/config.yaml" 2>/dev/null || true
+    echo "[reconftw-runner] ProjectDiscovery proxy configs locked to " \
+         "${proxy_url} (httpx/katana/subfinder/urlfinder: proxy=; " \
+         "nuclei: proxy=[list])" >&2
+}
+
+# nuclei templates: reconftw passes `-t "${NUCLEI_TEMPLATES_PATH}"` (= $HOME/
+# nuclei-templates) EXPLICITLY on every nuclei invocation, so the live
+# "[FTL] Could not run nuclei: no templates provided for scan" means that
+# path did not resolve to a populated dir. The Dockerfile symlinks
+# $HOME/nuclei-templates -> /root/nuclei-templates only when the base image
+# kept templates there; repair the link from any known populated candidate
+# so nuclei_check works as soon as web hosts exist. (templates-directory in
+# nuclei's config.yaml is deliberately NOT set: reconftw's explicit -t always
+# wins and an extra key only adds drift risk.)
+resolve_nuclei_templates() {
+    local tpl_home="${HOME}/nuclei-templates"
+    if [ -d "${tpl_home}" ] && [ -n "$(ls -A "${tpl_home}" 2>/dev/null)" ]; then
+        return 0
+    fi
+    local cand
+    for cand in /root/nuclei-templates "${RTW_HOME}/nuclei-templates" \
+                /reconftw/nuclei-templates /opt/nuclei-templates; do
+        if [ -d "${cand}" ] && [ -n "$(ls -A "${cand}" 2>/dev/null)" ]; then
+            if ln -sfn "${cand}" "${tpl_home}" 2>/dev/null; then
+                echo "[reconftw-runner] nuclei templates linked: " \
+                     "${tpl_home} -> ${cand}" >&2
+                return 0
+            fi
+        fi
+    done
+    echo "[reconftw-runner] WARN: no populated nuclei templates found " \
+         "(checked /root/nuclei-templates, ${RTW_HOME}/nuclei-templates, " \
+         "/reconftw/nuclei-templates, /opt/nuclei-templates) — nuclei scans " \
+         "will fail until templates are provisioned" >&2
+}
+
+write_pd_proxy_configs
+resolve_nuclei_templates
+
 # Tail dispatch (Live-Docker Fix 1, v2.2.0 — the rc=128→rc=137 race):
 # compose runs the ENTRYPOINT with CMD ["sleep", "infinity"], so $#=2 and a
 # bare `[ "$#" -eq 0 ]` test fell through to `reconftw.sh sleep infinity` —

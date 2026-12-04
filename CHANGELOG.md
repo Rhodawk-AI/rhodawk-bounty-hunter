@@ -13,6 +13,22 @@ core wheel keeps zero mandatory proxy deps.
 
 ### Fixed
 
+- **ProjectDiscovery Go tools (`httpx`, `katana`, `subfinder`, `nuclei`,
+  `urlfinder`) wired to the Plane 1 HTTP PEP in the enclave reconFTW runner**
+  (follow-up to the EMPTY_SURFACE fix): Go binaries ignore `proxychains4`
+  and the pinned builds ignore `HTTP_PROXY`/`HTTPS_PROXY` for direct probes,
+  so `webprobe_full` produced ZERO `plane:"http"` audit entries (live:
+  38s probe, `Web hosts: 0`). `docker/enclave/entrypoint-reconftw.sh` now
+  writes each tool's default config (`$HOME/.config/<tool>/config.yaml`,
+  mode 0600, proxy-only keys — CLI flags always win) pointing strictly at
+  the Plane 1 URL: scalar `proxy:` for httpx/katana/subfinder/urlfinder
+  (verified `StringVar` flags), YAML list for nuclei (`StringSlice`). The
+  shim also repairs the `$HOME/nuclei-templates` link (fixes the live
+  `[FTL] Could not run nuclei: no templates provided for scan`), the
+  compiled cfg sets `FAVIRECON_PROXY` to the Plane 1 URL + pins
+  `NUCLEI_TEMPLATES_PATH`, and `recon_fusion` now ingests the v4.1
+  `webs/web_full_info*.txt` (httpx JSON lines) and `*_plain.txt` outputs so
+  probed hosts surface with status/title/tech in `recon_truth.json`.
 - **`rhodawk-agent --sandbox` credential leak via `repr(EnclaveSession)`**
   (CRITICAL): `EnclaveSession.env` is now `repr=False` AND hold an
   allowlist-based, secret-scrubbed compose environment

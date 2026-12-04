@@ -360,6 +360,50 @@ def parse_httpx_line(line: str) -> Optional[dict]:
     }
 
 
+def _parse_httpx_json_line(line: str) -> Optional[dict]:
+    """Parse a httpx ``-json`` output line into the SAME record shape as
+    :func:`parse_httpx_line` (v2.3.3 follow-up).
+
+    reconFTW v4.1's webprobe_full writes ``webs/web_full_info.txt`` /
+    ``webs/web_full_info_uncommon.txt`` as httpx JSON lines:
+    ``{"url": "...", "status_code": 200, "title": "...", "webserver":
+    "nginx", "tech": [...], "content_length": 123, "failed": false}``. The
+    plain bracket parser returns None for those, so without this the JSON
+    probe evidence was invisible to the truth (hosts=0 from a probed run).
+    Returns None for blank/failed/URL-less lines; NEVER raises."""
+    raw = (line or "").strip()
+    if not raw.startswith("{"):
+        return None
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    url = str(payload.get("url") or "").strip()
+    if "://" not in url or payload.get("failed") is True:
+        return None
+    status_code = payload.get("status_code")
+    status_code = int(status_code) \
+        if isinstance(status_code, (int, float)) else None
+    content_length = payload.get("content_length")
+    content_length = int(content_length) \
+        if isinstance(content_length, (int, float)) else None
+    tech = payload.get("tech")
+    tech = [str(t).strip() for t in tech if str(t).strip()] \
+        if isinstance(tech, list) else []
+    webserver = str(payload.get("webserver") or "").strip()
+    if webserver:
+        tech.append(webserver)
+    return {
+        "url": url,
+        "status_code": status_code,
+        "title": str(payload.get("title") or ""),
+        "tech": tech,
+        "content_length": content_length,
+    }
+
+
 def parse_nmap_greppable(lines: List[str]) -> List[dict]:
     """`Host: 1.2.3.4 () Ports: 80/open/tcp//http///, ...` -> port records."""
     out: List[dict] = []
@@ -1027,9 +1071,16 @@ _RTW_FILE_MAP: Dict[str, Tuple[str, ...]] = {
     # v2.3.3 (live-VPS Issue 4): reconFTW v4.1's webprobe_full also writes
     # webs/webs_all.txt (the merged probe set incl. uncommon ports). It was
     # missing here, so -w runs probed fine upstream but fused
-    # hosts=0/urls=0 → a false EMPTY_SURFACE on live targets.
+    # hosts=0/urls=0 → a false EMPTY_SURFACE on live targets. The
+    # web_full_info*_plain.txt files are the human-readable
+    # `url [status] [title] [webserver] tech` form (parse_httpx_line); the
+    # web_full_info*.txt files are httpx -json lines (webs_json bucket).
     "webs": ("webs/webs.txt", "webs/webs_all.txt",
-             "webs/webs_uncommon_ports.txt"),
+             "webs/webs_uncommon_ports.txt",
+             "webs/web_full_info_plain.txt",
+             "webs/web_full_info_uncommon_plain.txt"),
+    "webs_json": ("webs/web_full_info.txt",
+                  "webs/web_full_info_uncommon.txt"),
     "urls": ("webs/url_extract.txt",),
     "js_livelinks": ("webs/js_livelinks.txt",),
     "js_endpoints": ("webs/js_endpoints.txt",),
@@ -1297,6 +1348,23 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
                             continue
                         row = _host_row(host)
                         if rec and row["status_code"] is None:
+                            row.update(status_code=rec["status_code"],
+                                       title=rec["title"], tech=rec["tech"],
+                                       content_length=rec.get("content_length"))
+                elif group == "webs_json":
+                    # v2.3.3 follow-up: httpx -json probe evidence
+                    # (webs/web_full_info*.txt) — only machine-written JSON
+                    # lines are consumed (an unparseable line carries
+                    # nothing recoverable, unlike the plain-text forms).
+                    for line in _read_lines(path):
+                        rec = _parse_httpx_json_line(line)
+                        if not rec:
+                            continue
+                        ok, host = _record(rel_label, rec["url"])
+                        if not ok or not host:
+                            continue
+                        row = _host_row(host)
+                        if row["status_code"] is None:
                             row.update(status_code=rec["status_code"],
                                        title=rec["title"], tech=rec["tech"],
                                        content_length=rec.get("content_length"))

@@ -324,6 +324,18 @@ def _render_cfg(bundle_meta: dict) -> str:
         f"DNS_BRUTE_TIMEOUT={bundle_meta['dns_brute_timeout']}",
         f"DNS_RESOLVE_TIMEOUT={bundle_meta['dns_resolve_timeout']}",
         "",
+        "# ── probe routing through Plane 1 (v2.3.3 follow-up) ──",
+        "# favirecon_tech honors FAVIRECON_PROXY explicitly (unlike httpx/",
+        "# katana/subfinder/nuclei, whose proxy wiring comes from the",
+        "# entrypoint shim's $HOME/.config/<tool>/config.yaml files) —",
+        "# without it favirecon probes die silently in air-gapped",
+        "# pentest_net. NUCLEI_TEMPLATES_PATH pinned to the in-container",
+        "# default so the explicit `-t $NUCLEI_TEMPLATES_PATH` reconftw",
+        "# passes resolves even if upstream config drifts; the shim",
+        "# repairs the $HOME/nuclei-templates link when needed.",
+        f"FAVIRECON_PROXY={_quote(bundle_meta['favirecon_proxy'])}",
+        'NUCLEI_TEMPLATES_PATH="$HOME/nuclei-templates"',
+        "",
         "# ── rate limits capped to manifest.max_rps ──",
     ]
     for key in _RATE_KEYS:
@@ -539,6 +551,9 @@ def compile_bundle(manifest_path, target: str,
         "target": scope_target,
         "mode": mode,
         "proxy_url": f"http://{pep_ip}:{http_port}/",
+        # v2.3.3 follow-up: Plane 1 URL for favirecon's FAVIRECON_PROXY
+        # (no trailing slash — upstream cfg example form).
+        "favirecon_proxy": f"http://{pep_ip}:{http_port}",
         "resolvers_path": resolvers_ref,
         "resolvers_trusted_path": resolvers_trusted_ref,
         "rates": {key: rate_cap for key in _RATE_KEYS},
