@@ -233,6 +233,11 @@ uninstall_claude() {
     # rhodawk/rhodawk-agent commands on disk (is_managed_bughunter() did not
     # even recognize the rhodawk-agent -> rhodawk/agent.py fallback symlink).
     # Ownership rules, in order:
+    #   0. --project installs are repo-local ONLY — global /usr/local/bin and
+    #      ~/.local/bin PATH links and the shared managed venv are never this
+    #      project's artifacts, so a project uninstall must never touch them
+    #      (v2.3.2 audit fix, Bug 3). Global/standalone installs keep the
+    #      ownership rules below.
     #   1. A marker-guarded explicit standalone install owns the links AND the
     #      managed venv -> leave both; `./uninstall.sh --agent standalone`
     #      removes them (its dangling-hook warning tests stay intact).
@@ -242,6 +247,10 @@ uninstall_claude() {
     #   3. Otherwise this was a Claude-only install -> remove the managed
     #      links and the marker-guarded venv (identical guard rails as the
     #      standalone path: is_managed_bughunter() + .rhodawk-managed-venv).
+    if [ "$SCOPE" = "project" ]; then
+        echo "[i] --project: removed repo-local .claude/ artifacts only — global rhodawk / rhodawk-agent PATH links and the managed venv were left untouched"
+        return 0
+    fi
     if [ -f "$(standalone_marker_path)" ]; then
         echo "Preserved rhodawk CLI links: an explicit standalone install owns them."
         echo "  (remove them with: ./uninstall.sh --agent standalone --yes)"

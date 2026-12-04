@@ -1029,6 +1029,21 @@ def _resolve_scope_manifest_for(args, target) -> "tuple[str, str]":
     the fail-closed contract, never a fallback trigger.
     """
     explicit = (getattr(args, "scope_manifest", "") or "").strip()
+    # v2.3.2 audit fix (Bug 2): --no-scope-check is the documented explicit
+    # opt-out for local demo testing. Auto-manifest discovery — the
+    # target-derived default location (c) and the program-handle auto-match
+    # (d), which load EVERY manifest under $RHODAWK_HOME — must not run in
+    # that mode: unrelated manifests are neither loaded (no :port//path
+    # constraint WARNING noise) nor allowed to fail the run with the
+    # multi-manifest disambiguation error (rc=3). Explicit authorities keep
+    # their fail-closed contract: (a) --scope-manifest and (b)
+    # $RHODAWK_SCOPE_MANIFEST are still honored here and still fail closed
+    # when missing/tampered, and link-local/cloud metadata targets stay
+    # blocked upstream regardless of this opt-out.
+    if (getattr(args, "no_scope_check", False)
+            and not explicit
+            and not (os.environ.get("RHODAWK_SCOPE_MANIFEST") or "").strip()):
+        return "", ""
     try:
         try:
             from rhodawk.tools.scope_checker import (
@@ -2604,6 +2619,12 @@ def _proxy_status(args):
         sys.exit(2)
     print(json.dumps(status, indent=2, sort_keys=True))
     # Human-readable 3-plane summary (HTTP :8080 / DNS :53 / SOCKS5 :1080).
+    # v2.3.2 audit fix (Bug 1): stdout of `rhodawk proxy status` is documented
+    # as (JSON) — the summary line used to land on stdout AFTER the JSON
+    # object and broke every `| jq` pipe ("parse error: Invalid numeric
+    # literal"). Route it to stderr so stdout stays strictly valid JSON from
+    # line 1 to EOF, with or without --no-banner (same contract as
+    # `telemetry --json`). All JSON keys are unchanged.
     for entry in status.get("enclaves") or []:
         planes = entry.get("planes") or {}
         if planes:
@@ -2611,7 +2632,7 @@ def _proxy_status(args):
                   f"HTTP :{planes.get('http', '').split(':')[-1] or '?'}  "
                   f"DNS :{planes.get('dns', '').split(':')[-1] or '?'}  "
                   f"SOCKS5 :{planes.get('socks5', '').split(':')[-1] or '?'} "
-                  f"({entry.get('proxy_url', '')})")
+                  f"({entry.get('proxy_url', '')})", file=sys.stderr)
 
 
 def _proxy_exec(args):
