@@ -197,6 +197,19 @@ case "${1:-}" in
 esac
 cd "${RTW_HOME}"
 
+# v2.3.3 follow-up 2 (dnsx open-stdin hang): `docker compose exec -T` keeps
+# stdin as an OPEN PIPE (not a TTY), and Go tools (dnsx, subfinder, httpx…)
+# read a non-TTY stdin even when `-l <file>`/`-d <domain>` is supplied —
+# `sub_active` (dnsx -l .tmp/subs_no_resolved.txt) waited forever with ZERO
+# DNS queries sent (live A/B: open_stdin_rc=124 vs devnull_stdin_rc=0).
+# Both run paths below inherit stdin from this shell, so point the shell's
+# inherited stdin at EOF BEFORE dispatching to reconftw.sh. This does NOT
+# touch tools inside reconFTW that explicitly pipe or redirect (`< file`,
+# `cmd < input` still work — it only changes the shell's own inherited
+# stdin). The idle `exec sleep infinity`/`exec "$@"` branches above stay
+# interactive on purpose (manual `exec` sessions keep their terminal).
+exec </dev/null
+
 # v2.3.3 (live-VPS Issue 4): reconftw.sh runs WITHOUT `exec` so the shim can
 # sync outputs after it exits. Upstream modes.sh calls core.sh output() when
 # -o is passed — which DELETES the /reconftw/Recon/<domain> workspace before

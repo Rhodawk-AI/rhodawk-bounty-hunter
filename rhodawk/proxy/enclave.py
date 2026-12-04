@@ -659,11 +659,20 @@ class EnclaveOrchestrator:
     # ── compose plumbing ─────────────────────────────────────────────────
 
     def _compose(self, session: EnclaveSession, *args: str,
-                 capture: bool = False, timeout: int = 900) -> subprocess.CompletedProcess:
+                 capture: bool = False, timeout: int = 900,
+                 stdin: int | None = subprocess.DEVNULL) -> subprocess.CompletedProcess:
         cmd = ["docker", "compose", "--project-name", session.project,
                "-f", str(session.compose_file), *args]
+        # v2.3.3 follow-up 2 (dnsx open-stdin hang): stdin defaults to
+        # DEVNULL. `docker compose exec -T` forwards OUR stdin into the
+        # container, and Go tools (dnsx, subfinder, httpx…) read a non-TTY
+        # stdin even when `-l <file>`/`-d <domain>` is supplied — an open
+        # pipe made `dnsx -l .tmp/subs_no_resolved.txt` wait forever with
+        # ZERO queries sent (live A/B: open_stdin_rc=124 vs
+        # devnull_stdin_rc=0). No compose invocation in this class is
+        # interactive; pass stdin=None explicitly if one ever needs to be.
         return subprocess.run(cmd, env=session.env, capture_output=capture,
-                              text=True, timeout=timeout)
+                              text=True, timeout=timeout, stdin=stdin)
 
     def _compose_env(self, session: EnclaveSession) -> dict:
         # v2.3.3 (Issue 1): allowlist-based clean env — NEVER os.environ.copy()
@@ -915,7 +924,14 @@ class EnclaveOrchestrator:
         cmd += ["-T", service, *command]
         proc = None
         try:
+            # v2.3.3 follow-up 2 (dnsx open-stdin hang): exec -T WITHOUT a
+            # stdin redirect forwards our open pipe into the container —
+            # the entrypoint shim inherits it, reconftw.sh inherits it, and
+            # dnsx (`sub_active`) blocks reading it forever with 0 DNS
+            # queries sent. exec -T is non-interactive by definition
+            # (stdout/stderr still stream live); force EOF stdin.
             proc = subprocess.Popen(cmd, env=session.env,
+                                    stdin=subprocess.DEVNULL,
                                     start_new_session=True)
             return proc.wait()
         except KeyboardInterrupt:
@@ -932,7 +948,8 @@ class EnclaveOrchestrator:
                     ["docker", "compose", "--project-name", session.project,
                      "-f", str(session.compose_file), "stop", "-t", "10",
                      service],
-                    env=session.env, capture_output=True, timeout=60)
+                    env=session.env, capture_output=True, timeout=60,
+                    stdin=subprocess.DEVNULL)
             except (OSError, subprocess.TimeoutExpired, Exception):
                 pass  # best-effort — down() in the caller remains the guarantee
             return 130

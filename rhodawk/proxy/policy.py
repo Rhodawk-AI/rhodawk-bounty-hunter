@@ -403,8 +403,26 @@ class ProxyPolicyEngine:
         return None
 
     def _authorize_target(self, ctx: ProxyRequestContext,
-                          do_dns: bool = True) -> PolicyDecision:
-        """Gates 1→2→3→4→6 for a target (used by CONNECT and redirects)."""
+                          do_dns: bool = True,
+                          allow_connect_planes: bool = False) -> PolicyDecision:
+        """Gates 1→2→3→4→6 for a target (used by CONNECT and redirects).
+
+        v2.3.3 follow-up 2: ``allow_connect_planes=True`` — set ONLY by
+        :meth:`evaluate_connect` — additionally exempts the read-only
+        recon planes (passive-CDN hosts, Plane 1b passive-intel hosts,
+        Plane 1b/3c collab hosts) from the Gate 4 allowlist rejection.
+        Without it every HTTPS passive-intel call died AT the CONNECT
+        tunnel (``CONNECT crt.sh:443`` → ``HOST_NOT_IN_ALLOWLIST``) before
+        Gate 3b could enforce its read-only rules on the decrypted request.
+        Invariants:
+          * Gate 1 (exclusions) already returned above — an EXCLUDED host
+            can never ride the passive-intel/collab exemption;
+          * redirects call with ``allow_connect_planes=False`` — an in-scope
+            target can NEVER 30x into crt.sh / api.github.com / a collab
+            host;
+          * Gate 6 (DNS guard) below STILL runs for every exempt host —
+            the exemption only opens the allowlist gate, never the
+            private/IMDS/CNAME/IP-safety gate."""
         # Gate 1 — exclusions always win.
         excl = self._gate1_excluded(ctx.host)
         if excl:
@@ -415,24 +433,42 @@ class ProxyPolicyEngine:
         if denied:
             return PolicyDecision.block(f"EXCLUDED_L7_PATH:{denied}")
         # Gate 3 — passive CDN hosts skip the allowlist (read-only enforced
-        # per-request by the caller's Gate 3).
-        if ctx.host not in self.passive_cdn_hosts:
+        # per-request by the caller's Gate 3). CONNECT-only: passive-intel
+        # and collab hosts join the exemption (category recorded for audit).
+        connect_extra: dict | None = None
+        connect_exempt = ctx.host in self.passive_cdn_hosts
+        if not connect_exempt and allow_connect_planes:
+            pi_rule = self._passive_intel_match(ctx.host)
+            if pi_rule:
+                connect_exempt = True
+                connect_extra = {"category": "passive_intel",
+                                 "matched_rule": pi_rule}
+            else:
+                col_rule = self._collab_match(ctx.host)
+                if col_rule:
+                    connect_exempt = True
+                    connect_extra = {"category": "collab",
+                                     "matched_rule": col_rule}
+        if not connect_exempt:
             # Gate 4 — structured allowlist.
             if not self._gate4_allowlisted(ctx.scheme, ctx.host, ctx.path):
                 return PolicyDecision.block(f"HOST_NOT_IN_ALLOWLIST:{ctx.host}")
-        # Gate 6 — pre-flight DNS/CNAME/IP safety + pinning.
+        # Gate 6 — pre-flight DNS/CNAME/IP safety + pinning (ALSO for the
+        # CONNECT-exempt planes — fail closed on SSRF/rebinding).
         if do_dns:
             dns_res = self.dns_guard.verify_host(ctx.host)
             if not dns_res.allowed:
                 return PolicyDecision.block(
                     dns_res.reason,
                     cname_chain=list(dns_res.cname_chain),
-                    extra={"cname_chain": list(dns_res.cname_chain),
-                           "resolved_ips": list(dns_res.resolved_ips)})
+                    extra=dict(connect_extra or {},
+                               **{"cname_chain": list(dns_res.cname_chain),
+                                  "resolved_ips": list(dns_res.resolved_ips)}))
             return PolicyDecision.allow(
                 "IN_SCOPE_VERIFIED",
                 pinned_ip=dns_res.pinned_ip,
-                cname_chain=list(dns_res.cname_chain))
+                cname_chain=list(dns_res.cname_chain),
+                extra=connect_extra)
         return PolicyDecision.allow("IN_SCOPE_VERIFIED")
 
     # ── v2.2.0 Plane 1b / 2 / 3 shared matchers & gates ──────────────────
@@ -609,7 +645,14 @@ class ProxyPolicyEngine:
         ctx = ProxyRequestContext(method="CONNECT", scheme="https", host=host,
                                   port=port, path="/", headers={},
                                   client_ip=client_ip)
-        return self._authorize_target(ctx, do_dns=True)
+        # v2.3.3 follow-up 2: CONNECT is the ONLY entry that may exempt the
+        # read-only recon planes from the Gate 4 allowlist — the decrypted
+        # requests inside the tunnel still run the full evaluate_request()
+        # chain (Gate 3b: GET/HEAD only for passive-intel, POST/PUT/… →
+        # PASSIVE_INTEL_MUTATION_FORBIDDEN; Gate 3c for collab hosts; X-Bug-
+        # Bounty headers are NEVER stamped on third-party hosts).
+        return self._authorize_target(ctx, do_dns=True,
+                                      allow_connect_planes=True)
 
     # ── full request chain ───────────────────────────────────────────────
 
@@ -764,7 +807,12 @@ class ProxyPolicyEngine:
         ctx = ProxyRequestContext(
             method="GET", scheme=scheme, host=target_host,
             port=target_port, path=target_path, full_url=resolved)
-        decision = self._authorize_target(ctx, do_dns=True)
+        # allow_connect_planes=False (default, EXPLICIT here): redirects are
+        # NEVER exempted — an in-scope target cannot 30x into crt.sh /
+        # api.github.com / a collab host and inherit their read-only
+        # treatment (Gate 9 stays strict).
+        decision = self._authorize_target(ctx, do_dns=True,
+                                          allow_connect_planes=False)
         if not decision.allowed:
             return PolicyDecision(
                 False, "BLOCK_REDIRECT", 403,

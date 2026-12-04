@@ -13,6 +13,30 @@ core wheel keeps zero mandatory proxy deps.
 
 ### Fixed
 
+- **`dnsx` open-stdin hang in the enclave reconFTW runner + Plane 1b
+  passive-intel / collab hosts blocked at HTTPS `CONNECT`** (live A/B:
+  `dnsx -l .tmp/subs_no_resolved.txt` hung forever, rc=124 with 0 DNS
+  queries sent, vs rc=0 with `/dev/null` stdin). Go tools read a non-TTY
+  stdin even when `-l <file>`/`-d <domain>` is supplied, and BOTH the
+  orchestrator (`docker compose exec -T` Popen with inherited stdin) and
+  the entrypoint shim forwarded the open pipe: `exec_in_runner` now passes
+  `stdin=subprocess.DEVNULL` (stdout/stderr still stream), `_compose`
+  defaults to `stdin=subprocess.DEVNULL` (up/down/logs/exec are all
+  non-interactive), and the shim `exec </dev/null` before invoking
+  reconftw.sh (idle keep-alive branches stay interactive). Separately,
+  every HTTPS passive-intel call opens with `CONNECT crt.sh:443`, which
+  Gate 4 rejected before Gate 3b could enforce its read-only rules —
+  `_authorize_target()` now takes `allow_connect_planes=` (ONLY
+  `evaluate_connect` passes True): the read-only recon planes
+  (passive-CDN / Plane 1b passive-intel / Plane 1b-3c collab hosts) are
+  exempt from the CONNECT allowlist rejection while Gate 1 exclusions
+  still win first, redirects (`evaluate_redirect`) stay strict
+  (`allow_connect_planes=False` — no 30x into crt.sh / api.github.com /
+  collab hosts), Gate 6 (DNSGuard) still runs for every exempt host, and
+  the decrypted requests inside the tunnel run the full
+  `evaluate_request()` chain (GET/HEAD only for passive-intel —
+  POST/PUT/PATCH/DELETE → `403 PASSIVE_INTEL_MUTATION_FORBIDDEN` — and
+  `X-Bug-Bounty` headers are NEVER stamped on third-party hosts).
 - **ProjectDiscovery Go tools (`httpx`, `katana`, `subfinder`, `nuclei`,
   `urlfinder`) wired to the Plane 1 HTTP PEP in the enclave reconFTW runner**
   (follow-up to the EMPTY_SURFACE fix): Go binaries ignore `proxychains4`

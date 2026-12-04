@@ -56,6 +56,8 @@ for _p in (REPO_ROOT, RHODAWK_DIR, TOOLS_DIR, PROXY_DIR):
         sys.path.insert(0, str(_p))
 
 from contracts.scope import CompiledScopeManifest  # noqa: E402
+from proxy.config import ProxyConfig, ProxyPolicyOverlay  # noqa: E402
+from proxy.policy import ProxyPolicyEngine, ProxyRequestContext  # noqa: E402
 from proxy.enclave import (  # noqa: E402
     EnclaveOrchestrator,
     EnclaveSession,
@@ -1115,5 +1117,181 @@ class TestPDProxyConfigs:
         assert counts["unique_urls"] >= 1
         assert truth["status"] == "OK"
         assert truth["tool_health"] == []
+
+
+# ── v2.3.3 follow-up 2: dnsx open-stdin hang + CONNECT plane exemptions ──────
+
+class MockResolver:
+    """Deterministic offline resolver — zero external DNS queries."""
+
+    def __init__(self, ips=None, cnames=None):
+        self.ips = {k.lower(): v for k, v in (ips or {}).items()}
+        self.cnames = {k.lower(): v for k, v in (cnames or {}).items()}
+
+    def resolve_cname(self, name: str):
+        return self.cnames.get(str(name).lower())
+
+    def resolve_ips(self, name: str):
+        return list(self.ips.get(str(name).lower(), []))
+
+
+# RFC 5737 documentation IPs — nothing is reachable anywhere.
+CONNECT_MOCK_IPS = {
+    "crt.sh": ["198.51.100.80"],
+    "api.github.com": ["198.51.100.81"],
+    "oob.collab.example": ["198.51.100.90"],
+    "app.p233fix.example": ["198.51.100.10"],
+}
+
+
+def _connect_engine(tmp_path, overlay=None, ips=None):
+    manifest = CompiledScopeManifest(
+        program_handle="v233-followup2",
+        allow_patterns=["*.p233fix.example", "198.51.100.0/24"],
+        exclude_patterns=["excluded.p233fix.example"],
+        mandatory_headers={"X-Bug-Bounty": "v233"},
+        max_rps=1000.0)
+    manifest_path = manifest.save(tmp_path / "compiled_scope.json")
+    config = ProxyConfig(
+        manifest_path=manifest_path,
+        audit_log_path=tmp_path / "audit" / "audit_chain.jsonl")
+    merged = dict(CONNECT_MOCK_IPS)
+    merged.update(ips or {})
+    return ProxyPolicyEngine(
+        config, overlay=overlay or ProxyPolicyOverlay(),
+        allow_doc_ranges=True, resolver=MockResolver(merged))
+
+
+class TestConnectPlaneExemptions:
+    """Every HTTPS passive-intel call opens with `CONNECT crt.sh:443`, so
+    Gate 4's allowlist rejection at CONNECT blocked the tunnel BEFORE Gate 3b
+    could enforce its read-only rules — crt.sh and every other
+    DEFAULT_PASSIVE_INTEL_HOSTS entry were dead on live runs. CONNECT now
+    exempts the read-only recon planes (passive-CDN / passive-intel /
+    collab); exclusions still win first, redirects stay strict, Gate 6
+    (DNSGuard) still runs for every exempt host, and the decrypted requests
+    inside the tunnel run the full evaluate_request() chain."""
+
+    def test_connect_passive_intel_host_allowed(self, tmp_path):
+        engine = _connect_engine(tmp_path)
+        d = engine.evaluate_connect("crt.sh", 443)
+        assert d.allowed, d.reason
+        assert d.pinned_ip == "198.51.100.80"  # Gate 6 verified + pinned
+        assert d.extra.get("category") == "passive_intel"
+
+    def test_connect_passive_intel_blocked_when_disabled_or_excluded(
+            self, tmp_path):
+        # disabled overlay → plain Gate 4 rejection
+        engine = _connect_engine(
+            tmp_path, overlay=ProxyPolicyOverlay(allow_passive_intel=False))
+        d = engine.evaluate_connect("crt.sh", 443)
+        assert not d.allowed
+        assert d.reason.startswith("HOST_NOT_IN_ALLOWLIST")
+        # a manifest-EXCLUDED host can NEVER ride the exemption — Gate 1
+        # runs before the passive-intel match, even when the host is on the
+        # passive-intel list.
+        engine2 = _connect_engine(
+            tmp_path,
+            overlay=ProxyPolicyOverlay(
+                passive_intel_hosts=["excluded.p233fix.example"]))
+        d2 = engine2.evaluate_connect("excluded.p233fix.example", 443)
+        assert not d2.allowed
+        assert d2.reason.startswith("EXPLICIT_SCOPE_EXCLUSION")
+
+    def test_connect_collab_only_when_configured(self, tmp_path):
+        engine = _connect_engine(tmp_path)  # collab_hosts default empty
+        d = engine.evaluate_connect("oob.collab.example", 443)
+        assert not d.allowed
+        assert d.reason.startswith("HOST_NOT_IN_ALLOWLIST")
+        engine2 = _connect_engine(
+            tmp_path,
+            overlay=ProxyPolicyOverlay(collab_hosts=["oob.collab.example"]))
+        d2 = engine2.evaluate_connect("oob.collab.example", 443)
+        assert d2.allowed, d2.reason
+        assert d2.pinned_ip == "198.51.100.90"
+        assert d2.extra.get("category") == "collab"
+
+    def test_dns_guard_still_runs_at_connect_for_exempt_planes(self, tmp_path):
+        # crt.sh resolving into IMDS fails closed at CONNECT — the plane
+        # exemption only opens the allowlist gate, never the IP-safety gate.
+        engine = _connect_engine(tmp_path, ips={"crt.sh": ["169.254.169.254"]})
+        d = engine.evaluate_connect("crt.sh", 443)
+        assert not d.allowed
+        assert d.reason.startswith("BLOCKED_")
+
+    def test_redirect_to_passive_intel_or_collab_still_blocked(self, tmp_path):
+        # Gate 9 stays strict: allow_connect_planes=False on redirects — an
+        # in-scope target cannot 30x into crt.sh / a collab host and
+        # inherit their read-only treatment.
+        engine = _connect_engine(
+            tmp_path,
+            overlay=ProxyPolicyOverlay(collab_hosts=["oob.collab.example"]))
+        for target in ("https://crt.sh/?q=x", "https://oob.collab.example/"):
+            d = engine.evaluate_redirect("https://app.p233fix.example/login",
+                                         302, target)
+            assert not d.allowed, target
+            assert d.action == "BLOCK_REDIRECT"
+            assert d.reason.startswith("OUT_OF_SCOPE_REDIRECT_TARGET")
+        # the SAME engine still opens the tunnel directly (asymmetry is the
+        # design: CONNECT-only exemption)
+        assert engine.evaluate_connect("crt.sh", 443).allowed
+
+    def test_tunnel_inner_requests_read_only_no_header_stamping(self,
+                                                                tmp_path):
+        engine = _connect_engine(tmp_path)
+        assert engine.evaluate_connect("crt.sh", 443).allowed
+        # GET inside the allowed tunnel: Gate 3b read-only, zero X-Bug-Bounty
+        # stamping on third-party OSINT hosts, IP still pinned.
+        get_d = engine.evaluate_request(ProxyRequestContext(
+            "GET", "https", "crt.sh", 443, "/?q=x",
+            headers={"host": "crt.sh"}))
+        assert get_d.allowed, get_d.reason
+        assert get_d.extra.get("category") == "passive_intel"
+        assert get_d.inject_headers == {}
+        assert get_d.pinned_ip == "198.51.100.80"
+        # POST/PUT/PATCH/DELETE inside the tunnel → 403
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            d = engine.evaluate_request(ProxyRequestContext(
+                method, "https", "crt.sh", 443, "/",
+                headers={"host": "crt.sh"}))
+            assert not d.allowed, method
+            assert d.reason.startswith("PASSIVE_INTEL_MUTATION_FORBIDDEN")
+            assert d.status_code == 403
+
+
+class TestStdinFix:
+    """Live A/B: `dnsx -l .tmp/subs_no_resolved.txt` hung forever (rc=124,
+    0 queries) when stdin was an open pipe; rc=0 with /dev/null stdin. Go
+    tools read a non-TTY stdin even when -l/-d is supplied, and BOTH the
+    shim (compose exec -T inheritance) and the orchestrator's exec_in_runner
+    Popen forwarded the open pipe."""
+
+    def test_shim_redirects_stdin_before_reconftw(self):
+        shim = (REPO_ENCLAVE_DIR / "entrypoint-reconftw.sh").read_text(
+            encoding="utf-8")
+        idx_null = shim.index("exec </dev/null")
+        # BOTH run paths inherit EOF stdin: the legacy manual `-o` exec line
+        # and the locked no-`-o` run line.
+        idx_legacy = shim.index('exec bash ./reconftw.sh "$@"')
+        idx_run = shim.rindex('bash ./reconftw.sh "$@"')
+        assert idx_null < idx_legacy < idx_run
+        # the idle keep-alive branches stay interactive on purpose (they
+        # exec BEFORE the redirect)
+        assert shim.index("exec sleep infinity") < idx_null
+        assert shim.index('exec "$@"') < idx_null
+
+    def test_orchestrator_exec_paths_force_devnull_stdin(self):
+        source = (REPO_ROOT / "rhodawk" / "proxy" / "enclave.py").read_text(
+            encoding="utf-8")
+        # _compose: stdin defaults to DEVNULL (up/down/logs/exec -T callers)
+        assert "stdin: int | None = subprocess.DEVNULL" in source
+        m = re.search(
+            r"subprocess\.Popen\(cmd, env=session\.env,\s*\n"
+            r"\s*stdin=subprocess\.DEVNULL,", source)
+        assert m, "exec_in_runner Popen must pass stdin=subprocess.DEVNULL"
+        # run_reconftw routes through exec_in_runner (the fixed path)
+        runfn = source[source.index("def run_reconftw"):]
+        assert "self.exec_in_runner(" in runfn
+
 
 
