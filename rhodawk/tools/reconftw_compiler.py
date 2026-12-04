@@ -657,14 +657,18 @@ def main(argv=None) -> int:
             print(f"    modules disabled: "
                   f"{', '.join(bundle.disabled_modules)}")
         # v2.3.3 (Issue 3): always surface the heavy-DNS-bruteforce state so
-        # operator behavior is 100% transparent.
-        print(f"    dns bruteforce (subbrute): "
-              f"{'ENABLED (capped: threads=%d, rate=%d, timeout=%s)'
-                 % (SUBBRUTE_DEFAULT_THREADS, min(int(bundle.max_rps or 1),
-                                                  SUBBRUTE_MAX_RATE_LIMIT),
-                    SUBBRUTE_TIMEOUT)
-                 if bundle.subbrute_enabled
-                 else 'disabled (set %s=1 to opt in)' % SUBBRUTE_ENV}")
+        # operator behavior is 100% transparent. (Computed OUTSIDE the
+        # f-string — multiline expressions inside braces are a PEP 701
+        # py3.12-only syntax and SyntaxError on 3.10/3.11.)
+        if bundle.subbrute_enabled:
+            subbrute_state = (
+                "ENABLED (capped: threads={}, rate={}, timeout={})".format(
+                    SUBBRUTE_DEFAULT_THREADS,
+                    min(int(bundle.max_rps or 1), SUBBRUTE_MAX_RATE_LIMIT),
+                    SUBBRUTE_TIMEOUT))
+        else:
+            subbrute_state = f"disabled (set {SUBBRUTE_ENV}=1 to opt in)"
+        print(f"    dns bruteforce (subbrute): {subbrute_state}")
     return 0
 
 
