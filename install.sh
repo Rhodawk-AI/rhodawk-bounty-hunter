@@ -118,6 +118,9 @@ Examples:
 Options:
   --non-interactive               CI-safe mode: skip ALL prompts (Burp MCP +
                                   the end-of-install credential wizard)
+  --yes, -y                       Same as --non-interactive: skip ALL
+                                  prompts and default safely to N (CI /
+                                  piped / pseudo-TTY runs never block)
   --no-burp                       Skip Claude Code Burp MCP setup prompt
   --yes-burp                      Print Claude Code Burp MCP setup instructions
   --client claude                 With --agent mcp: safely merge the shipped
@@ -168,6 +171,15 @@ while [ "$#" -gt 0 ]; do
             SKIP_RTW="yes"
             ;;
         --non-interactive)
+            NONINTERACTIVE=1
+            SETUP_BURP="no"
+            ;;
+        --yes|-y)
+            # v2.3.2 audit fix (Bug 3): -y/--yes is the conventional non-
+            # interactive switch — identical contract to --non-interactive
+            # (skip the Burp MCP prompt defaulting to N and the end-of-install
+            # credential wizard), so CI runners with a pseudo-TTY stdin and
+            # scripted `./install.sh ... --yes` runs never block on a prompt.
             NONINTERACTIVE=1
             SETUP_BURP="no"
             ;;
@@ -409,7 +421,15 @@ install_claude() {
     # Link it here too — non-fatal: the skills/commands above are still
     # useful, and /recon's fallback resolves the engine through the managed
     # venv's interpreter when the CLI is unreachable.
-    if ! install_cli_commands; then
+    if [ "$SCOPE" = "project" ]; then
+        # v2.3.2 audit fix (Bug 3): --project is strictly repo-local (.claude/
+        # + repo-local settings/hooks) — never create or overwrite global
+        # PATH links (/usr/local/bin, ~/.local/bin). Global symlinks pointing
+        # at a temporary $RHODAWK_HOME venv used to dangle after cleanup.
+        # The /recon command fallback resolves the engine through the managed
+        # venv interpreter when the CLI is unreachable (see commands/recon.md).
+        echo "[i] --project: global rhodawk / rhodawk-agent PATH links untouched (repo-local install only)"
+    elif ! install_cli_commands; then
         echo "[!] rhodawk CLI not linked — /recon needs the engine fallback (see commands/recon.md)"
     fi
     echo "Done: $root"
