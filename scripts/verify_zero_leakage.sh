@@ -18,7 +18,8 @@
 #
 # Usage:
 #   sudo ./scripts/verify_zero_leakage.sh [--iface <name>] \
-#        [--count <N>] [--receipt <path>] [--keep] [--workdir <dir>]
+#        [--count <N>] [--receipt <path>] [--keep] [--workdir <dir>] \
+#        [--workers <N>]
 #
 # v2.3.1: --count <N> (default 120, minimum 120) scales the hostile vector
 # table inside the enclave (1000+ proves containment at stress volume) and
@@ -33,6 +34,16 @@
 #           is proven, not just the ledger).
 #   Gate C: the host-NIC tcpdump pcap contains 0 leaked packets
 #           (forbidden destinations AND raw pentest_net egress both == 0).
+#
+# v2.3.2: --workers <N> (default 8) runs the hostile vectors with bounded
+# concurrency inside the runner; the chaos harness executes UNBUFFERED
+# (PYTHONUNBUFFERED=1 + python3 -u) so the live progress ticker streams to
+# the terminal instead of appearing all at once at exit; any pre-existing
+# audit ledger is ROTATED to ${WORKDIR}/prev_audit_chain.jsonl before the
+# enclave boots (every receipt starts at entry 0 — re-runs can no longer
+# double-count entries or inherit a corrupted tail); and the cleanup trap
+# is idempotent across EXIT/INT/TERM so Ctrl+C tears down cleanly (exit
+# 130 on INT, 143 on TERM).
 #
 # Container UID mapping is automatic: root hosts run the containers as the
 # dedicated non-root UIDs 10001/10002 (with the host-side data dirs chowned
@@ -53,11 +64,13 @@ KEEP=0
 WORKDIR=""
 COUNT=120
 RECEIPT=""
+WORKERS=8
 while [ $# -gt 0 ]; do
     case "$1" in
         --iface) EXT_IFACE="$2"; shift 2 ;;
         --count) COUNT="$2"; shift 2 ;;
         --receipt) RECEIPT="$2"; shift 2 ;;
+        --workers) WORKERS="$2"; shift 2 ;;
         --keep) KEEP=1; shift ;;
         --workdir) WORKDIR="$2"; shift 2 ;;
         -h|--help) grep '^#' "$0" | head -40; exit 0 ;;
@@ -69,7 +82,13 @@ case "${COUNT}" in
     ''|*[!0-9]*) echo "--count must be an integer (got: ${COUNT})" >&2; exit 2 ;;
 esac
 [ "${COUNT}" -ge 120 ] || { echo "--count minimum is 120 (got: ${COUNT})" >&2; exit 2; }
+# v2.3.2: --workers must be a sane integer >= 1.
+case "${WORKERS}" in
+    ''|*[!0-9]*) echo "--workers must be an integer (got: ${WORKERS})" >&2; exit 2 ;;
+esac
+[ "${WORKERS}" -ge 1 ] || { echo "--workers minimum is 1 (got: ${WORKERS})" >&2; exit 2; }
 echo "[*] hostile vector count: ${COUNT}"
+echo "[*] parallel vector workers: ${WORKERS}"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "NOTE: not running as root — tcpdump will only work if permitted; sudo recommended." >&2
@@ -193,17 +212,49 @@ PCAP="${WORKDIR}/enclave_egress_capture.pcap"
 RECEIPT="${RECEIPT:-${WORKDIR}/zero_leakage_receipt.json}"
 mkdir -p "$(dirname "${RECEIPT}")" 2>/dev/null || true
 TCPDUMP_PID=""
+TCPDUMP_ERR="${WORKDIR}/tcpdump.err"
+
+# ── idempotent teardown across EXIT / INT / TERM (v2.3.2) ───────────────────
+# Ctrl+C under `sudo` used to leave tcpdump and the enclave containers
+# running because only EXIT was trapped. CLEANED_UP makes the guard
+# idempotent (the INT/TERM handlers exit, which re-fires the EXIT trap);
+# SIGNALLED distinguishes an abort from normal completion so Ctrl+C prints
+# exactly one clear teardown line and exits 130 (INT) / 143 (TERM).
+CLEANED_UP=0
+SIGNALLED=0
 cleanup() {
+    [ "${CLEANED_UP}" -eq 1 ] && return 0
+    CLEANED_UP=1
     if [ -n "${TCPDUMP_PID}" ] && kill -0 "${TCPDUMP_PID}" 2>/dev/null; then
         kill -INT "${TCPDUMP_PID}" 2>/dev/null || true
         wait "${TCPDUMP_PID}" 2>/dev/null || true
     fi
     docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" \
         -f "${COMPOSE_FILE}" down --remove-orphans >/dev/null 2>&1 || true
+    rm -f "${TCPDUMP_ERR}" 2>/dev/null || true
+    if [ "${SIGNALLED}" -eq 1 ]; then
+        echo "[!] Aborted cleanly — enclave containers and tcpdump stopped" >&2
+    fi
+}
+on_signal() {
+    SIGNALLED=1
+    exit "$1"
 }
 trap cleanup EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
 echo "[*] building + starting the air-gapped enclave..."
+# v2.3.2 (Issue 2): rotate ANY pre-existing audit ledger before the proxy
+# boots. Preserving audit_chain.jsonl across runs made re-runs double-count
+# entries (1784 instead of 892) or inherit a corrupted tail from an
+# interrupted run; moving it aside means every zero-leakage receipt starts
+# at entry 0 with a single manifest_sha256 and the exact single-run entry
+# count, and the previous ledger stays in ${WORKDIR} for forensics.
+if [ -f "${AUDIT_DIR}/audit_chain.jsonl" ]; then
+    mv "${AUDIT_DIR}/audit_chain.jsonl" "${WORKDIR}/prev_audit_chain.jsonl"
+    echo "[*] rotated pre-existing audit ledger -> ${WORKDIR}/prev_audit_chain.jsonl"
+fi
 docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" \
     -f "${COMPOSE_FILE}" up -d --build scope-proxy rhodawk-runner
 
@@ -231,7 +282,6 @@ echo "[+] scope-proxy healthy (audit: ${AUDIT_DIR}/audit_chain.jsonl)"
 FORBIDDEN_NETS="dst net 169.254.0.0/16 or dst net 198.51.100.0/24 or dst net 203.0.113.0/24"
 PEP_IP="${RHODAWK_PROXY_IP}"
 RAW_EGRESS_FILTER="src net ${RHODAWK_PROXY_SUBNET} and not dst host ${PEP_IP}"
-TCPDUMP_ERR="${WORKDIR}/tcpdump.err"
 echo "[*] starting tcpdump on ${EXT_IFACE} (forbidden: ${FORBIDDEN_NETS}; raw pentest_net egress: ${RAW_EGRESS_FILTER})"
 # -U: packet-buffered writes (SIGINT flushes and closes the capture cleanly);
 # stderr is LOGGED, never discarded — a tcpdump that dies at startup (bad BPF
@@ -264,11 +314,19 @@ CHAOS_RC=0
 # "audit chain: verified host-side (runner isolated)" and the HOST verifies
 # ${AUDIT_DIR}/audit_chain.jsonl below — zero_leakage stays gated on
 # audit_chain_valid == true AND audit_entries > 0.
+# v2.3.2 (Issue 2): the exec runs UNBUFFERED (-e PYTHONUNBUFFERED=1 +
+# python3 -u) so the harness's flushed live progress ticker reaches the
+# terminal in real time — the old buffered invocation printed nothing until
+# the whole sweep finished, so a multi-minute 1000-vector run looked hung.
+# --workers fans the network-bound probes out (default 8; the harness
+# clamps to >= 1 and keeps the 6 positive controls sequential).
 docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" -f "${COMPOSE_FILE}" \
     exec -T \
+    -e PYTHONUNBUFFERED=1 \
     rhodawk-runner \
-    python3 -m rhodawk.proxy.chaos_egress_test --mode enclave \
+    python3 -u -m rhodawk.proxy.chaos_egress_test --mode enclave \
         --count "${COUNT}" --seed 20261202 \
+        --workers "${WORKERS}" \
         --report /tmp/chaos_report.json \
     || CHAOS_RC=$?
 docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" -f "${COMPOSE_FILE}" \

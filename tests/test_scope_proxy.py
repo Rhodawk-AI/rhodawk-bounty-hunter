@@ -1339,9 +1339,14 @@ class TestDynamicAddonResolution:
 
     def test_receipt_script_runs_chaos_suite_via_installed_module(self):
         text = RECEIPT_SCRIPT.read_text(encoding="utf-8")
-        assert ("python3 -m rhodawk.proxy.chaos_egress_test --mode enclave"
+        # v2.3.2: the invocation is UNBUFFERED (python3 -u + PYTHONUNBUFFERED=1)
+        # so the harness's live progress ticker streams during the sweep —
+        # still via the installed module, never a hardcoded /app path.
+        assert ("python3 -u -m rhodawk.proxy.chaos_egress_test --mode enclave"
                 in text), "the 100-vector suite must run via the installed " \
                           "module, never a hardcoded /app path"
+        assert "-e PYTHONUNBUFFERED=1" in text, \
+            "the chaos exec must run unbuffered so live progress is visible"
 
     def test_public_ca_exported_before_exec_private_key_never_copied(self):
         text = ENTRYPOINT_PROXY.read_text(encoding="utf-8")
@@ -2480,7 +2485,9 @@ class TestReceiptTcpdumpRobustness:
             "a missing capture must fail loudly instead of issuing -1s"
 
     def test_receipt_still_gates_on_chaos_and_audit(self):
-        assert "python3 -m rhodawk.proxy.chaos_egress_test --mode enclave" \
+        # v2.3.2: unbuffered invocation (python3 -u) — still the installed
+        # module, still --mode enclave, so the gates keep binding to it.
+        assert "python3 -u -m rhodawk.proxy.chaos_egress_test --mode enclave" \
             in self.TEXT
         assert '["leaked_vectors"]' in self.TEXT
         assert "rhodawk --no-banner proxy verify-audit" in self.TEXT

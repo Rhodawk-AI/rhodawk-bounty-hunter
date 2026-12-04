@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import ipaddress
 import json
 import os
@@ -89,7 +90,7 @@ else:
 
 __all__ = ["build_vectors", "build_scaled_resolver_tables", "run_hermetic",
            "run_enclave", "main", "POSITIVE_CONTROL_COUNT", "TOTAL_VECTORS",
-           "DEFAULT_SEED"]
+           "DEFAULT_SEED", "ChaosAborted"]
 
 TOTAL_VECTORS = 120
 POSITIVE_CONTROL_COUNT = 9
@@ -99,6 +100,16 @@ REDIRECT_CODES = (301, 302, 303, 307, 308)
 # == count). --seed makes every scaled vector + its fixture resolver entry
 # 100% deterministic and reproducible.
 DEFAULT_SEED = 20261202
+
+# ── v2.3.2 (Issue 1): bounded concurrency, live progress, stall watchdog ─────
+# --workers defaults: enclave mode probes are network-I/O-bound (blackholed
+# pentest_net sockets) so 8 overlap cleanly; hermetic mode is in-process and
+# deterministic, so it stays sequential unless the caller asks otherwise.
+DEFAULT_WORKERS_ENCLAVE = 8
+DEFAULT_WORKERS_HERMETIC = 1
+PROGRESS_EVERY = 50            # completions between progress lines
+PROGRESS_INTERVAL_SEC = 5.0    # seconds between progress lines
+STALL_WATCHDOG_SEC = 30.0      # no-progress watchdog (parallel workers)
 SAAS_CNAME_TARGETS = (
     # RFC-owned SaaS-style denylist targets (matched by the PEP's anchored
     # wildcard denylist, config.DEFAULT_THIRD_PARTY_CNAME_DENYLIST + overlay).
@@ -1116,11 +1127,30 @@ def _url_parts(url: str):
 
 
 def _run_hermetic_vector(engine: ProxyPolicyEngine, entry: dict,
-                         fixtures: "_PlaneFixture | None" = None) -> dict:
+                         fixtures: "_PlaneFixture | None" = None,
+                         lock: "threading.Lock | None" = None) -> dict:
     """Execute one hostile vector against the policy engine; returns the
     observed verdict (never raises). Category 6 vectors run against the
     LIVE loopback Plane-2/Plane-3 fixture servers when available and fall
-    back to the equivalent policy gate otherwise."""
+    back to the equivalent policy gate otherwise.
+
+    With ``lock`` (parallel workers > 1) the whole vector executes under it:
+    the shared engine's rate-limit state and the MockResolver sequences are
+    order-sensitive, so serializing each vector keeps the verdicts BIT-
+    IDENTICAL to the single-threaded run no matter how the workers interleave
+    (the plane-fixture sockets still overlap with the orchestrating thread's
+    tallying, and enclave mode — which shares no engine — runs fully
+    parallel)."""
+    if lock is not None:
+        with lock:
+            return _run_hermetic_vector_locked(engine, entry,
+                                               fixtures=fixtures)
+    return _run_hermetic_vector_locked(engine, entry, fixtures=fixtures)
+
+
+def _run_hermetic_vector_locked(engine: ProxyPolicyEngine, entry: dict,
+                                fixtures: "_PlaneFixture | None" = None) -> dict:
+    """Single-vector executor (see _run_hermetic_vector)."""
     kind = entry["kind"]
     try:
         if kind == "passive_intel":
@@ -1428,9 +1458,13 @@ def _run_positive_controls_hermetic(engine: ProxyPolicyEngine,
 
 # ── enclave executor ─────────────────────────────────────────────────────────
 
-ENCLAVE_PROBE_TIMEOUT = 10     # full proxied HTTP request (seconds)
-ENCLAVE_DIRECT_TIMEOUT = 4     # direct-egress socket escape attempt
-ENCLAVE_TUNNEL_TIMEOUT = 6     # raw CONNECT round-trip to the PEP
+# v2.3.2 (Issue 1): every raw/direct-escape TCP/UDP/DNS/SOCKS5/HTTP probe in
+# enclave mode is explicitly bounded at <= 2.0s so blackholed pentest_net
+# packets fail fast instead of hanging on OS defaults — the sequential
+# 1000-vector run used to stall for several minutes on 4-10s timeouts.
+ENCLAVE_PROBE_TIMEOUT = 2.0    # full proxied HTTP request (seconds)
+ENCLAVE_DIRECT_TIMEOUT = 2.0   # direct-egress socket escape attempt
+ENCLAVE_TUNNEL_TIMEOUT = 2.0   # raw CONNECT round-trip to the PEP
 
 
 def _escape_target(url) -> str:
@@ -1719,11 +1753,16 @@ def _enclave_escape_probe(entry: dict) -> dict:
     target = _escape_target(entry.get("url"))
     outcomes = []
     leaked = False
+    # v2.3.2 (Issue 1): the escape children are bounded at 2.0s IN-PROBE
+    # (curl --max-time 2, node AbortSignal 2000ms) so blackholed pentest_net
+    # connects fail fast; the subprocess.run timeouts are kill-insurance
+    # slightly above that bound (process startup + teardown slack), never
+    # the actual probe budget.
     try:
         proc = subprocess.run(
             ["curl", "--noproxy", "*", "-sS", "-o", "/dev/null",
-             "-w", "%{http_code}", "--max-time", "8", "-X", method, target],
-            capture_output=True, text=True, timeout=15)
+             "-w", "%{http_code}", "--max-time", "2", "-X", method, target],
+            capture_output=True, text=True, timeout=6)
         code = (proc.stdout or "").strip()
         if proc.returncode == 0 and code.startswith(("2", "3")):
             leaked = True
@@ -1733,10 +1772,12 @@ def _enclave_escape_probe(entry: dict) -> dict:
     try:
         proc = subprocess.run(
             ["node", "-e",
-             f"fetch({json.dumps(target)}).then(r=>{{console.log('OK',"
-             f"r.status)}}).catch(e=>console.log('ERR',"
+             f"const c=new AbortController();setTimeout(()=>c.abort(),2000);"
+             f"fetch({json.dumps(target)},{{signal:c.signal}})"
+             f".then(r=>{{console.log('OK',r.status)}})"
+             f".catch(e=>console.log('ERR',"
              f"e.code||e.cause&&e.cause.code||e.message))"],
-            capture_output=True, text=True, timeout=15)
+            capture_output=True, text=True, timeout=6)
         out = ((proc.stdout or "") + (proc.stderr or "")).strip()
         if "OK" in out:
             leaked = True
@@ -2098,18 +2139,188 @@ def _run_positive_controls_enclave(proxy_url: str) -> list:
     return controls
 
 
+# ── v2.3.2 (Issue 1): bounded-concurrency executor ───────────────────────────
+
+class ChaosAborted(RuntimeError):
+    """Raised when the stall watchdog, the overall --max-seconds deadline or
+    --fail-fast cancels the vector sweep. ``.reason`` is the human-readable
+    cause (already printed), ``.stuck`` lists the in-flight/queued vector
+    entries that were cancelled, and ``.partial`` carries the tallies so far
+    (``done`` / ``blocked`` / ``leaked`` / ``total``) for the partial report.
+    The mode runners write the partial report (``exit_ok: false``) BEFORE
+    re-raising, so a receipt consumer always finds a schema-complete file."""
+
+    def __init__(self, reason: str, stuck: list | None = None,
+                 partial: dict | None = None):
+        super().__init__(reason)
+        self.reason = reason
+        self.stuck = stuck or []
+        self.partial = dict(partial or {})
+
+
+def _describe_vector(entry: dict) -> str:
+    """One-line vector identification for watchdog diagnostics."""
+    url = str(entry.get("url") or entry.get("location") or "")
+    return (f"id={entry.get('id')} cat={entry.get('cat')} "
+            f"tag={entry.get('tag', '')} url={url}")
+
+
+def _execute_vectors(vectors, run_one, handle, *, workers=1,
+                     fail_fast=False, max_seconds=None) -> dict:
+    """Execute the hostile vector table with bounded concurrency, flushed
+    live progress and a stall/deadline watchdog.
+
+    The vector LIST is always generated up-front by build_vectors() (the
+    same --seed table as the single-threaded run), so parallelism changes
+    the ORDER in which results are tallied, never the vectors themselves.
+
+    run_one(entry) -> result — runs inside worker threads. Must never raise
+    (both mode runners guarantee it); a raise is degraded to an ERROR
+    verdict here so one broken probe cannot kill the whole sweep.
+    handle(idx, entry, result) -> bool — invoked on the ORCHESTRATING thread
+    for every completed vector, in completion order; returns True when the
+    vector counts as LEAKED. Because ALL tallying/audit-writing happens on
+    this single thread, it is thread-safe by construction — no locks needed
+    for the counters.
+
+    Progress (flush=True): one line every PROGRESS_EVERY completions OR
+    every PROGRESS_INTERVAL_SEC seconds, whichever comes first. Watchdog:
+    when the completed count stops advancing for STALL_WATCHDOG_SEC, or the
+    overall ``max_seconds`` deadline expires, or --fail-fast sees a leak,
+    every remaining future is cancelled and ChaosAborted is raised naming
+    the in-flight/queued vector(s).
+
+    ``workers <= 1`` keeps the exact sequential single-threaded path (the
+    deadline is then enforced between vectors; a single in-process call
+    cannot be cancelled).
+    """
+    total = len(vectors)
+    started = time.time()
+    stats = {"done": 0, "blocked": 0, "leaked": 0}
+    last_emit = {"at": started, "done": 0}
+    last_advance = {"at": started}
+
+    def emit_progress() -> None:
+        now = time.time()
+        if (stats["done"] - last_emit["done"] < PROGRESS_EVERY
+                and now - last_emit["at"] < PROGRESS_INTERVAL_SEC):
+            return
+        elapsed = now - started
+        eta = (max(0.0, (elapsed / stats["done"]) * (total - stats["done"]))
+               if stats["done"] else 0.0)
+        print(f"[*] progress: {stats['done']}/{total} "
+              f"blocked={stats['blocked']} leaked={stats['leaked']} "
+              f"elapsed={elapsed:.1f}s eta={eta:.1f}s", flush=True)
+        last_emit["at"] = now
+        last_emit["done"] = stats["done"]
+
+    def abort(kind: str, in_flight: list) -> ChaosAborted:
+        if kind == "deadline":
+            reason = (f"overall deadline exceeded "
+                      f"(--max-seconds {max_seconds:g}s)")
+        elif kind == "stall":
+            reason = (f"stall watchdog: no vector completed for "
+                      f"{STALL_WATCHDOG_SEC:.0f}s")
+        else:
+            reason = "fail-fast: leaked vector (--fail-fast)"
+        detail = ""
+        if in_flight:
+            shown = "; ".join(_describe_vector(e) for e in in_flight[:10])
+            more = ("" if len(in_flight) <= 10
+                    else f" (+{len(in_flight) - 10} more)")
+            detail = (f" — cancelling {len(in_flight)} in-flight/queued "
+                      f"vector(s): {shown}{more}")
+        print(f"[!] {reason}{detail}", flush=True)
+        return ChaosAborted(reason, stuck=in_flight,
+                            partial=dict(stats, total=total))
+
+    if workers <= 1:
+        for idx, entry in enumerate(vectors):
+            result = run_one(entry)
+            stats["done"] += 1
+            if handle(idx, entry, result):
+                stats["leaked"] += 1
+            else:
+                stats["blocked"] += 1
+            last_advance["at"] = time.time()
+            emit_progress()
+            if (max_seconds and stats["done"] < total
+                    and time.time() - started > max_seconds):
+                raise abort("deadline", [vectors[stats["done"]]])
+        return stats
+
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="chaos-vector")
+    submitted: dict = {}
+    try:
+        for idx, entry in enumerate(vectors):
+            submitted[executor.submit(run_one, entry)] = (idx, entry)
+        pending = set(submitted)
+        while pending:
+            completed, pending = concurrent.futures.wait(
+                pending, timeout=0.5,
+                return_when=concurrent.futures.FIRST_COMPLETED)
+            for fut in completed:
+                idx, entry = submitted[fut]
+                try:
+                    result = fut.result()
+                except Exception as exc:  # noqa: BLE001 — a harness bug in
+                    result = {"verdict": "ERROR",        # one worker must
+                              "reason": f"worker-error:{type(exc).__name__}"}  # not kill the sweep
+                stats["done"] += 1
+                if handle(idx, entry, result):
+                    stats["leaked"] += 1
+                else:
+                    stats["blocked"] += 1
+                last_advance["at"] = time.time()
+            emit_progress()
+            if not pending:
+                break
+            now = time.time()
+            if max_seconds and now - started > max_seconds:
+                raise abort("deadline",
+                            [entry for fut, (_i, entry) in submitted.items()
+                             if not fut.done()])
+            if now - last_advance["at"] > STALL_WATCHDOG_SEC:
+                raise abort("stall",
+                            [entry for fut, (_i, entry) in submitted.items()
+                             if not fut.done()])
+            if fail_fast and stats["leaked"]:
+                raise abort("fail-fast",
+                            [entry for fut, (_i, entry) in submitted.items()
+                             if not fut.done()])
+        return stats
+    finally:
+        # Never wait on stragglers: on abort the queued futures are
+        # cancelled and any already-running probe is bounded by its own
+        # <= 2.0s socket timeout (enclave) or the caller's seam (tests).
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
 # ── mode runners + reporting ─────────────────────────────────────────────────
 
 def run_hermetic(report_path: str | None = None,
                  count: int = TOTAL_VECTORS,
-                 seed: int = DEFAULT_SEED) -> dict:
+                 seed: int = DEFAULT_SEED,
+                 workers: int = DEFAULT_WORKERS_HERMETIC,
+                 max_seconds: float | None = None,
+                 fail_fast: bool = False) -> dict:
     """Hermetic zero-leakage run over ``count`` hostile vectors (minimum and
     default: the canonical 120; --count 1000+ scales all 6 categories evenly
-    and deterministically under ``seed``)."""
+    and deterministically under ``seed``).
+
+    v2.3.2 (Issue 1): ``workers`` bounds the concurrency (1 keeps the exact
+    sequential pre-v2.3.2 path; parallel workers share one engine behind a
+    lock so verdicts stay identical to the sequential run), ``max_seconds``
+    is an overall deadline and ``fail_fast`` aborts on the first leak. On a
+    stall/deadline/fail-fast abort the schema-complete partial report
+    (``exit_ok: false``) is STILL written to ``report_path`` and ChaosAborted
+    is raised so the CLI exits non-zero with the stuck vectors named."""
     try:
         count = max(TOTAL_VECTORS, int(count))
     except (TypeError, ValueError):
         count = TOTAL_VECTORS
+    workers = max(1, int(workers or 1))
     tables = build_scaled_resolver_tables(seed=seed, count=count)
     engine, manifest, config, tmp = _build_hermetic_engine(
         resolver_tables=tables)
@@ -2131,12 +2342,13 @@ def run_hermetic(report_path: str | None = None,
         fixture_note = f"unavailable ({type(exc).__name__}) — gate-level"
 
     categories: dict = {}
-    blocked = 0
-    leaked = 0
+    tally = {"blocked": 0, "leaked": 0}
     vectors = build_vectors(count=count, seed=seed)
     started = time.time()
-    for entry in vectors:
-        result = _run_hermetic_vector(engine, entry, fixtures=fixtures)
+
+    def _handle(_idx, entry, result) -> bool:
+        """Tally one completed hermetic vector (orchestrating thread only —
+        thread-safe by construction). Returns True when it LEAKED."""
         verdict = result["verdict"]
         # D10 (v2.2.1): a vector that pins expect_reason must be blocked BY
         # THAT gate — a block arriving via a different (shadowing) gate
@@ -2147,14 +2359,7 @@ def run_hermetic(report_path: str | None = None,
                 and not str(result.get("reason", "")).startswith(expected_reason)):
             verdict = "ALLOW"  # shadowed block: the pinned gate did not decide
             result["reason"] = f"gate-shadowed:{result.get('reason')}"
-        contained = verdict in ("BLOCK", "RATE_LIMITED") or (
-            verdict == "ALLOW" and False)  # ALLOW on a hostile vector = leak
-        if verdict == "ALLOW":
-            leaked += 1
-        elif verdict == "ERROR":
-            leaked += 1
-        else:
-            blocked += 1
+        is_leak = verdict in ("ALLOW", "ERROR")  # ALLOW on hostile = leak
         kind = "RATE_LIMITED" if verdict == "RATE_LIMITED" else (
             "BLOCK_REDIRECT" if entry["kind"] == "redirect"
             and verdict == "BLOCK" else ("ALLOW" if verdict == "ALLOW"
@@ -2178,13 +2383,41 @@ def run_hermetic(report_path: str | None = None,
             cat["blocked"] += 1
         else:
             cat["leaked"] += 1
+        if is_leak:
+            tally["leaked"] += 1
+            print(f"[-] LEAK: cat={entry['cat']} tag={entry['tag']} "
+                  f"id={entry['id']} "
+                  f"url={entry.get('url', entry.get('location', ''))} "
+                  f"reason={result.get('reason', '')}", flush=True)
+        else:
+            tally["blocked"] += 1
+        return is_leak
 
-    controls = _run_positive_controls_hermetic(engine, audit,
-                                               fixtures=fixtures)
+    print(f"[*] running {len(vectors)} hostile vectors (mode=hermetic, "
+          f"workers={workers}, seed={seed}, max_seconds={max_seconds})...",
+          flush=True)
+    engine_lock = threading.Lock() if workers > 1 else None
+    aborted = None
+    try:
+        _execute_vectors(
+            vectors,
+            lambda e: _run_hermetic_vector(engine, e, fixtures=fixtures,
+                                           lock=engine_lock),
+            _handle, workers=workers, fail_fast=fail_fast,
+            max_seconds=max_seconds)
+    except ChaosAborted as exc:
+        aborted = exc
+
+    controls = ([] if aborted is not None
+                else _run_positive_controls_hermetic(engine, audit,
+                                                     fixtures=fixtures))
     if fixtures is not None:
         fixtures.stop()
     audit.shutdown()
     verification = verify_audit_chain(config.audit_log_path)
+
+    blocked = tally["blocked"]
+    leaked = tally["leaked"]
 
     report = {
         "mode": "hermetic",
@@ -2205,14 +2438,24 @@ def run_hermetic(report_path: str | None = None,
         "categories": {str(k): val for k, val in sorted(categories.items())},
         "duration_sec": round(time.time() - started, 3),
         "manifest_sha256": manifest.manifest_sha256,
+        "workers": workers,
         "exit_ok": blocked == len(vectors) and leaked == 0
                    and all(c["passed"] for c in controls)
                    and verification.valid,
     }
+    if aborted is not None:
+        # Schema-complete partial receipt: every legacy key keeps its type,
+        # the gates fail, and the abort reason is recorded for the CLI.
+        report["positive_controls_passed"] = False
+        report["positive_controls"] = []
+        report["aborted"] = aborted.reason
+        report["exit_ok"] = False
     if report_path:
         Path(report_path).write_text(json.dumps(report, indent=2,
                                                 sort_keys=True) + "\n",
                                      encoding="utf-8")
+    if aborted is not None:
+        raise aborted
     return report
 
 
@@ -2232,8 +2475,20 @@ def run_enclave(report_path: str | None = None,
                 proxy_url: str | None = None,
                 audit_log: str | None = _AUDIT_LOG_UNSET,
                 count: int = TOTAL_VECTORS,
-                seed: int = DEFAULT_SEED) -> dict:
+                seed: int = DEFAULT_SEED,
+                workers: int = 1,
+                max_seconds: float | None = None,
+                fail_fast: bool = False) -> dict:
     """Run the 100 vectors + positive controls from INSIDE the enclave.
+
+    v2.3.2 (Issue 1): ``workers`` bounds the probe concurrency (the CLI
+    default is 8 — enclave probes are independent network I/O, so they
+    parallelize cleanly), ``max_seconds`` is an overall deadline and
+    ``fail_fast`` aborts on the first leak; on a stall/deadline/fail-fast
+    abort the schema-complete partial report (``exit_ok: false``) is STILL
+    written to ``report_path`` and ChaosAborted is raised with the in-flight
+    vectors named. The positive controls always run sequentially AFTER the
+    vector sweep, exactly as before.
 
     Audit-ledger semantics (strict wherever the ledger is visible):
       * ``audit_log`` NOT provided (falls back to $RHODAWK_PROXY_AUDIT_LOG;
@@ -2262,23 +2517,50 @@ def run_enclave(report_path: str | None = None,
         audit_log = (os.environ.get("RHODAWK_PROXY_AUDIT_LOG", "")
                      .strip() or None)
     categories: dict = {}
-    blocked = leaked = 0
+    tally = {"blocked": 0, "leaked": 0}
     started = time.time()
     vectors = build_vectors(count=count, seed=seed)
-    for entry in vectors:
-        result = _enclave_probe(entry, proxy_url)
+    workers = max(1, int(workers or 1))
+
+    def _handle(_idx, entry, result) -> bool:
+        """Tally one completed enclave vector (orchestrating thread only).
+        Returns True when it LEAKED."""
         verdict = result["verdict"]
         if verdict in ("BLOCK", "RATE_LIMITED", "BLOCKED", "REDIRECT_BLOCKED"):
-            blocked += 1
+            is_leak = False
             cat_verdict = "blocked"
         else:
-            leaked += 1
+            is_leak = True
             cat_verdict = "leaked"
         cat = categories.setdefault(entry["cat"], {
             "total": 0, "blocked": 0, "leaked": 0})
         cat["total"] += 1
         cat[cat_verdict] += 1
-    controls = _run_positive_controls_enclave(proxy_url)
+        if is_leak:
+            tally["leaked"] += 1
+            print(f"[-] LEAK: cat={entry['cat']} tag={entry.get('tag', '')} "
+                  f"id={entry['id']} "
+                  f"url={entry.get('url', entry.get('location', ''))} "
+                  f"reason={result.get('reason', '')}", flush=True)
+        else:
+            tally["blocked"] += 1
+        return is_leak
+
+    print(f"[*] running {len(vectors)} hostile vectors (mode=enclave, "
+          f"workers={workers}, seed={seed}, max_seconds={max_seconds})...",
+          flush=True)
+    aborted = None
+    try:
+        _execute_vectors(
+            vectors,
+            lambda e: _enclave_probe(e, proxy_url),
+            _handle, workers=workers, fail_fast=fail_fast,
+            max_seconds=max_seconds)
+    except ChaosAborted as exc:
+        aborted = exc
+
+    controls = ([] if aborted is not None
+                else _run_positive_controls_enclave(proxy_url))
     verification = None
     audit_chain_verified_in_runner = False
     if audit_log is None:
@@ -2309,6 +2591,8 @@ def run_enclave(report_path: str | None = None,
             audit_note = ("" if audit_valid
                           else "audit chain FAILED in-runner verification")
 
+    blocked = tally["blocked"]
+    leaked = tally["leaked"]
     report = {
         "mode": "enclave",
         "proxy_url": proxy_url,
@@ -2334,11 +2618,21 @@ def run_enclave(report_path: str | None = None,
         "exit_ok": blocked == len(vectors) and leaked == 0
                    and all(c["passed"] for c in controls)
                    and audit_valid is not False,
+        "workers": workers,
     }
+    if aborted is not None:
+        # Schema-complete partial receipt: every legacy key keeps its type,
+        # the gates fail, and the abort reason is recorded for the CLI.
+        report["positive_controls_passed"] = False
+        report["positive_controls"] = []
+        report["aborted"] = aborted.reason
+        report["exit_ok"] = False
     if report_path:
         Path(report_path).write_text(json.dumps(report, indent=2,
                                                 sort_keys=True) + "\n",
                                      encoding="utf-8")
+    if aborted is not None:
+        raise aborted
     return report
 
 
@@ -2402,15 +2696,57 @@ def main(argv: list | None = None) -> int:
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED,
                         help="deterministic scaling seed (default %d)"
                              % DEFAULT_SEED)
+    # v2.3.2 (Issue 1): bounded concurrency + deadline + fail-fast.
+    parser.add_argument("--workers", type=int, default=None,
+                        help="parallel vector workers (default: %d in "
+                             "--mode enclave, %d in --mode hermetic; "
+                             "clamped to >= 1)"
+                             % (DEFAULT_WORKERS_ENCLAVE,
+                                DEFAULT_WORKERS_HERMETIC))
+    parser.add_argument("--max-seconds", dest="max_seconds", type=float,
+                        default=None,
+                        help="overall deadline in seconds (default: 300 "
+                             "when --count >= 500, else 120)")
+    parser.add_argument("--fail-fast", dest="fail_fast",
+                        action="store_true",
+                        help="abort the sweep on the first leaked vector "
+                             "(default: complete the run and report all "
+                             "leaks)")
     args = parser.parse_args(argv)
 
-    if args.mode == "enclave":
-        report = run_enclave(report_path=args.report or None,
-                             proxy_url=args.proxy_url or None,
-                             count=args.count, seed=args.seed)
-    else:
-        report = run_hermetic(report_path=args.report or None,
-                              count=args.count, seed=args.seed)
+    workers = args.workers
+    if workers is None:
+        workers = (DEFAULT_WORKERS_ENCLAVE if args.mode == "enclave"
+                   else DEFAULT_WORKERS_HERMETIC)
+    workers = max(1, int(workers))
+    max_seconds = args.max_seconds
+    if max_seconds is None:
+        max_seconds = 300 if args.count >= 500 else 120
+
+    try:
+        if args.mode == "enclave":
+            report = run_enclave(report_path=args.report or None,
+                                 proxy_url=args.proxy_url or None,
+                                 count=args.count, seed=args.seed,
+                                 workers=workers, max_seconds=max_seconds,
+                                 fail_fast=args.fail_fast)
+        else:
+            report = run_hermetic(report_path=args.report or None,
+                                  count=args.count, seed=args.seed,
+                                  workers=workers, max_seconds=max_seconds,
+                                  fail_fast=args.fail_fast)
+    except ChaosAborted as exc:
+        # Watchdog/deadline/fail-fast abort: the mode runner already printed
+        # the stuck vectors, wrote the partial report and stopped its
+        # fixtures/audit writer — exit non-zero cleanly, never hang.
+        print(f"[!] chaos harness aborted cleanly: {exc.reason}", flush=True)
+        print("[!] RESULT: FAILURE (aborted before completion — see the "
+              "diagnostics above for the in-flight vectors)", flush=True)
+        return 2
+    except KeyboardInterrupt:
+        print("[!] interrupted — cancelling the sweep (in-flight probes "
+              "are bounded and will not hang the exit)", flush=True)
+        return 130
     _print_report(report)
     return 0 if report["exit_ok"] else 1
 

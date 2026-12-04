@@ -2549,7 +2549,6 @@ def _proxy_start(args):
 
 def _proxy_up(args):
     enclave_mod = _import_proxy_module("enclave")
-    orch = enclave_mod.EnclaveOrchestrator()
     # v2.1.2: resolve the scope authority FIRST (exit 3 on a missing/
     # tampered manifest) — strictly before any Docker/compose interaction.
     manifest = _proxy_manifest_or_exit(args.scope)
@@ -2558,6 +2557,7 @@ def _proxy_up(args):
     profile = (getattr(args, "profile", "") or
                ("reconftw" if getattr(args, "reconftw", False) else "")).strip()
     try:
+        orch = enclave_mod.EnclaveOrchestrator()
         session = orch.up(str(manifest), policy_path=args.policy or None,
                           build=bool(args.build), subnet=args.subnet or None,
                           port=args.port or None, profile=profile or None)
@@ -2575,12 +2575,12 @@ def _proxy_up(args):
 
 def _proxy_down(args):
     enclave_mod = _import_proxy_module("enclave")
-    orch = enclave_mod.EnclaveOrchestrator()
     try:
         # v2.3.2 (fix 7): down resolves <handle|manifest path> the same way
         # `up` does (orchestrator-side normalize_scope_value) and FAILS
         # closed when an explicit scope owns no enclave state — the old
         # silent `[+] enclave down` (rc=0) left both containers running.
+        orch = enclave_mod.EnclaveOrchestrator()
         rc = orch.down(args.scope or None)
     except enclave_mod.EnclaveError as exc:
         _fail_enclave(exc)
@@ -2592,8 +2592,16 @@ def _proxy_down(args):
 
 def _proxy_status(args):
     enclave_mod = _import_proxy_module("enclave")
-    orch = enclave_mod.EnclaveOrchestrator()
-    status = orch.status(args.scope or None)
+    try:
+        orch = enclave_mod.EnclaveOrchestrator()
+        status = orch.status(args.scope or None)
+    except enclave_mod.EnclaveError as exc:
+        # v2.3.2 (Issue 3): status failed closed (RC=1) on a hostile
+        # --scope ("../../etc") but printed a raw traceback; every proxy
+        # handler now reports EnclaveError as the same ONE clean line
+        # _proxy_down/_proxy_exec emit, with zero raw tracebacks.
+        _fail_enclave(exc)
+        sys.exit(2)
     print(json.dumps(status, indent=2, sort_keys=True))
     # Human-readable 3-plane summary (HTTP :8080 / DNS :53 / SOCKS5 :1080).
     for entry in status.get("enclaves") or []:
@@ -2608,7 +2616,6 @@ def _proxy_status(args):
 
 def _proxy_exec(args):
     enclave_mod = _import_proxy_module("enclave")
-    orch = enclave_mod.EnclaveOrchestrator()
     # v2.3.2: strip only the FIRST `--` separator (the conventional
     # "end of rhodawk options" marker) — the old comprehension removed
     # EVERY `--` token, mangling container commands that legitimately
@@ -2621,6 +2628,7 @@ def _proxy_exec(args):
             "-- <command...>")
         sys.exit(2)
     try:
+        orch = enclave_mod.EnclaveOrchestrator()
         rc = orch.exec_in_runner(args.scope, cmd)
     except enclave_mod.EnclaveError as exc:
         _fail_enclave(exc)
@@ -2667,6 +2675,15 @@ def _proxy_chaos_test(args):
         argv += ["--count", str(int(args.count))]
     if getattr(args, "seed", None):
         argv += ["--seed", str(int(args.seed))]
+    # v2.3.2 (Issue 1): bounded concurrency + deadline + fail-fast pass
+    # straight through to the harness (harness-side defaults apply when
+    # unset: workers 8 enclave / 1 hermetic; deadline 300s at count >= 500).
+    if getattr(args, "workers", None):
+        argv += ["--workers", str(int(args.workers))]
+    if getattr(args, "max_seconds", None):
+        argv += ["--max-seconds", str(args.max_seconds)]
+    if getattr(args, "fail_fast", False):
+        argv += ["--fail-fast"]
     sys.exit(chaos_mod.main(argv))
 
 
@@ -3419,6 +3436,17 @@ def main():
     p_proxy_chaos.add_argument("--seed", type=int, default=20261202,
                                help="Deterministic scaling seed "
                                     "(default 20261202)")
+    # v2.3.2 (Issue 1): live progress + bounded concurrency + stall watchdog.
+    p_proxy_chaos.add_argument("--workers", type=int, default=None,
+                               help="Parallel vector workers (default: 8 "
+                                    "enclave, 1 hermetic)")
+    p_proxy_chaos.add_argument("--max-seconds", dest="max_seconds",
+                               type=float, default=None,
+                               help="Overall deadline in seconds (default: "
+                                    "300 when --count >= 500, else 120)")
+    p_proxy_chaos.add_argument("--fail-fast", dest="fail_fast",
+                               action="store_true",
+                               help="Abort on the first leaked vector")
 
     p_proxy_pi = proxy_sub.add_parser(
         "pi-test",
