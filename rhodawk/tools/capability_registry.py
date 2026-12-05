@@ -471,7 +471,22 @@ def rebuild(write: bool = True) -> dict:
             os.chmod(path.parent, 0o700)
         except OSError:
             pass
-        path.write_text(json.dumps(mapping, indent=2, sort_keys=True) + "\n",
+        # Read-modify-write: this file is SHARED — install_tools.sh --browser
+        # records "chromium_path" (and other writers may add their own keys)
+        # into the same capabilities.json. Preserve every key this invocation
+        # does not own; drop only capability IDs, which are re-evaluated below
+        # (this also prunes IDs that no longer exist in CAPABILITIES). Never
+        # wholesale-overwrite — that silently wiped chromium_path on every
+        # --rtw-deps run (live repro: --browser sets it, --rtw-deps clobbers).
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(existing, dict):
+                existing = {}
+        except (OSError, ValueError):
+            existing = {}
+        merged = {k: v for k, v in existing.items() if k not in CAPABILITIES}
+        merged.update(mapping)
+        path.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n",
                         encoding="utf-8")
         # Sidecar detail (never in the mapping itself — the mapping shape is
         # part of the cross-runtime contract).
