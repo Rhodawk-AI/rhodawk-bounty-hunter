@@ -29,13 +29,20 @@ function isExecutable(filePath) {
 
 const EXTS = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
 
-// Directories this wrapper itself lives in (Layer 1C, live-sandbox finding):
-// under `npx -y @rhodawkai/bounty-hunter` the temp install's
-// node_modules/.bin/rhodawk IS this wrapper, so that PATH entry must never
-// reach child processes — otherwise pipx/uvx see "rhodawk" already on PATH
-// (the wrapper, not the Python CLI) and print a confusing
-// "⚠️ rhodawk is already on your PATH ... Downloading and running anyway."
-// warning on every invocation of a blank machine.
+// Directories this wrapper itself lives in (Layer 1C): derived STRICTLY from
+// this script's own paths (resolved + realpath), so `npx -y` temp installs
+// and local node_modules copies never leak the wrapper's own install dir
+// into child PATH. Deliberately NOT derived from argv[1] or from a PATH
+// scan: npm global installs put a `rhodawk` symlink into a SHARED system bin
+// dir (/usr/bin, /usr/local/bin — via npm's default prefix, and /bin via
+// merged-usr), and stripping whole directories just because a symlink to us
+// lives there hid unrelated binaries (nmap, jq, git) from every child —
+// `rhodawk doctor` run under the npm wrapper then falsely reported
+// "Core binaries missing: nmap, jq" and the reconFTW checkout as "not a git
+// checkout — pinned commit unknown" (git not found). Recursion stays
+// fail-closed via the RHODAWK_NPM_WRAPPER guard, and findExternalCmd()
+// realpath-skips wrapper copies when chaining to the real Python CLI /
+// uvx / pipx, so neither depends on whole-directory stripping here.
 function wrapperDirs() {
   const dirs = new Set();
   const add = (d) => {
@@ -47,31 +54,8 @@ function wrapperDirs() {
       }
     }
   };
-  try {
-    add(path.dirname(process.argv[1]));
-  } catch {
-    /* argv[1] may be odd under embedded runners */
-  }
   add(path.dirname(SELF_RESOLVED));
   add(path.dirname(SELF_REAL));
-  // plus any PATH entry whose `rhodawk` resolves to this wrapper itself
-  const pathDirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
-  for (const dir of pathDirs) {
-    for (const ext of EXTS) {
-      const candidate = path.join(dir, "rhodawk" + ext);
-      if (!isExecutable(candidate)) continue;
-      let real;
-      try {
-        real = fs.realpathSync(candidate);
-      } catch {
-        continue;
-      }
-      if (real === SELF_REAL || real === SELF_RESOLVED) {
-        add(dir);
-        break;
-      }
-    }
-  }
   return dirs;
 }
 

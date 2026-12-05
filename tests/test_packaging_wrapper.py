@@ -177,11 +177,20 @@ def test_wrapper_sanitizes_path_and_invokes_uvx_first(npx_sandbox):
     assert log["args"] == ["--from", "rhodawk-bounty-hunter", "rhodawk",
                            "doctor", "--json"], log["args"]
     assert log["count"] == 5
-    # THE regression: the wrapper's own node_modules/.bin must NOT reach the
-    # child PATH (pipx/uvx would see the wrapper as an installed rhodawk and
-    # print the "already on your PATH" warning).
-    assert str(sb["wrapper_dir"]) not in log["path"], \
-        f"wrapper dir leaked into child PATH: {log['path']}"
+    # v2.3.4 fix (npm-doctor-path): ONLY the wrapper's own __dirname is
+    # stripped from the child PATH. The node_modules/.bin dir merely hosts a
+    # `rhodawk` symlink to the wrapper — it is a SHARED bin dir (exactly like
+    # /usr/bin after a default-prefix `npm install -g`, which also holds
+    # nmap/jq/git) and MUST stay: stripping whole dirs because a wrapper
+    # symlink lives there made `rhodawk doctor` under the npm wrapper falsely
+    # report "Core binaries missing: nmap, jq" and the reconFTW checkout as
+    # "not a git checkout — pinned commit unknown". Its PRESENCE here is the
+    # regression guard against reintroducing the over-broad argv[1]/PATH-scan
+    # strip; the RHODAWK_NPM_WRAPPER recursion guard and findExternalCmd()'s
+    # realpath self-skip keep runners safe without whole-dir stripping (the
+    # only trade-off is pipx/uvx's cosmetic "already on your PATH" warning).
+    assert str(sb["wrapper_dir"]) in log["path"], \
+        f"shared shim dir wrongly stripped from child PATH: {log['path']}"
     assert str(sb["stubs"]) in log["path"], "stub dir must stay on child PATH"
 
 
@@ -193,8 +202,12 @@ def test_wrapper_falls_back_to_pipx_when_uvx_absent(npx_sandbox):
     log = _read_stub_log(stub_out)
     assert log["args"] == ["run", "--spec", "rhodawk-bounty-hunter", "rhodawk",
                            "status"], log["args"]
-    assert str(sb["wrapper_dir"]) not in log["path"], \
-        f"wrapper dir leaked into child PATH: {log['path']}"
+    # v2.3.4 fix (npm-doctor-path): the .bin dir hosting the wrapper symlink
+    # is a SHARED bin dir and must stay on the child PATH (full rationale in
+    # test_wrapper_sanitizes_path_and_invokes_uvx_first) — only the wrapper's
+    # own __dirname is stripped now.
+    assert str(sb["wrapper_dir"]) in log["path"], \
+        f"shared shim dir wrongly stripped from child PATH: {log['path']}"
 
 
 def test_wrapper_chains_to_real_rhodawk_without_runners(npx_sandbox):
@@ -211,8 +224,12 @@ def test_wrapper_chains_to_real_rhodawk_without_runners(npx_sandbox):
     log = _read_stub_log(stub_out)
     # args forwarded verbatim, no uvx/pipx wrapping (no recursion loop)
     assert log["args"] == ["hunt", "target.example"], log["args"]
-    assert str(sb["wrapper_dir"]) not in log["path"], \
-        f"wrapper dir leaked into child PATH: {log['path']}"
+    # v2.3.4 fix (npm-doctor-path): the .bin dir hosting the wrapper symlink
+    # is a SHARED bin dir and must stay on the child PATH (full rationale in
+    # test_wrapper_sanitizes_path_and_invokes_uvx_first); the wrapper still
+    # chains to the REAL rhodawk via findExternalCmd()'s realpath self-skip.
+    assert str(sb["wrapper_dir"]) in log["path"], \
+        f"shared shim dir wrongly stripped from child PATH: {log['path']}"
 
 
 def test_wrapper_clear_hint_and_exit_1_when_nothing_installed(npx_sandbox):
@@ -233,11 +250,12 @@ def test_wrapper_clear_hint_and_exit_1_when_nothing_installed(npx_sandbox):
 
 def test_wrapper_via_node_invocation_also_sanitizes_path(npx_sandbox):
     """Direct `node npm/bin/rhodawk.js` (no npx symlink) with a wrapper-copy
-    dir on PATH: the realpath-match rule must strip that dir too."""
+    dir on PATH: only the wrapper's own __dirname is stripped; the shared
+    shim dir must survive on the child PATH (v2.3.4 npm-doctor-path fix)."""
     sb = npx_sandbox
     proc, stub_out = _run_wrapper(sb, ["doctor"], direct=False)
     assert proc.returncode == 7, proc.stderr
     log = _read_stub_log(stub_out)
     assert log["args"][0] == "--from"  # uvx preferred, blank-box fallback
-    assert str(sb["wrapper_dir"]) not in log["path"], \
-        f"wrapper copy dir leaked into child PATH: {log['path']}"
+    assert str(sb["wrapper_dir"]) in log["path"], \
+        f"shared shim dir wrongly stripped from child PATH: {log['path']}"
