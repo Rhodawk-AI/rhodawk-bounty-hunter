@@ -486,8 +486,25 @@ def rebuild(write: bool = True) -> dict:
     mapping = {cap_id: ev["state"] for cap_id, ev in evaluations.items()}
     if write:
         path = capabilities_path()
+        # Read-modify-write: this file is SHARED — install_tools.sh --browser
+        # records "chromium_path" (and other writers may add their own keys)
+        # into the same capabilities.json. Preserve every key this invocation
+        # does not own; drop only capability IDs, which are re-evaluated below
+        # (this also prunes IDs that no longer exist in CAPABILITIES). Never
+        # wholesale-overwrite — that silently wiped chromium_path on every
+        # --rtw-deps run (live repro: --browser sets it, --rtw-deps clobbers).
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(existing, dict):
+                existing = {}
+        except (OSError, ValueError):
+            existing = {}
+        merged = {k: v for k, v in existing.items() if k not in CAPABILITIES}
+        merged.update(mapping)
+        # _write_private_text keeps the 0600 mode from the QA Stage-1 fix
+        # (created 0600 from the start, looser pre-existing files tightened).
         _write_private_text(
-            path, json.dumps(mapping, indent=2, sort_keys=True) + "\n")
+            path, json.dumps(merged, indent=2, sort_keys=True) + "\n")
         # Sidecar detail (never in the mapping itself — the mapping shape is
         # part of the cross-runtime contract).
         meta = {"generated": _utcnow(), "rtw": check_rtw_repo(),
