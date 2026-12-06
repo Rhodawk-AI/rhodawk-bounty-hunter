@@ -1092,6 +1092,25 @@ _rtw_shallow_fetch() {
 install_rtw_capability_delegation() {
     local rtw_home="${RTW_HOME:-$HOME/Tools/reconftw}"
     local rtw_pin="39252113a854bdac0b785f144b9fae1fa8ca35fc"
+    # QA Stage 2-4 (Fix 4B — host rtw_home leak): an RTW_HOME inherited from
+    # the surrounding environment (e.g. /root/Tools/reconftw from an earlier
+    # root install) must never leak into an install whose HOME was overridden
+    # to a sandbox. ONLY a path inside ANOTHER user's home directory counts
+    # as a leak — a deliberate custom checkout (/opt/reconftw, a test tmp
+    # dir) stays honored, as does anything inside the active HOME.
+    if [ -n "${RTW_HOME:-}" ] && command -v getent >/dev/null 2>&1; then
+        while IFS= read -r _user_home; do
+            [ -n "$_user_home" ] || continue
+            [ "$_user_home" = "$HOME" ] && continue
+            case "$rtw_home" in
+                "$_user_home"|"$_user_home"/*)
+                    echo "[i] RTW_HOME=${RTW_HOME} points inside another user's home ($_user_home) while HOME is overridden — using $HOME/Tools/reconftw for this install"
+                    rtw_home="$HOME/Tools/reconftw"
+                    break
+                    ;;
+            esac
+        done < <(getent passwd | cut -d: -f6 | sort -u)
+    fi
     # B-3: air-gapped / offline opt-out — --no-rtw or RHODAWK_SKIP_RTW=1 skips
     # the external reconFTW fetch entirely. A missing clone is NOT an error:
     # the fork runs exactly as upstream (gap-fill silently skipped).
@@ -1138,13 +1157,23 @@ install_rtw_capability_delegation() {
         || echo "[!] could not chmod +x $rtw_home/reconftw.sh"
     if command -v python3 >/dev/null 2>&1; then
         RTW_HOME_PERSIST="$rtw_home" python3 - <<'PY' \
-            || echo "[!] could not persist rtw_home to ~/.rhodawk/config.json"
+            || echo "[!] could not persist rtw_home to config.json"
 import json
 import os
 from pathlib import Path
 
-cfg_path = Path(os.environ.get("RHODAWK_CONFIG_FILE")
-                or Path.home() / ".rhodawk" / "config.json")
+# QA Stage 2-4 (Fix 4B): persist to the path the runtime actually reads —
+# $RHODAWK_HOME/config.json when RHODAWK_HOME is set (mirrors
+# engine._config_file_path), else ~/.rhodawk/config.json. The old
+# unconditional Path.home()/.rhodawk ignored an overridden RHODAWK_HOME, so
+# the sandboxed runtime never saw the persisted rtw_home.
+_rh = os.environ.get("RHODAWK_HOME", "").strip()
+if os.environ.get("RHODAWK_CONFIG_FILE"):
+    cfg_path = Path(os.environ["RHODAWK_CONFIG_FILE"]).expanduser()
+elif _rh:
+    cfg_path = Path(_rh).expanduser() / "config.json"
+else:
+    cfg_path = Path.home() / ".rhodawk" / "config.json"
 try:
     cfg = json.loads(cfg_path.read_text())
     if not isinstance(cfg, dict):
@@ -1156,6 +1185,7 @@ cfg_path.parent.mkdir(parents=True, exist_ok=True)
 fd = os.open(str(cfg_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w") as f:
     f.write(json.dumps(cfg, indent=2))
+    f.write("\n")
 os.chmod(str(cfg_path), 0o600)
 print(f"[+] rtw_home persisted to {cfg_path}")
 PY
@@ -1173,18 +1203,29 @@ install_rtw_capability_delegation
 # ── Multi-platform credential bootstrap (Commit 1) ────────────────────────────
 # At the end of ./install.sh, new users configure every supported
 # platform/tool credential (HackerOne, Bugcrowd, Intigriti, YesWeHack, PDCP,
-# Chaos, LLM keys) right at bootstrap. The wizard writes ~/.rhodawk/.env
-# (chmod 600, dir 700); skipped fields are saved blank so the file can be
-# edited later. Skipped when --non-interactive is passed, when stdin is not a
-# TTY (CI / piped installs), or when the module is missing —
-# `python3 rhodawk/tools/credentials.py --setup` can be run at any time.
-if [ "$NONINTERACTIVE" != "1" ] && [ -t 0 ] && command -v python3 >/dev/null 2>&1 \
+# Chaos, LLM keys) right at bootstrap. The wizard writes the managed vault
+# ($RHODAWK_HOME/.env when set, else ~/.rhodawk/.env) (chmod 600, dir 700);
+# skipped fields are saved blank so the file can be edited later. Skipped
+# when --non-interactive is passed, when EITHER stdin OR stdout is not a TTY
+# (QA Stage 2-4 Fix 4A: a redirected stdout with a TTY stdin used to launch
+# the wizard and hang forever on the first prompt), or when the module is
+# missing — `python3 rhodawk/tools/credentials.py --setup` can be run at any
+# time.
+if [ "$NONINTERACTIVE" != "1" ] && [ -t 0 ] && [ -t 1 ] \
+   && command -v python3 >/dev/null 2>&1 \
    && [ -f "$SCRIPT_DIR/rhodawk/tools/credentials.py" ]; then
     echo ""
     echo "─────────────────────────────────────────────"
     echo "  Credential bootstrap (platform API keys)"
     echo "─────────────────────────────────────────────"
-    echo "  Writes ~/.rhodawk/.env (chmod 600). Press Enter to skip a field;"
+    # QA Stage 2-4 (Fix 4A): print the ACTUAL resolved vault path — a
+    # hardcoded ~/.rhodawk/.env lied whenever $RHODAWK_HOME was overridden.
+    if [ -n "$RHODAWK_HOME" ]; then
+        _vault_display="$RHODAWK_HOME/.env"
+    else
+        _vault_display="$HOME/.rhodawk/.env"
+    fi
+    echo "  Writes $_vault_display (chmod 600). Press Enter to skip a field;"
     echo "  skipped keys are stored blank for later editing."
     echo ""
     python3 "$SCRIPT_DIR/rhodawk/tools/credentials.py" --setup \

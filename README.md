@@ -34,6 +34,10 @@
 pipx install rhodawk-bounty-hunter
 #   uv tool install rhodawk-bounty-hunter
 #   pip install rhodawk-bounty-hunter
+#   ^ Debian 12+ / Ubuntu 24.04+ (PEP 668 "externally-managed-environment"):
+#     bare `pip install` outside a virtualenv fails with
+#     "error: externally-managed-environment". Use pipx / uv tool, or run
+#     pip inside a virtualenv (`python3 -m venv .venv && . .venv/bin/activate`).
 
 # 🧠 2. Configure an AI provider (Ollama = free & fully offline)
 rhodawk setup
@@ -121,12 +125,20 @@ Every new install should pass this before touching a live target. It sends
 
 ```bash
 rhodawk --version && rhodawk-agent --version
-rhodawk doctor                              # PASS/WARN/FAIL, <5s
+rhodawk doctor                              # PASS/WARN/SKIP/FAIL, <5s
 rhodawk proxy chaos-test --mode hermetic    # hostile multi-plane vectors (HTTP+DNS+SOCKS5), offline
 #   chaos-test defaults to 120 vectors; --count scales deterministically to
 #   1,000+ across all 6 hostile categories (--seed, default 20261202)
 rhodawk proxy pi-test --mode hermetic       # offline 14-control prompt-injection containment & allow-path proof
 ```
+
+> `rhodawk doctor` is **strictly offline** — it makes zero outbound network
+> packets, even when an LLM provider key (e.g. `NVIDIA_API_KEY`) is set:
+> provider configuration is checked locally only. The live LLM readiness
+> probe is opt-in: `rhodawk doctor --probe-llm` (one outbound API call).
+> Optional/keyless/unconfigured features are reported as `[SKIP]`
+> (informational) — `rhodawk doctor --strict` exits 0 on a clean, valid,
+> keyless install and exits 1 only on real warnings or failures.
 
 Optional local practice lab (requires a `git clone` checkout — it is not
 shipped in the PyPI/npm package):
@@ -159,6 +171,10 @@ sudo apt install golang python3 jq
 pipx install rhodawk-bounty-hunter                    # recommended
 uv tool install rhodawk-bounty-hunter                 # or
 pip install rhodawk-bounty-hunter                     # or
+#   ^ Debian 12+ / Ubuntu 24.04+ (PEP 668 "externally-managed-environment"):
+#     bare `pip install` outside a virtualenv fails with
+#     "error: externally-managed-environment". Use pipx / uv tool, or run
+#     pip inside a virtualenv (`python3 -m venv .venv && . .venv/bin/activate`).
 
 # Local scope-enforcement PEP support (mitmproxy + dnspython):
 pipx install 'rhodawk-bounty-hunter[proxy]'
@@ -561,7 +577,7 @@ while scanners execute inside the 3-plane enclave.
 | `rhodawk models` | `m` | List models for the active provider |
 | `rhodawk status` | `s` | Show hunt pipeline status (+ 24h token spend summary when telemetry exists) |
 | `rhodawk telemetry [--target T] [--days N] [--json]` | `telem` | Token/USD spend report per target — turns, tokens, estimated cost, avg cost/turn, WITHIN_BUDGET / OVER_BUDGET vs the $5.00/day default (v2.3.0); `--json` emits clean banner-free JSON straight from line 1 of stdout, directly pipeable to `jq` (no `--no-banner` needed) |
-| `rhodawk doctor [--strict] [-q/--quiet]` | | PASS/WARN/FAIL environment diagnostic |
+| `rhodawk doctor [--strict] [-q/--quiet] [--probe-llm]` | | PASS/WARN/SKIP/FAIL environment diagnostic — offline by default (zero packets); `--probe-llm` opts in to the live LLM readiness probe; `--strict` exits 1 on WARN rows (SKIP rows never fail it) |
 | `rhodawk chat` | `ask` | Interactive AI shell |
 | `rhodawk scope-compile [<handle>] [--domain PAT\|--patterns PAT] [--exclude PAT] [--handle H] [--output] [--h1scope-csv] [--huntdeck-db] [--bbscope-cache]` | `sc` | Compile a SHA-256 scope manifest — HackerOne: authenticated paginated REST with a keyless public fallback; Bugcrowd/Intigriti/YesWeHack URLs auto-detected and compiled keyless via the hourly `bounty-targets-data` dump (exact handle match); `[<handle>]` is OPTIONAL in pattern mode — `--domain '*.target.com' [--exclude …] [--handle H]` seals a valid manifest for custom/self-owned targets with no platform program (v2.3.2) |
 | `rhodawk recon <target> [--quick] [--engine {auto,reconftw,native}] [--fast] [--mode {r,p,s,n,w,a,z}] [--sandbox] [--proxy URL] [--scope-manifest PATH] [--scope-domain PAT] [--scope-exclude PAT] [--js-crawl] [--no-scope-check]` | `r` | Scoped recon + AI surface analysis (`--engine reconftw --sandbox` = full reconFTW in the 3-plane enclave) |

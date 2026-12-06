@@ -28,16 +28,17 @@ def _run_doctor(tmp_path: Path) -> subprocess.CompletedProcess:
         cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
 
 
-def test_doctor_missing_reconftw_is_warn_not_fail(tmp_path):
+def test_doctor_missing_reconftw_is_skip_not_fail(tmp_path):
     proc = _run_doctor(tmp_path)
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0, f"doctor exited {proc.returncode}:\n{out[-800:]}"
     assert "[FAIL]" not in out, f"unexpected FAIL line:\n{out[-800:]}"
     assert "reconFTW checkout" in out  # still reported
-    # and the line is a WARN, not a FAIL
+    # QA Stage-1 (Bug 3): an absent OPTIONAL checkout is informational SKIP,
+    # not a WARN — `rhodawk doctor --strict` must exit 0 without it.
     for line in out.splitlines():
         if "reconFTW checkout" in line:
-            assert "WARN" in line or "PASS" in line
+            assert "SKIP" in line or "PASS" in line
 
 
 def test_doctor_exit_code_counts_only_fails(tmp_path):

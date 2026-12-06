@@ -580,6 +580,46 @@ class TestBug14UninstallMcp:
         assert "permissions" in data  # unrelated settings untouched
         assert not (settings.parent / "settings.json.bak").exists()
 
+    def test_agent_mcp_removes_first_merge_bak_without_rhodawk_marker(
+            self, tmp_path):
+        """QA Stage 2-4 Fix 2 (S12_uninst_mcp_merge): install.sh's atomic
+        merge writes settings.json.bak as a snapshot of the PRE-merge file.
+        On a first merge into a user file that never contained rhodawk, the
+        snapshot carries NO rhodawk string — the old grep -qi rhodawk guard
+        skipped it and the .bak survived every --agent mcp uninstall. The
+        .bak must be removed while every other user entry stays intact."""
+        root = tmp_path / ".claude"
+        root.mkdir(parents=True)
+        settings = root / "settings.json"
+        settings.write_text(json.dumps({
+            "permissions": {"allow": ["Bash(ls:*)"]},
+            "mcpServers": {
+                "rhodawk": {"command": "rhodawk", "args": ["mcp", "serve"]},
+                "existing-user-server": {"command": "user-cmd", "args": []},
+            },
+        }, indent=2))
+        # The real installer artifact: pre-merge snapshot WITHOUT any
+        # rhodawk reference (the grep guard could never match it).
+        (root / "settings.json.bak").write_text(json.dumps({
+            "permissions": {"allow": ["Bash(ls:*)"]},
+            "mcpServers": {
+                "existing-user-server": {"command": "user-cmd", "args": []},
+            },
+        }, indent=2))
+        proc = subprocess.run(
+            ["bash", str(UNINSTALL), "--agent", "mcp", "--yes"],
+            capture_output=True, text=True, timeout=60, cwd=str(REPO_ROOT),
+            env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path),
+                 "RHODAWK_HOME": str(tmp_path / "rhodawk-home")})
+        assert proc.returncode == 0
+        data = json.loads(settings.read_text())
+        assert "rhodawk" not in data.get("mcpServers", {})
+        assert data["mcpServers"]["existing-user-server"]["command"] == "user-cmd", \
+            "existing user MCP server must be preserved"
+        assert "permissions" in data
+        assert not (root / "settings.json.bak").exists(), \
+            "installer-created settings.json.bak residue must be removed"
+
     def test_unsupported_before_fix_now_supported(self, tmp_path):
         proc = subprocess.run(
             ["bash", str(UNINSTALL), "--agent", "mcp", "--yes"],

@@ -825,3 +825,80 @@ class TestRuntimePinVerification:
             allow_unscoped=True)
         assert result["status"] in ("COMPLETED_WITH_FINDINGS",
                                     "COMPLETED_EMPTY"), result["reason"]
+
+
+# ── Fix 5 (QA Stage 2-4): -version probe noise ────────────────────────────────
+
+def _make_probe_tool(tmp_path, name, *, exit_code, stdout, stderr=""):
+    """A stand-in binary for probe_version tests.
+
+    Built by explicit concatenation (not textwrap.dedent): the quoted
+    stdout/stderr strings may contain real newlines, which breaks dedent's
+    line-structure detection and leaves the shebang indented (execve ENOEXEC
+    -> every probe raises OSError for the wrong reason)."""
+    path = tmp_path / name
+    path.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s' {shlex.quote(stdout)}\n"
+        f"printf '%s' {shlex.quote(stderr)} >&2\n"
+        f"exit {exit_code}\n"
+    )
+    path.chmod(0o755)
+    return path
+
+
+def test_probe_version_rejects_error_text_and_usage_banners(tmp_path):
+    """Fix 5 (QA Stage 2-4): tools that do not support -version must not
+    surface error text or usage banners as their version — live repro:
+    'jq: Unknown option -version', 'anew: flag provided but not defined:
+    -version', 'puredns: Usage:', \"jsluice: unknown shorthand flag: 'v'
+    in -version\". probe_version returns None for all of them."""
+    noisy = [
+        ("jq-like", 2, "", "jq: Unknown option -version\n"),
+        ("anew-like", 2, "", "flag provided but not defined: -version\n"),
+        ("puredns-like", 1, "Usage:\n  puredns [command]\n", ""),
+        ("jsluice-like", 1, "", "unknown shorthand flag: 'v' in -version\n"),
+    ]
+    for name, code, out, err in noisy:
+        path = _make_probe_tool(tmp_path, name, exit_code=code,
+                                stdout=out, stderr=err)
+        assert reg.probe_version(name, str(path)) is None, \
+            f"{name} must not report error text as a version"
+
+
+def test_probe_version_accepts_clean_version_lines(tmp_path):
+    """A tool that answers a conventional flag with exit 0 keeps its clean
+    version line (stdout preferred, digit-bearing, first line)."""
+    path = _make_probe_tool(tmp_path, "clean-like", exit_code=0,
+                            stdout="v9.9.9\n", stderr="")
+    assert reg.probe_version("clean-like", str(path)) == "v9.9.9"
+    path = _make_probe_tool(tmp_path, "prefixed-like", exit_code=0,
+                            stdout="nuclei-like v3.3.7\nnoise\n", stderr="")
+    assert reg.probe_version("prefixed-like", str(path)) == "nuclei-like v3.3.7"
+    # stderr-only output with exit 0 but no digits -> rejected (banner risk)
+    path = _make_probe_tool(tmp_path, "art-like", exit_code=0,
+                            stdout="", stderr="some banner\n")
+    assert reg.probe_version("art-like", str(path)) is None
+
+
+def test_install_capability_display_falls_back_to_installed(tmp_path,
+                                                            monkeypatch,
+                                                            capsys):
+    """Fix 5: a tool whose version probe comes back empty displays a plain
+    'installed' instead of error text / usage banners."""
+    noisy = _make_probe_tool(tmp_path, "noisy-tool", exit_code=2, stdout="",
+                             stderr="noisy-tool: Unknown option -version\n")
+    monkeypatch.setattr(reg, "which_tool", lambda tool: str(noisy))
+    spec = type("Spec", (), {})()
+    spec.required_tools = ["noisy-tool"]
+    spec.optional_tools = []
+    spec.rtw_function = "display test"
+    monkeypatch.setitem(reg.CAPABILITIES, "DISPLAY_TEST_CAP", spec)
+    spec = reg.CAPABILITIES["DISPLAY_TEST_CAP"]
+    # NATIVE check bypass: evaluate the display path directly
+    rc = reg.install_capability("DISPLAY_TEST_CAP")
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "noisy-tool already on PATH" in out
+    assert "— installed" in out
+    assert "Unknown option" not in out

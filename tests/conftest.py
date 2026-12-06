@@ -32,14 +32,10 @@ def _isolated_rhodawk_config(tmp_path, monkeypatch):
     different home still overrides these itself (fixture ordering: this
     autouse fixture runs first).
 
-    RHODAWK_ROOT_SECRETS_FILE (v2.0.5 test isolation): points the legacy
-    /root/.secrets/h1_api fallback (credentials.legacy_root_secrets_file())
-    at a nonexistent tmp_path location. On a production VPS that file holds
-    LIVE HackerOne credentials — pytest must never read or print them (they
-    leaked into assertion diffs before this guard). The env var (not just a
-    module setattr) is used so subprocess-based tests inherit the isolation
-    too. Tests that specifically exercise the legacy path re-point this var
-    at their own tmp_path fixture file."""
+    The retired /root/.secrets/h1_api fallback no longer exists in
+    credentials.py (QA Stage-1 isolation fix), so no host-secrets isolation
+    env var is needed anymore: with RHODAWK_HOME pinned to tmp_path the
+    loaders read only the isolated vault."""
     monkeypatch.setenv("RHODAWK_CONFIG_FILE",
                        str(tmp_path / "no-config.json"))
     # Note: the pinned directories are NOT pre-created — every writer in the
@@ -48,8 +44,6 @@ def _isolated_rhodawk_config(tmp_path, monkeypatch):
     monkeypatch.setenv("RHODAWK_HOME", str(tmp_path / "rhodawk-home"))
     monkeypatch.setenv("RECON_OUT_DIR", str(tmp_path / "rhodawk-home" / "recon"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
-    monkeypatch.setenv("RHODAWK_ROOT_SECRETS_FILE",
-                       str(tmp_path / "no-host-root-secrets" / "h1_api"))
 
 
 @pytest.fixture

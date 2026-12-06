@@ -46,6 +46,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -277,21 +278,42 @@ def which_tool(tool: str) -> Optional[str]:
     return shutil.which(tool)
 
 
+def _looks_like_version(line: str) -> bool:
+    """QA Stage 2-4 (Fix 5): a clean version line carries a digit (v3.0.0,
+    2.3.3, 'nuclei v3.3.7', 'Version: 1.2.3'). Error text ('jq: Unknown
+    option -version'), Go flag errors ("flag provided but not defined"),
+    usage screens and ASCII banners are rejected so they never surface as
+    a tool's version."""
+    return bool(line) and len(line) <= 120 and re.search(r"\d", line) is not None
+
+
 def probe_version(tool: str, path: str) -> Optional[str]:
     """Best-effort version probe (`tool -version` / `--version` / `-V`).
 
-    Returns the first non-empty output line, or None when the binary does not
+    Returns the first clean version line, or None when the binary does not
     answer any conventional flag within the timeout. Never raises.
-    """
+
+    QA Stage 2-4 (Fix 5): the old probe returned the first output line
+    REGARDLESS of the tool's exit code, so tools that do not support
+    `-version` surfaced their error text or usage banner as the "version"
+    (live repro: 'jq: Unknown option -version', 'anew: flag provided but
+    not defined: -version', 'puredns: Usage:', "jsluice: unknown shorthand
+    flag: 'v' in -version"). The probe now (a) requires exit code 0 and
+    (b) accepts only a clean version-shaped line — callers fall back to a
+    plain 'installed' display instead of error noise."""
     for flag in ("-version", "--version", "-V"):
         try:
             proc = subprocess.run(
                 [path, flag], capture_output=True, text=True, timeout=15,
                 shell=False,
             )
-            out = (proc.stdout or "").strip() or (proc.stderr or "").strip()
-            if out:
-                return out.splitlines()[0].strip()
+            if proc.returncode != 0:
+                continue
+            out = (proc.stdout or "").strip()
+            for line in out.splitlines() or []:
+                line = line.strip()
+                if _looks_like_version(line):
+                    return line
         except (OSError, subprocess.SubprocessError):
             continue
     return None
@@ -345,9 +367,8 @@ def record_pin(tool: str, pin: str) -> None:
     except (OSError, ValueError):
         meta = {}
     meta.setdefault("recorded_pins", {})[tool] = pin
-    meta_path.parent.mkdir(parents=True, exist_ok=True)
-    meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n",
-                         encoding="utf-8")
+    _write_private_text(meta_path,
+                        json.dumps(meta, indent=2, sort_keys=True) + "\n")
 
 
 def rtw_pin_for(tool: str) -> str:
@@ -443,12 +464,26 @@ def evaluate_capability(cap_id: str, rtw: Optional[dict] = None) -> dict:
 
 
 def _missing_reason(missing_tools: List[str], missing_env: List[str]) -> str:
+    """Actionable reason string, differentiated by WHAT is missing
+    (QA Stage 2-4 Fix 3): neither --install-capability nor --rtw-deps can
+    set an env key, so an env-only gap must point at
+    `export KEY=...` / `rhodawk setup` — never at a binary installer."""
     parts = []
     if missing_tools:
         parts.append("missing binaries: " + ", ".join(missing_tools))
     if missing_env:
         parts.append("missing env keys: " + ", ".join(missing_env))
-    return "; ".join(parts) + " — run: capability_registry.py --install-capability <id>"
+    env_hint = ", ".join(f"export {k}=..." for k in missing_env)
+    if missing_tools and not missing_env:
+        return "; ".join(parts) + " — run: capability_registry.py --install-capability <id>"
+    if missing_env and not missing_tools:
+        return ("; ".join(parts)
+                + f" — run: {env_hint} (or: rhodawk setup)")
+    if missing_tools and missing_env:
+        return ("; ".join(parts)
+                + " — binaries: capability_registry.py --install-capability <id>"
+                + f"; env: {env_hint} (or: rhodawk setup)")
+    return "; ".join(parts)
 
 
 def evaluate_all() -> dict:
@@ -459,6 +494,27 @@ def evaluate_all() -> dict:
 
 # ── Persistence (step 5) ──────────────────────────────────────────────────────
 
+def _write_private_text(path: Path, text: str) -> None:
+    """Write a runtime state file under the data home as 0600 (Bug 4B, QA
+    Stage-1): capabilities.json / capabilities_meta.json carry environment
+    detail and must not be group/world-readable. Same pattern as
+    engine.save_config: os.open() creates the file with the final mode (no
+    0644-under-umask window), and a chmod tightens a pre-existing looser
+    file. The parent directory is tightened to 0700."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def rebuild(write: bool = True) -> dict:
     """Recompute and persist {capability_id: state} — the file every other
     layer reads. Returns the plain mapping."""
@@ -466,19 +522,32 @@ def rebuild(write: bool = True) -> dict:
     mapping = {cap_id: ev["state"] for cap_id, ev in evaluations.items()}
     if write:
         path = capabilities_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
+        # Read-modify-write: this file is SHARED — install_tools.sh --browser
+        # records "chromium_path" (and other writers may add their own keys)
+        # into the same capabilities.json. Preserve every key this invocation
+        # does not own; drop only capability IDs, which are re-evaluated below
+        # (this also prunes IDs that no longer exist in CAPABILITIES). Never
+        # wholesale-overwrite — that silently wiped chromium_path on every
+        # --rtw-deps run (live repro: --browser sets it, --rtw-deps clobbers).
         try:
-            os.chmod(path.parent, 0o700)
-        except OSError:
-            pass
-        path.write_text(json.dumps(mapping, indent=2, sort_keys=True) + "\n",
-                        encoding="utf-8")
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(existing, dict):
+                existing = {}
+        except (OSError, ValueError):
+            existing = {}
+        merged = {k: v for k, v in existing.items() if k not in CAPABILITIES}
+        merged.update(mapping)
+        # _write_private_text keeps the 0600 mode from the QA Stage-1 fix
+        # (created 0600 from the start, looser pre-existing files tightened).
+        _write_private_text(
+            path, json.dumps(merged, indent=2, sort_keys=True) + "\n")
         # Sidecar detail (never in the mapping itself — the mapping shape is
         # part of the cross-runtime contract).
         meta = {"generated": _utcnow(), "rtw": check_rtw_repo(),
                 "evaluations": evaluations, "recorded_pins": recorded_pins()}
-        capabilities_meta_path().write_text(
-            json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _write_private_text(
+            capabilities_meta_path(),
+            json.dumps(meta, indent=2, sort_keys=True) + "\n")
     return mapping
 
 
@@ -559,12 +628,30 @@ def print_summary(state: Optional[dict] = None) -> None:
 
     install.sh used to dump the raw state dict (or the full banner table)
     into the install log after the Done! message; this replaces that with a
-    single actionable line that still points at the gap-fill installer."""
+    single actionable line. The hint differentiates binaries from env keys
+    (QA Stage 2-4 Fix 3): when every backing binary is installed and only
+    env keys are missing, point at `rhodawk setup` / exports instead of the
+    binary installer that cannot set them."""
     if state is None:
         state = load_state()
     total = len(CAPABILITIES)
     ready = sum(1 for st in state.values()
                 if st in (STATE_NATIVE, STATE_RTW_AVAILABLE))
+    try:
+        evaluations = evaluate_all()
+        missing_tools = sorted({t for ev in evaluations.values()
+                                for t in ev.get("missing_tools", [])
+                                if t != "reconftw.sh"})
+        missing_env = sorted({k for ev in evaluations.values()
+                              for k in ev.get("missing_env", [])})
+    except Exception:  # noqa: BLE001 — hint only, never breaks install output
+        missing_tools, missing_env = [], []
+    if missing_env and not missing_tools:
+        keys = ", ".join(f"export {k}=..." for k in missing_env)
+        print(f"[i] reconFTW gap-fill capabilities: {ready}/{total} ready "
+              f"(backing binaries installed — set the missing env keys: {keys}, "
+              "or run 'rhodawk setup')")
+        return
     print(f"[i] reconFTW gap-fill capabilities: {ready}/{total} ready "
           f"(run 'bash install_tools.sh --rtw-deps' to install missing backing binaries)")
 
@@ -586,8 +673,12 @@ def install_capability(cap_id: str) -> int:
     for tool in spec.required_tools + spec.optional_tools:
         if which_tool(tool):
             st = tool_status(tool)
+            # Fix 5 (QA Stage 2-4): a tool that does not answer -version
+            # cleanly shows a plain 'installed' instead of error text or
+            # a usage banner surfaced as the "version".
             print(f"[+] {tool} already on PATH ({st['path']})"
-                  + (f" — {st['version']}" if st["version"] else ""))
+                  + (f" — {st['version']}" if st["version"]
+                     else " — installed"))
             continue
         if tool not in RTW_TOOL_MODULES and tool not in RTW_TOOL_PINS:
             # Rhodawk-native inventory (jq, anew, ffuf, httpx, ...) — install_tools.sh

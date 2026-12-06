@@ -867,11 +867,14 @@ def _load_data_home_env() -> None:
     """Second-chance credential load for relocated data homes (v2.0.1).
 
     credentials.load_credentials() reads the standard vault
-    (~/.rhodawk/.env, $RHODAWK_CREDENTIALS_FILE, /root/.secrets/h1_api).
-    When $RHODAWK_HOME points somewhere else, scope-compile must still find
-    the HackerOne credentials BEFORE falling back to keyless mode — export
-    H1_USERNAME / H1_API_TOKEN / H1_TOKEN from $RHODAWK_HOME/.env into the
-    process environment. Values are only exported, never printed or logged.
+    ($RHODAWK_HOME/.env when set — else ~/.rhodawk/.env — plus explicit env
+    vars and $RHODAWK_CREDENTIALS_FILE). There is no hardcoded host fallback
+    path: with $RHODAWK_HOME set, nothing outside it is ever read (QA
+    Stage-1 isolation fix). When $RHODAWK_HOME points somewhere else,
+    scope-compile must still find the HackerOne credentials BEFORE falling
+    back to keyless mode — export H1_USERNAME / H1_API_TOKEN / H1_TOKEN
+    from $RHODAWK_HOME/.env into the process environment. Values are only
+    exported, never printed or logged.
     """
     base = os.environ.get("RHODAWK_HOME", "").strip()
     if not base:

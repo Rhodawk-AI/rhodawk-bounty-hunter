@@ -241,3 +241,106 @@ def test_wrapper_via_node_invocation_also_sanitizes_path(npx_sandbox):
     assert log["args"][0] == "--from"  # uvx preferred, blank-box fallback
     assert str(sb["wrapper_dir"]) not in log["path"], \
         f"wrapper copy dir leaked into child PATH: {log['path']}"
+
+
+# ── QA Stage-1 (S3) regressions: npx doctor vs pipx doctor discrepancy ───────
+
+def test_wrapper_preserves_standard_system_path_entries(npx_sandbox):
+    """QA Stage-1 regression: standard system PATH entries (/usr/bin etc.)
+    must NEVER be stripped from the child PATH, even when the wrapper is
+    invoked through a PATH-resolved symlink inside one (npm global prefix
+    /usr puts the wrapper at /usr/bin/rhodawk; dirname(argv[1]) blind-adds
+    /usr/bin and the chained Python doctor then lost nmap/jq/git there —
+    exactly the pipx-vs-npx doctor discrepancy)."""
+    sb = npx_sandbox
+    proc, stub_out = _run_wrapper(
+        sb, ["doctor"], direct=False,
+        extra_path_dirs=(Path("/usr/bin"), Path("/bin")))
+    assert proc.returncode == 7, proc.stderr
+    log = _read_stub_log(stub_out)
+    assert "/usr/bin" in log["path"].split(os.pathsep), \
+        f"/usr/bin was stripped from the child PATH: {log['path']}"
+    assert "/bin" in log["path"].split(os.pathsep), \
+        f"/bin was stripped from the child PATH: {log['path']}"
+
+
+def test_wrapper_keeps_protected_dir_holding_wrapper_copy(npx_sandbox):
+    """The full npm-prefix-/usr simulation: a wrapper copy lives INSIDE a
+    system directory (RHODAWK_WRAPPER_PROTECTED_DIRS simulates /usr/bin in a
+    sandbox). The wrapper must (a) still chain to the real Python rhodawk
+    found elsewhere on PATH and (b) keep the protected directory on the
+    child PATH so the doctor's shutil.which('nmap'/'jq') and the reconFTW
+    git probe keep working."""
+    sb = npx_sandbox
+    sysbin = sb["tmp"] / "sysbin"  # stands in for /usr/bin
+    sysbin.mkdir()
+    (sysbin / "rhodawk").symlink_to(WRAPPER)  # the npm-global wrapper copy
+    (sysbin / "nmap").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (sysbin / "nmap").chmod(0o755)
+    real = sb["stubs"] / "rhodawk"  # the pipx-installed Python CLI stand-in
+    real.write_text(STUB_SCRIPT.replace("exit ${STUB_EXIT:-7}", "exit 0"),
+                    encoding="utf-8")
+    real.chmod(0o755)
+    stub_out = sb["tmp"] / "stub.log"
+    stub_out.unlink(missing_ok=True)
+    env = {
+        "PATH": os.pathsep.join([str(sysbin), str(sb["stubs"]),
+                                 str(sb["node_dir"])]),
+        "STUB_OUT": str(stub_out),
+        "HOME": str(sb["tmp"]),
+        "RHODAWK_WRAPPER_PROTECTED_DIRS": str(sysbin),
+    }
+    proc = subprocess.run([NODE, str(WRAPPER), "doctor"], env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, \
+        f"real rhodawk chain failed: {proc.stderr[-300:]}"
+    log = _read_stub_log(stub_out)
+    assert log["args"] == ["doctor"], log["args"]
+    child_dirs = log["path"].split(os.pathsep)
+    assert str(sysbin) in child_dirs, \
+        f"protected system dir was stripped from child PATH: {log['path']}"
+    assert str(sb["node_dir"]) in child_dirs, \
+        f"ordinary PATH entries must survive: {log['path']}"
+
+
+def test_wrapper_skips_stale_wrapper_copy_and_chains_to_real_cli(npx_sandbox):
+    """QA Stage-1 regression: a SECOND wrapper copy on PATH (stale
+    `npm i -g` install, project node_modules/.bin, another npx cache
+    version) used to be chained with RHODAWK_NPM_WRAPPER=1 — the copy hit
+    the recursion guard and every `npx @rhodawkai/bounty-hunter ...`
+    invocation aborted with 'Aborting recursive wrapper invocation.' The
+    wrapper must skip wrapper copies entirely and chain to the real Python
+    CLI."""
+    sb = npx_sandbox
+    stale = sb["tmp"] / "stale-global-bin"  # e.g. /usr/local/bin with old copy
+    stale.mkdir()
+    stale_copy = stale / "rhodawk"
+    stale_copy.write_text(WRAPPER.read_text(encoding="utf-8"),
+                          encoding="utf-8")  # a real copy, not a symlink
+    stale_copy.chmod(0o755)
+    real = sb["stubs"] / "rhodawk"
+    real.write_text(STUB_SCRIPT.replace("exit ${STUB_EXIT:-7}", "exit 3"),
+                    encoding="utf-8")
+    real.chmod(0o755)
+    stub_out = sb["tmp"] / "stub.log"
+    stub_out.unlink(missing_ok=True)
+    env = {
+        "PATH": os.pathsep.join([str(sb["wrapper_dir"]), str(stale),
+                                 str(sb["stubs"]), str(sb["node_dir"])]),
+        "STUB_OUT": str(stub_out),
+        "HOME": str(sb["tmp"]),
+    }
+    proc = subprocess.run([NODE, str(WRAPPER), "status"], env=env,
+                          capture_output=True, text=True, timeout=60)
+    combined = proc.stdout + proc.stderr
+    assert "Aborting recursive wrapper invocation" not in combined, \
+        f"wrapper-to-wrapper chain still happens: {combined[-300:]}"
+    assert proc.returncode == 3, \
+        f"real CLI exit status must be forwarded: {proc.stderr[-300:]}"
+    log = _read_stub_log(stub_out)
+    assert log["args"] == ["status"], log["args"]
+    child_dirs = log["path"].split(os.pathsep)
+    assert str(sb["wrapper_dir"]) not in child_dirs, \
+        f"npx wrapper dir leaked into child PATH: {log['path']}"
+    assert str(stale) not in child_dirs, \
+        f"stale wrapper-copy dir leaked into child PATH: {log['path']}"

@@ -184,12 +184,18 @@ PY
         *REMOVED*)
             echo "✓ Removed orphaned mcpServers.rhodawk entry: $settings"
             removed=$((removed + 1))
-            # Installer residue: the atomic merge writes settings.json.bak
-            # (a snapshot of the PRE-merge file). Once the entry is cleanly
-            # removed the backup is stale clutter pointing at the removed
-            # server — drop it (only when it is the installer's rhodawk one).
-            if [ -f "$settings.bak" ] \
-               && grep -qi "rhodawk" "$settings.bak" 2>/dev/null; then
+            # Installer residue (QA Stage 2-4 Fix 2): install.sh's atomic
+            # merge writes settings.json.bak as a snapshot of the PRE-merge
+            # file and UNCONDITIONALLY overwrites that path on every merge —
+            # so whatever sits at settings.json.bak now is the installer's
+            # residue by construction. The old grep -qi rhodawk guard missed
+            # the common first-merge case: the pre-merge snapshot of a user
+            # file that never contained rhodawk (e.g. only
+            # "existing-user-server") carries no rhodawk string, so the .bak
+            # survived every --agent mcp uninstall. Remove it whenever the
+            # rhodawk entry was cleanly removed this run; every other user
+            # MCP entry stays preserved in settings.json itself.
+            if [ -f "$settings.bak" ]; then
                 remove_path "$settings.bak" "installer backup residue ($settings.bak)"
             fi
             ;;
