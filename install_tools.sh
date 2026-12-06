@@ -85,17 +85,52 @@ echo "============================================="
 # exact absolute path in capabilities.json ("chromium_path"). Consumers
 # (recon_engine.sh Phase 4 katana, rhodawk doctor) read ONLY that recorded
 # path — nothing scans the disk for browsers at runtime.
-install_managed_browser() {
-    local bdir="${RHODAWK_HOME:-$HOME/.rhodawk}/browser"
-    mkdir -p "$bdir"
-    local managed="$bdir/chromium"
-    local resolved=""
+#
+# B1-01 (QA Batch 1): on a bare Ubuntu 24.04 box NOTHING below the venv
+# backends could ever succeed — `import playwright` fails (never installed)
+# and the old failure hint recommended bare `pip install playwright`, which
+# PEP 668 (Ubuntu 23.04+ / Debian 12+ "externally-managed-environment")
+# rejects outright — so --browser exited 1 in ~1s without attempting ANY
+# install. The backends now bootstrap playwright PEP 668-safe into the
+# managed venv (uv preferred, python3 -m venv fallback) before falling back
+# to a system Chromium.
+_venv_python() {
+    printf '%s' "${RHODAWK_HOME:-$HOME/.rhodawk}/venv/bin/python"
+}
 
-    # Backend 1: Playwright's pinned Chromium (reproducible, no root needed).
-    if python3 -c "import playwright" >/dev/null 2>&1; then
-        log_ok "playwright present — installing its pinned Chromium"
-        python3 -m playwright install chromium >/dev/null 2>&1 || true
-        resolved="$(python3 - <<'PY'
+# Ensure the managed venv exists AND has playwright importable. PEP 668-safe:
+# never touches the system Python's site-packages.
+_bootstrap_venv_playwright() {
+    local venv_dir="${RHODAWK_HOME:-$HOME/.rhodawk}/venv"
+    local venv_py
+    venv_py="$(_venv_python)"
+    if [ -x "$venv_py" ] && "$venv_py" -c "import playwright" >/dev/null 2>&1; then
+        return 0
+    fi
+    if command -v uv &>/dev/null; then
+        if [ ! -x "$venv_py" ]; then
+            echo "    [*] Creating the managed venv via uv ($venv_dir)..."
+            uv venv "$venv_dir" >/dev/null 2>&1 || return 1
+        fi
+        echo "    [*] Installing playwright into the managed venv (uv)..."
+        uv pip install --python "$venv_py" playwright >/dev/null 2>&1 || return 1
+    else
+        if [ ! -x "$venv_py" ]; then
+            echo "    [*] Creating the managed venv via python3 -m venv ($venv_dir)..."
+            python3 -m venv "$venv_dir" >/dev/null 2>&1 || return 1
+            if [ ! -x "$venv_py" ]; then
+                return 1   # python3-venv missing — venv was never created
+            fi
+        fi
+        echo "    [*] Installing playwright into the managed venv (pip)..."
+        "$venv_py" -m pip install --quiet playwright >/dev/null 2>&1 || return 1
+    fi
+    "$venv_py" -c "import playwright" >/dev/null 2>&1
+}
+
+_print_playwright_chromium_path() {
+    # $1 = python interpreter with playwright importable
+    "$1" - <<'PY'
 try:
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
@@ -103,10 +138,40 @@ try:
 except Exception:
     pass
 PY
-)"
+}
+
+install_managed_browser() {
+    local bdir="${RHODAWK_HOME:-$HOME/.rhodawk}/browser"
+    mkdir -p "$bdir"
+    local managed="$bdir/chromium"
+    local resolved=""
+    local venv_py
+    venv_py="$(_venv_python)"
+
+    # Backend 1: playwright already importable — the host interpreter first,
+    # then the managed venv (created by install.sh, or by Backend 2 below).
+    if python3 -c "import playwright" >/dev/null 2>&1; then
+        log_ok "playwright present — installing its pinned Chromium"
+        python3 -m playwright install chromium >/dev/null 2>&1 || true
+        resolved="$(_print_playwright_chromium_path python3)"
+    elif [ -x "$venv_py" ] \
+         && "$venv_py" -c "import playwright" >/dev/null 2>&1; then
+        log_ok "playwright present in the managed venv — installing its pinned Chromium"
+        "$venv_py" -m playwright install chromium >/dev/null 2>&1 || true
+        resolved="$(_print_playwright_chromium_path "$venv_py")"
     fi
 
-    # Backend 2: a system Chromium, symlinked into the single managed path.
+    # Backend 2 (B1-01): no playwright anywhere — bootstrap it PEP 668-safe
+    # into the managed venv, then install its pinned Chromium.
+    if [ -z "$resolved" ] || [ ! -x "$resolved" ]; then
+        if _bootstrap_venv_playwright; then
+            echo "    [*] Installing playwright's pinned Chromium..."
+            "$venv_py" -m playwright install chromium >/dev/null 2>&1 || true
+            resolved="$(_print_playwright_chromium_path "$venv_py")"
+        fi
+    fi
+
+    # Backend 3: a system Chromium, symlinked into the single managed path.
     if [ -z "$resolved" ] || [ ! -x "$resolved" ]; then
         for cand in chromium chromium-browser google-chrome google-chrome-stable; do
             if command -v "$cand" >/dev/null 2>&1; then
@@ -146,8 +211,14 @@ PY
         fi
     fi
     log_err "No Chromium found — headless SPA crawling stays disabled."
-    echo "    Fix: pip install playwright && python3 -m playwright install chromium"
-    echo "         (or install a system chromium, then re-run: bash install_tools.sh --browser)"
+    echo "    Fix (PEP 668-safe — Ubuntu 23.04+/Debian 12+ reject bare pip installs):"
+    echo "      bash install_tools.sh --browser      # bootstraps playwright into ~/.rhodawk/venv"
+    echo "    or manually:"
+    echo "      uv venv ~/.rhodawk/venv && uv pip install --python ~/.rhodawk/venv/bin/python playwright"
+    echo "      ~/.rhodawk/venv/bin/python -m playwright install chromium"
+    echo "    or: pipx install playwright   # then: python3 -m playwright install chromium"
+    echo "    or install a system chromium (sudo apt-get install -y chromium),"
+    echo "        then re-run: bash install_tools.sh --browser"
     return 1
 }
 
@@ -219,6 +290,14 @@ if [ "$INSTALL_RTW_DEPS" = "true" ]; then
     fi
     python3 "$SCRIPT_DIR/rhodawk/tools/capability_registry.py" --install-all || true
     python3 "$SCRIPT_DIR/rhodawk/tools/capability_registry.py" --rebuild --banner || true
+    # B1-05 (QA Batch 1): `--rebuild` prints the raw {"CAP_*": "state"} JSON
+    # when stdout is redirected (no TTY) — a capability gated ONLY by an
+    # unset optional env key (e.g. CAP_ASN_ENUM behind PDCP_API_KEY) showed
+    # as a bare "RTW_MISSING_DEPS" with no human note. --summary prints the
+    # differentiated one-liner ("backing binaries installed — set the
+    # missing env keys: export PDCP_API_KEY=..., or run 'rhodawk setup'")
+    # regardless of TTY, while the JSON contract above stays byte-identical.
+    python3 "$SCRIPT_DIR/rhodawk/tools/capability_registry.py" --summary || true
     log_ok "reconFTW gap-fill dependency install finished"
     exit 0
 fi
@@ -409,92 +488,166 @@ fi
 # h1scope — HackerOne scope sync (uv, pipx fallback)
 install_h1scope
 
-# sisakulint — GitHub Actions SAST (binary download)
-echo ""
-echo "[*] Installing sisakulint..."
-OS=$(uname -s | tr '[:upper:]' '[:lower:]')
-ARCH=$(uname -m)
-case "$ARCH" in
-    x86_64)  ARCH="amd64" ;;
-    aarch64) ARCH="arm64" ;;
-    armv6l)  ARCH="armv6" ;;
-esac
-SISAKULINT_LATEST=$(curl -sI https://github.com/sisaku-security/sisakulint/releases/latest | grep -i '^location:' | grep -Eo 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
-SISAKULINT_LATEST="${SISAKULINT_LATEST#v}"
-SISAKULINT_CURRENT=""
-if command -v sisakulint &>/dev/null; then
-    SISAKULINT_CURRENT=$(sisakulint -version 2>&1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
-fi
-if [ -n "$SISAKULINT_CURRENT" ] && [ "$SISAKULINT_CURRENT" = "$SISAKULINT_LATEST" ]; then
-    log_ok "sisakulint v${SISAKULINT_CURRENT} already up to date ($(command -v sisakulint))"
-elif [ -n "$SISAKULINT_LATEST" ]; then
-    [ -n "$SISAKULINT_CURRENT" ] && echo "    Upgrading sisakulint v${SISAKULINT_CURRENT} → v${SISAKULINT_LATEST}..."
-    SISAKULINT_ASSET="sisakulint_${SISAKULINT_LATEST}_${OS}_${ARCH}.tar.gz"
-    SISAKULINT_URL="https://github.com/sisaku-security/sisakulint/releases/download/v${SISAKULINT_LATEST}/${SISAKULINT_ASSET}"
-    SISAKULINT_CHECKSUMS_URL="https://github.com/sisaku-security/sisakulint/releases/download/v${SISAKULINT_LATEST}/sisakulint_${SISAKULINT_LATEST}_checksums.txt"
-    SISAKULINT_TARBALL="/tmp/${SISAKULINT_ASSET}"
-    SISAKULINT_CHECKSUMS="/tmp/sisakulint_${SISAKULINT_LATEST}_checksums.txt"
-    echo "    Downloading sisakulint v${SISAKULINT_LATEST} (${OS}/${ARCH})..."
-    # -f: fail (no output) on HTTP errors instead of saving the error body as if
-    # it were the real binary/checksums file.
-    if curl -fsSL "$SISAKULINT_URL" -o "$SISAKULINT_TARBALL" && \
-       curl -fsSL "$SISAKULINT_CHECKSUMS_URL" -o "$SISAKULINT_CHECKSUMS"; then
+# ── sisakulint fetch helpers (B1-02) ─────────────────────────────────────────
+# The repo was TRANSFERRED: sisaku-security/sisakulint → gh-intel/sisakulint.
+# GitHub keeps serving the old URLs via redirect, but `/releases/latest` now
+# 301s to `gh-intel/sisakulint/releases/latest` — a Location header WITHOUT
+# any version tag — so the old redirect-scrape returned an empty string and
+# every install died with "Could not fetch latest sisakulint version". The
+# unauthenticated GitHub API is additionally rate-limited on shared IPs.
+# Three independent strategies below, first match wins:
+#   A. HEAD redirect on the CURRENT repo name (Location carries /tag/vX.Y.Z)
+#   B. scrape the latest-release HTML page (follows redirects, no rate limit)
+#   C. GitHub API tag_name (works when the rate limit allows)
+fetch_sisakulint_latest() {
+    local v=""
+    v=$(curl -fsSI --max-time 30 \
+            https://github.com/gh-intel/sisakulint/releases/latest 2>/dev/null \
+        | grep -i '^location:' | grep -Eo 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1 \
+        || true)
+    if [ -z "$v" ]; then
+        v=$(curl -fsSL --max-time 30 \
+                https://github.com/sisaku-security/sisakulint/releases/latest 2>/dev/null \
+            | grep -Eo 'releases/tag/v[0-9]+\.[0-9]+\.[0-9]+' | head -1 \
+            | grep -Eo 'v[0-9]+\.[0-9]+\.[0-9]+' || true)
+    fi
+    if [ -z "$v" ]; then
+        v=$(curl -fsSL --max-time 30 \
+                https://api.github.com/repos/gh-intel/sisakulint/releases/latest 2>/dev/null \
+            | grep -Eo '"tag_name": *"v[0-9]+\.[0-9]+\.[0-9]+"' \
+            | grep -Eo 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+    fi
+    v="${v#v}"
+    if [ -n "$v" ]; then
+        printf '%s' "$v"
+        return 0
+    fi
+    return 1
+}
+
+# Download the release asset + checksums; tries the current repo name first,
+# then the pre-transfer name (both are served today). Returns 0 only when
+# BOTH files landed.
+download_sisakulint_release() {
+    local version="$1" os="$2" arch="$3"
+    local asset="sisakulint_${version}_${os}_${arch}.tar.gz"
+    local tarball="/tmp/${asset}"
+    local checksums="/tmp/sisakulint_${version}_checksums.txt"
+    local repo
+    for repo in gh-intel/sisakulint sisaku-security/sisakulint; do
+        rm -f "$tarball" "$checksums"
+        if curl -fsSL --max-time 300 \
+               "https://github.com/${repo}/releases/download/v${version}/${asset}" \
+               -o "$tarball" 2>/dev/null && \
+           curl -fsSL --max-time 120 \
+               "https://github.com/${repo}/releases/download/v${version}/sisakulint_${version}_checksums.txt" \
+               -o "$checksums" 2>/dev/null; then
+            return 0
+        fi
+    done
+    rm -f "$tarball" "$checksums"
+    return 1
+}
+
+# sisakulint — GitHub Actions SAST (binary download) + cicd_scanner wrapper.
+# B1-04 (QA Batch 1): BOTH were unconditional — a default ./install_tools.sh
+# run logged "cicd_scanner skipped (use --with-cicd-scanner)" yet STILL
+# attempted sisakulint and counted it in the final Missing table. The whole
+# group is gated behind --with-cicd-scanner now.
+if [ "$INSTALL_CICD_SCANNER" = true ]; then
+    echo ""
+    echo "[*] Installing sisakulint..."
+    OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+    ARCH=$(uname -m)
+    case "$ARCH" in
+        x86_64)  ARCH="amd64" ;;
+        aarch64) ARCH="arm64" ;;
+        armv6l)  ARCH="armv6" ;;
+    esac
+    SISAKULINT_LATEST="$(fetch_sisakulint_latest || true)"
+    SISAKULINT_CURRENT=""
+    if command -v sisakulint &>/dev/null; then
+        SISAKULINT_CURRENT=$(sisakulint -version 2>&1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+    fi
+    if [ -n "$SISAKULINT_CURRENT" ] && [ "$SISAKULINT_CURRENT" = "$SISAKULINT_LATEST" ]; then
+        log_ok "sisakulint v${SISAKULINT_CURRENT} already up to date ($(command -v sisakulint))"
+    elif [ -n "$SISAKULINT_LATEST" ] \
+         && download_sisakulint_release "$SISAKULINT_LATEST" "$OS" "$ARCH"; then
+        SISAKULINT_ASSET="sisakulint_${SISAKULINT_LATEST}_${OS}_${ARCH}.tar.gz"
+        SISAKULINT_CHECKSUMS="/tmp/sisakulint_${SISAKULINT_LATEST}_checksums.txt"
+        echo "    Downloading sisakulint v${SISAKULINT_LATEST} (${OS}/${ARCH})..."
         # sha256sum -c expects the checksummed filename relative to cwd, and the
         # published checksums.txt lists filenames for every OS/ARCH — filter to
         # just our asset's line before verifying.
         if (cd /tmp && grep -F " ${SISAKULINT_ASSET}" "$(basename "$SISAKULINT_CHECKSUMS")" | sha256sum -c - --strict) &>/dev/null; then
             log_ok "sisakulint v${SISAKULINT_LATEST} checksum verified"
-            if tar -xzf "$SISAKULINT_TARBALL" -C /tmp/ && \
+            if tar -xzf "/tmp/${SISAKULINT_ASSET}" -C /tmp/ && \
                { mv /tmp/sisakulint /usr/local/bin/sisakulint 2>/dev/null || \
-                 sudo mv /tmp/sisakulint /usr/local/bin/sisakulint; }; then
-                rm -f "$SISAKULINT_TARBALL" "$SISAKULINT_CHECKSUMS"
+                 sudo mv /tmp/sisakulint /usr/local/bin/sisakulint 2>/dev/null || \
+                 { mkdir -p "$HOME/.local/bin" && mv /tmp/sisakulint "$HOME/.local/bin/sisakulint"; }; }; then
+                rm -f "/tmp/${SISAKULINT_ASSET}" "$SISAKULINT_CHECKSUMS"
+                if [[ ":$PATH:" != *":$HOME/.local/bin:"* ]] && [ ! -x /usr/local/bin/sisakulint ]; then
+                    log_warn "sisakulint landed in ~/.local/bin — add it to your PATH: export PATH=\$HOME/.local/bin:\$PATH"
+                fi
                 log_ok "sisakulint v${SISAKULINT_LATEST} installed"
             else
-                rm -f "$SISAKULINT_TARBALL" "$SISAKULINT_CHECKSUMS" /tmp/sisakulint
+                rm -f "/tmp/${SISAKULINT_ASSET}" "$SISAKULINT_CHECKSUMS" /tmp/sisakulint
                 log_err "sisakulint failed to install. Download manually from:"
-                log_err "  https://github.com/sisaku-security/sisakulint/releases"
+                log_err "  https://github.com/gh-intel/sisakulint/releases"
             fi
         else
-            rm -f "$SISAKULINT_TARBALL" "$SISAKULINT_CHECKSUMS"
+            rm -f "/tmp/${SISAKULINT_ASSET}" "$SISAKULINT_CHECKSUMS"
             log_err "sisakulint checksum verification FAILED — refusing to install a tarball"
             log_err "that doesn't match the published checksums.txt. Download manually from:"
-            log_err "  https://github.com/sisaku-security/sisakulint/releases"
+            log_err "  https://github.com/gh-intel/sisakulint/releases"
+        fi
+    elif [ -n "$SISAKULINT_CURRENT" ]; then
+        log_warn "Could not fetch latest version — keeping sisakulint v${SISAKULINT_CURRENT}"
+    elif command -v go &>/dev/null; then
+        # B1-02 fallback: the upstream module go-installs from
+        # github.com/gh-intel/sisakulint (main package at cmd/sisakulint).
+        echo "    Could not fetch/download a release — trying go install fallback..."
+        if go install github.com/gh-intel/sisakulint/cmd/sisakulint@latest 2>/dev/null; then
+            log_ok "sisakulint installed via go install (unpinned @latest)"
+        else
+            log_err "go install fallback failed too. Download manually from:"
+            log_err "  https://github.com/gh-intel/sisakulint/releases"
         fi
     else
-        rm -f "$SISAKULINT_TARBALL" "$SISAKULINT_CHECKSUMS"
-        log_err "sisakulint failed to download. Download manually from:"
-        log_err "  https://github.com/sisaku-security/sisakulint/releases"
+        log_err "Could not fetch latest sisakulint version (and no Go toolchain for the go install fallback). Download manually from:"
+        log_err "  https://github.com/gh-intel/sisakulint/releases"
     fi
-else
-    if command -v sisakulint &>/dev/null; then
-        log_warn "Could not fetch latest version — keeping sisakulint v${SISAKULINT_CURRENT}"
-    else
-        log_err "Could not fetch latest sisakulint version. Download manually from:"
-        log_err "  https://github.com/sisaku-security/sisakulint/releases"
-    fi
-fi
 
-# cicd_scanner — sisakulint wrapper script (optional: --with-cicd-scanner)
-if [ "$INSTALL_CICD_SCANNER" = true ]; then
+    # cicd_scanner — sisakulint wrapper script
     SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
     # Audit R-13: the script lives at rhodawk/tools/cicd_scanner.sh since the
     # v2.0 package rename — the old root-level tools/ path never existed here,
     # so --with-cicd-scanner silently did nothing (the -f guard skipped it).
     CICD_SCANNER_SRC="$SCRIPT_DIR/rhodawk/tools/cicd_scanner.sh"
-    if [ -f "$CICD_SCANNER_SRC" ]; then
+    CICD_WRAPPER_OK=0
+    if ! command -v sisakulint &>/dev/null; then
+        # B1-02: installing the wrapper without sisakulint produced a BROKEN
+        # binary that failed at first use — skip it and say why instead.
+        log_err "cicd_scanner NOT installed: its only dependency (sisakulint) is missing."
+        log_err "Install sisakulint (see above), then re-run: bash install_tools.sh --with-cicd-scanner"
+    elif [ -f "$CICD_SCANNER_SRC" ]; then
         INSTALL_DIR="/usr/local/bin"
         if cp "$CICD_SCANNER_SRC" "$INSTALL_DIR/cicd_scanner" 2>/dev/null || \
            sudo cp "$CICD_SCANNER_SRC" "$INSTALL_DIR/cicd_scanner"; then
             chmod +x "$INSTALL_DIR/cicd_scanner" 2>/dev/null || sudo chmod +x "$INSTALL_DIR/cicd_scanner"
             log_ok "cicd_scanner installed to $INSTALL_DIR/cicd_scanner"
+            CICD_WRAPPER_OK=1
         else
             mkdir -p "$HOME/bin"
             cp "$CICD_SCANNER_SRC" "$HOME/bin/cicd_scanner"
             chmod +x "$HOME/bin/cicd_scanner"
             log_ok "cicd_scanner installed to ~/bin/cicd_scanner"
+            # ~/bin may not be on PATH — the wrapper is INSTALLED either way;
+            # the B1-02 exit gate below tracks CICD_WRAPPER_OK, not PATH lookup.
             if [[ ":$PATH:" != *":$HOME/bin:"* ]]; then
                 log_warn "Add ~/bin to your PATH: export PATH=\$HOME/bin:\$PATH"
             fi
+            CICD_WRAPPER_OK=1
         fi
     fi
 else
@@ -510,32 +663,8 @@ if [ "$INSTALL_CREDENTIAL_ATTACK" = true ]; then
     log_warn "First run may take 10–20 min: brew auto-update + downloads ~500MB."
     log_warn "Output below comes from brew/pipx/go/curl directly — slow lines are normal."
 
-    # --- Homebrew (theHarvester moved here: PyPI package has no CLI entry-point) ---
-    BREW_CRED_TOOLS=("hashcat" "theharvester")
-    for tool in "${BREW_CRED_TOOLS[@]}"; do
-        # theHarvester's binary is capitalised, so its formula name never matches
-        # `command -v`. Check that alias for theharvester ONLY — the previous
-        # unconditional `|| command -v "theHarvester"` applied on every iteration,
-        # so once theHarvester was present the loop reported "hashcat already
-        # installed" and skipped the install. A false success, easy to miss.
-        if [ "$tool" = "theharvester" ]; then
-            _present() { command -v theharvester &>/dev/null || command -v theHarvester &>/dev/null; }
-        else
-            _present() { command -v "$tool" &>/dev/null; }
-        fi
-        if _present; then
-            log_ok "$tool already installed"
-        else
-            echo "    [*] Installing $tool via brew..."
-            if brew install "$tool"; then
-                log_ok "$tool installed"
-            else
-                log_err "$tool failed to install via brew"
-            fi
-        fi
-    done
-
-    # --- uv/pipx (isolated Python venvs; prefer uv when present — faster, no separate install step) ---
+    # --- uv/pipx bootstrap FIRST (B1-03): the Linux fallbacks below install
+    # theHarvester via uv/pipx, so the bootstrap must precede the tool loop.
     if command -v uv &>/dev/null; then
         log_ok "uv found ($(command -v uv)) — using it for isolated Python tool installs"
     elif ! command -v pipx &>/dev/null; then
@@ -552,6 +681,84 @@ if [ "$INSTALL_CREDENTIAL_ATTACK" = true ]; then
             log_warn "pipx may need: python3 -m pip install --user pipx (then add ~/.local/bin to PATH)"
         fi
     fi
+
+    # --- Linux fallbacks for the brew tools (B1-03) ---
+    # The old loop invoked `brew install` UNCONDITIONALLY — on a Linux box
+    # without Homebrew every iteration died with "brew: command not found"
+    # (rc 127, swallowed by the if-guard) and the script still exited 0.
+    # brew is now guarded, and Linux falls back to:
+    #   hashcat      → apt-get (in Ubuntu/Debian repos)
+    #   theHarvester → uv/pipx from the upstream git repo (the PyPI package
+    #                  named "theHarvester" is a 0.0.1 squatter with NO
+    #                  console script; the real CLI lives in
+    #                  github.com/laramies/theHarvester's [project.scripts])
+    _cred_linux_fallback() {
+        local tool="$1"
+        case "$tool" in
+            hashcat)
+                if command -v apt-get &>/dev/null; then
+                    local apt_prefix=(apt-get)
+                    if [ "$(id -u)" != "0" ] && command -v sudo &>/dev/null; then
+                        apt_prefix=(sudo apt-get)
+                    fi
+                    echo "    [*] Installing hashcat via apt-get..."
+                    if ${apt_prefix[@]+"${apt_prefix[@]}"} install -y hashcat; then
+                        log_ok "hashcat installed via apt-get"
+                        return 0
+                    fi
+                    log_warn "apt-get install hashcat failed — install manually: sudo apt-get install -y hashcat"
+                else
+                    log_warn "apt-get not found — install hashcat manually (https://hashcat.net/hashcat/)"
+                fi
+                ;;
+            theharvester)
+                if command -v uv &>/dev/null || command -v pipx &>/dev/null; then
+                    echo "    [*] Installing theHarvester from the upstream repo (uv/pipx)..."
+                    if command -v uv &>/dev/null \
+                       && uv tool install git+https://github.com/laramies/theHarvester; then
+                        log_ok "theHarvester installed via uv (from git)"
+                        return 0
+                    elif command -v pipx &>/dev/null \
+                         && pipx install git+https://github.com/laramies/theHarvester; then
+                        log_ok "theHarvester installed via pipx (from git)"
+                        return 0
+                    fi
+                fi
+                log_warn "theHarvester install failed — run manually:"
+                log_warn "  uv tool install git+https://github.com/laramies/theHarvester"
+                log_warn "  pipx install git+https://github.com/laramies/theHarvester"
+                ;;
+        esac
+        return 1
+    }
+
+    BREW_CRED_TOOLS=("hashcat" "theharvester")
+    for tool in "${BREW_CRED_TOOLS[@]}"; do
+        # theHarvester's binary is capitalised, so its formula name never matches
+        # `command -v`. Check that alias for theharvester ONLY — the previous
+        # unconditional `|| command -v "theHarvester"` applied on every iteration,
+        # so once theHarvester was present the loop reported "hashcat already
+        # installed" and skipped the install. A false success, easy to miss.
+        if [ "$tool" = "theharvester" ]; then
+            _present() { command -v theharvester &>/dev/null || command -v theHarvester &>/dev/null; }
+        else
+            _present() { command -v "$tool" &>/dev/null; }
+        fi
+        if _present; then
+            log_ok "$tool already installed"
+        elif command -v brew &>/dev/null; then
+            echo "    [*] Installing $tool via brew..."
+            if brew install "$tool"; then
+                log_ok "$tool installed"
+            else
+                log_err "$tool failed to install via brew — trying Linux fallbacks"
+                _cred_linux_fallback "$tool" || true
+            fi
+        else
+            echo "    [*] Installing $tool (no Homebrew — Linux fallback)..."
+            _cred_linux_fallback "$tool" || true
+        fi
+    done
 
     py_tool_install() {
         if command -v uv &>/dev/null; then
@@ -727,7 +934,12 @@ echo "============================================="
 echo "[*] Installation Verification"
 echo "============================================="
 
-ALL_TOOLS=(subfinder httpx nuclei ffuf nmap amass gau dalfox subjack sisakulint dnsx h1scope)
+ALL_TOOLS=(subfinder httpx nuclei ffuf nmap amass gau dalfox subjack dnsx h1scope)
+# B1-04: sisakulint belongs to the --with-cicd-scanner group only — a clean
+# default run must verify (and count) just the default tools.
+if [ "$INSTALL_CICD_SCANNER" = true ]; then
+    ALL_TOOLS+=(sisakulint)
+fi
 if [ "$INSTALL_CREDENTIAL_ATTACK" = true ]; then
     ALL_TOOLS+=(hashcat theHarvester cewler cupp trevorspray kerbrute)
 fi
@@ -747,5 +959,38 @@ for tool in "${ALL_TOOLS[@]}"; do
 echo ""
 echo "============================================="
 echo "  Installed: $INSTALLED / ${#ALL_TOOLS[@]}"
-[ "$MISSING" -gt 0 ] && echo "  Missing: $MISSING (check errors above)"
+# B1-04: `set -e` + a trailing `[ ... ] && echo` made a Missing: 0 run end
+# with status 1 (the failed test WAS the last command) — use a real if.
+if [ "$MISSING" -gt 0 ]; then
+    echo "  Missing: $MISSING (check errors above)"
+fi
 echo "============================================="
+
+# B1-02/B1-03: an EXPLICITLY requested tool group (--with-cicd-scanner /
+# --with-credential-attack) that still has missing binaries must not exit 0
+# pretending success. Default-tool gaps stay non-fatal (warnings only).
+REQUEST_FAILED=0
+if [ "$INSTALL_CICD_SCANNER" = true ]; then
+    # CICD_WRAPPER_OK (set in the install block above) covers the wrapper
+    # landing in ~/bin even when ~/bin is not on PATH — the wrapper IS
+    # installed; only a genuinely failed/skipped install fails the gate.
+    if ! command -v sisakulint &>/dev/null || [ "${CICD_WRAPPER_OK:-0}" != "1" ]; then
+        REQUEST_FAILED=1
+        log_err "--with-cicd-scanner requested, but the group is incomplete (see NOT FOUND rows above)."
+    fi
+fi
+if [ "$INSTALL_CREDENTIAL_ATTACK" = true ]; then
+    for tool in hashcat theHarvester cewler cupp trevorspray kerbrute; do
+        if ! command -v "$tool" &>/dev/null; then
+            REQUEST_FAILED=1
+            log_err "--with-credential-attack requested, but $tool is NOT FOUND (see errors above)."
+        fi
+    done
+fi
+if [ "$REQUEST_FAILED" -eq 1 ]; then
+    echo ""
+    log_err "One or more explicitly requested tool groups failed to install — exit 1."
+    log_err "Fix the reported dependency, then re-run with the same --with-* flag(s)."
+    exit 1
+fi
+exit 0
