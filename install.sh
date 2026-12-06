@@ -771,6 +771,23 @@ install_cli_commands() {
             echo "    echo 'export PATH=\"$bin_dir:\$PATH\"' >> ~/.bashrc && source ~/.bashrc"
         fi
     fi
+
+    # ── QA Batch 1 (B1-07): shadowing check ───────────────────────────────────
+    # A stale `rhodawk`/`rhodawk-agent` EARLIER in $PATH silently shadows the
+    # freshly installed link (npm -g keeps /usr/local/bin ahead of the
+    # non-root standalone dir ~/.local/bin), so `rhodawk --version` kept
+    # running the old wrapper and `rhodawk-agent` could disappear entirely.
+    # Name the winner explicitly instead of leaving the user to guess why
+    # the new install "did not take".
+    for _cmd in rhodawk rhodawk-agent; do
+        _resolved="$(command -v "$_cmd" 2>/dev/null || true)"
+        if [ -n "$_resolved" ] \
+           && [ "$(cd "$(dirname "$_resolved")" && pwd)/$_cmd" != "$(cd "$bin_dir" && pwd)/$_cmd" ]; then
+            echo "[!] WARNING: '$_cmd' currently resolves to $_resolved, which shadows the freshly installed $bin_dir/$_cmd."
+            echo "    Fix: remove or rename the stale entry, or put $bin_dir FIRST in your PATH:"
+            echo "        export PATH=\"$bin_dir:\$PATH\""
+        fi
+    done
 }
 
 install_standalone() {

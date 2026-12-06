@@ -163,10 +163,20 @@ python3 demo/app.py        # intentionally-vulnerable lab on http://127.0.0.1:80
 
 ```bash
 # macOS
-brew install go python3 jq
+brew install go python3 jq pipx
 
-# Linux (Ubuntu / Debian)
-sudo apt install golang python3 jq
+# Linux (Ubuntu 24.04+ / Debian 12+)
+sudo apt update
+sudo apt install -y golang python3 python3-venv python3-pip jq git curl pipx
+#   python3-venv / python3-pip / pipx — PEP 668 tooling: Ubuntu 23.04+ and
+#   Debian 12+ mark the system Python "externally-managed", so bare
+#   `pip install` (and even `pip install --user`) fails outside a venv.
+#   pipx installs CLI tools into isolated venvs; python3-venv lets
+#   `./install.sh --agent standalone` build the managed ~/.rhodawk/venv.
+#   git + curl — the installer downloads go/binary releases and git-sourced
+#   tools (h1scope, theHarvester) need both.
+# npm/npx (OPTIONAL — only for the npm wrapper below):
+#   sudo apt install -y nodejs npm
 ```
 
 ### 🅰️ Option A — Global CLI (PyPI / npm, no git clone needed)
@@ -195,9 +205,11 @@ npm install -g @rhodawkai/bounty-hunter
 npx @rhodawkai/bounty-hunter doctor
 
 # Coexistence with a standalone install (v2.1.4): both ship a `rhodawk`
-# binary, so `npm install -g` fails with EEXIST while
-# /usr/local/bin/rhodawk (from `./install.sh --agent standalone`) exists.
-# Pick ONE of:
+# binary, so `npm install -g` fails with EEXIST while the standalone symlink
+# exists — `./install.sh --agent standalone` links `~/.local/bin/rhodawk`
+# (non-root) or `/usr/local/bin/rhodawk` (root / writable /usr/local/bin),
+# and the installer now warns when that dir is missing from PATH or when a
+# stale `rhodawk` earlier in PATH shadows the fresh link. Pick ONE of:
 ./uninstall.sh --agent standalone --yes   # (a) remove the standalone link first
 npx @rhodawkai/bounty-hunter doctor       # (b) use the npm build without installing
 npm install -g --force @rhodawkai/bounty-hunter   # (c) override deliberately

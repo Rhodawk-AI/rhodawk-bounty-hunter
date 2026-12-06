@@ -658,15 +658,26 @@ def print_summary(state: Optional[dict] = None) -> None:
 
 # ── Per-capability install (step 3) ───────────────────────────────────────────
 
-def install_capability(cap_id: str) -> int:
+def install_capability(cap_id: str,
+                       _logged_skips: Optional[set] = None) -> int:
     """Install ONLY the backing binaries of one delegated capability via
     pinned go-install. Rhodawk-native tools keep routing to install_tools.sh;
-    reconFTW's own installer is never run wholesale."""
+    reconFTW's own installer is never run wholesale.
+
+    ``_logged_skips`` (B1-05, QA Batch 1): the "anew: Rhodawk-side tool —
+    handled by install_tools.sh" note used to print once per capability that
+    lists the same tool (anew is optional in 7 of them — 7 identical lines
+    per --rtw-deps run). ``install_all_rtw`` threads ONE shared set through
+    every call so each skipped tool is logged exactly once per run; a
+    standalone ``--install-capability <id>`` call passes None and logs its
+    own notes as before."""
     spec = CAPABILITIES.get(cap_id)
     if spec is None:
         print(f"[-] unknown capability id: {cap_id}", file=sys.stderr)
         print(f"    known ids: {', '.join(sorted(CAPABILITIES))}", file=sys.stderr)
         return 2
+    if _logged_skips is None:
+        _logged_skips = set()
     print(f"[*] Installing reconFTW-side dependencies for {cap_id} ({spec.rtw_function})")
     failures = 0
     go_missing = False
@@ -684,7 +695,11 @@ def install_capability(cap_id: str) -> int:
             # Rhodawk-native inventory (jq, anew, ffuf, httpx, ...) — install_tools.sh
             # owns those; the per-capability installer only covers reconFTW-side
             # binaries, so a missing one here is a note, not a failure.
-            print(f"[*] {tool}: Rhodawk-side tool — handled by install_tools.sh (skipped here)")
+            # B1-05: dedupe across capabilities — the same note must not
+            # repeat once per capability that lists the tool.
+            if tool not in _logged_skips:
+                print(f"[*] {tool}: Rhodawk-side tool — handled by install_tools.sh (skipped here)")
+                _logged_skips.add(tool)
             continue
         if shutil.which("go") is None:
             go_missing = True
@@ -714,9 +729,12 @@ def install_capability(cap_id: str) -> int:
 
 
 def install_all_rtw() -> int:
+    # B1-05: one shared skip-note set across every capability — each
+    # "Rhodawk-side tool" note prints once per run, not once per capability.
+    logged: set = set()
     rc = 0
     for cap_id in CAPABILITIES:
-        rc = max(rc, install_capability(cap_id))
+        rc = max(rc, install_capability(cap_id, _logged_skips=logged))
     return rc
 
 
