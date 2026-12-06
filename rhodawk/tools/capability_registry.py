@@ -345,9 +345,8 @@ def record_pin(tool: str, pin: str) -> None:
     except (OSError, ValueError):
         meta = {}
     meta.setdefault("recorded_pins", {})[tool] = pin
-    meta_path.parent.mkdir(parents=True, exist_ok=True)
-    meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n",
-                         encoding="utf-8")
+    _write_private_text(meta_path,
+                        json.dumps(meta, indent=2, sort_keys=True) + "\n")
 
 
 def rtw_pin_for(tool: str) -> str:
@@ -459,6 +458,27 @@ def evaluate_all() -> dict:
 
 # ── Persistence (step 5) ──────────────────────────────────────────────────────
 
+def _write_private_text(path: Path, text: str) -> None:
+    """Write a runtime state file under the data home as 0600 (Bug 4B, QA
+    Stage-1): capabilities.json / capabilities_meta.json carry environment
+    detail and must not be group/world-readable. Same pattern as
+    engine.save_config: os.open() creates the file with the final mode (no
+    0644-under-umask window), and a chmod tightens a pre-existing looser
+    file. The parent directory is tightened to 0700."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def rebuild(write: bool = True) -> dict:
     """Recompute and persist {capability_id: state} — the file every other
     layer reads. Returns the plain mapping."""
@@ -466,19 +486,15 @@ def rebuild(write: bool = True) -> dict:
     mapping = {cap_id: ev["state"] for cap_id, ev in evaluations.items()}
     if write:
         path = capabilities_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(path.parent, 0o700)
-        except OSError:
-            pass
-        path.write_text(json.dumps(mapping, indent=2, sort_keys=True) + "\n",
-                        encoding="utf-8")
+        _write_private_text(
+            path, json.dumps(mapping, indent=2, sort_keys=True) + "\n")
         # Sidecar detail (never in the mapping itself — the mapping shape is
         # part of the cross-runtime contract).
         meta = {"generated": _utcnow(), "rtw": check_rtw_repo(),
                 "evaluations": evaluations, "recorded_pins": recorded_pins()}
-        capabilities_meta_path().write_text(
-            json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _write_private_text(
+            capabilities_meta_path(),
+            json.dumps(meta, indent=2, sort_keys=True) + "\n")
     return mapping
 
 

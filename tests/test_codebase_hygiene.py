@@ -303,17 +303,18 @@ class TestDoctor:
         assert "0 FAIL" in proc.stdout
         assert "Environment doctor" in proc.stdout
 
-    def test_doctor_warns_on_missing_rtw(self, tmp_path, monkeypatch):
-        # Updated by fix 6 (mission item 6): every delegated capability is
-        # optional (RTW_MISSING_DEPS ⇒ SKIPPED, never blocks), so a missing
-        # reconFTW checkout is a WARN — the native stack runs fully without
-        # it and doctor must not exit 1 on an otherwise healthy install.
+    def test_doctor_reports_missing_rtw_as_skip(self, tmp_path, monkeypatch):
+        # Updated by fix 6 (mission item 6), then by the QA Stage-1 strict
+        # fix (Bug 3): every delegated capability is optional, so an ABSENT
+        # reconFTW checkout is informational [SKIP] — the native stack runs
+        # fully without it and doctor --strict must exit 0 on a clean
+        # keyless install. A present-but-broken checkout stays [WARN].
         self._env(tmp_path, monkeypatch,
                   rtw_home=tmp_path / "nonexistent-rtw")
         proc = self._run(tmp_path)
         assert proc.returncode == 0
         assert "[FAIL]" not in proc.stdout
-        assert "[WARN]" in proc.stdout
+        assert "[SKIP]" in proc.stdout
         assert "reconFTW checkout" in proc.stdout
         assert "install.sh" in proc.stdout
 

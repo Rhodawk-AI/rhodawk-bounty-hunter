@@ -2041,11 +2041,16 @@ def _doctor_llm_probe(client, timeout: float = 4.0) -> str:
 
 def cmd_doctor(args):
     """Step 3: `rhodawk doctor` — fast (<5s) environment diagnostic.
-    PASS / WARN / FAIL per check with the exact one-line fix command.
+    PASS / WARN / SKIP / FAIL per check with the exact one-line fix command.
     Exit-code contract (documented in --help too): 0 = usable environment
-    (WARN = optional feature off); 1 = at least one FAIL row, or any WARN
+    (WARN = optional feature off; SKIP = optional/keyless/unconfigured
+    feature, informational only); 1 = at least one FAIL row, or any WARN
     row when --strict is passed. --quiet collapses the per-row PASS/WARN
-    output to FAIL rows + a grouped optional-WARN summary + the status line."""
+    output to FAIL rows + a grouped optional-WARN summary + the status line.
+
+    QA Stage-1 (offline guarantee): the default `rhodawk doctor` makes ZERO
+    outbound network calls — the live LLM readiness probe runs only with
+    the explicit opt-in `--probe-llm` flag."""
     import shutil  # noqa: PLC0415
 
     sys.path.insert(0, str(HERE))
@@ -2077,7 +2082,10 @@ def cmd_doctor(args):
     #    `rhodawk doctor` exit 1 for a healthy native install. WARN, not FAIL.
     rtw = check_rtw_repo()
     if not Path(rtw["rtw_home"]).is_dir():
-        record("WARN", "reconFTW checkout",
+        # QA Stage-1 (Bug 3): an absent optional checkout is informational
+        # (SKIP), not a warning — `rhodawk doctor --strict` must exit 0 on a
+        # clean keyless install that never installed reconFTW.
+        record("SKIP", "reconFTW checkout",
                f"not found at {rtw['rtw_home']} (RTW_HOME) — delegated reconFTW capabilities disabled (native recon unaffected)",
                "bash install.sh   # repo checkout — clones reconFTW + persists rtw_home")
     elif not rtw["executable"]:
@@ -2118,7 +2126,9 @@ def cmd_doctor(args):
             record("PASS", "reconFTW capabilities",
                    f"{_rtw_ready}/{_rtw_total} ready")
         else:
-            record("WARN", "reconFTW capabilities",
+            # QA Stage-1 (Bug 3): optional --rtw-deps backing binaries are a
+            # SKIP, not a WARN — keyless installs must pass --strict.
+            record("SKIP", "reconFTW capabilities",
                    f"{_rtw_ready}/{_rtw_total} ready — delegated phases "
                    "silently skip (RTW_MISSING_DEPS)",
                    "bash install_tools.sh --rtw-deps   # repo checkout — install delegated-capability backing binaries")
@@ -2130,7 +2140,8 @@ def cmd_doctor(args):
     # 3. Single managed Chromium (optional — headless SPA crawling)
     chromium = _doctor_chromium_path()
     if not chromium:
-        record("WARN", "Managed Chromium",
+        # QA Stage-1 (Bug 3): optional feature never configured -> SKIP.
+        record("SKIP", "Managed Chromium",
                "chromium_path unset — headless SPA crawling disabled (optional)",
                "bash install_tools.sh --browser   # repo checkout")
     elif not (Path(chromium).is_file() and os.access(chromium, os.X_OK)):
@@ -2147,7 +2158,8 @@ def cmd_doctor(args):
         if os.environ.get(var):
             record("PASS", var, "set")
         else:
-            record("WARN", var, f"unset — {purpose} disabled (optional)",
+            # QA Stage-1 (Bug 3): unset optional keys are SKIP, not WARN.
+            record("SKIP", var, f"unset — {purpose} disabled (optional)",
                    f"export {var}=...")
 
     # 4b. Tool-to-credential vault status (Commit 1): READY / SKIPPED (blank)
@@ -2172,14 +2184,20 @@ def cmd_doctor(args):
             record("WARN", "Credential vault", f"status failed: {exc}",
                    "python3 -m rhodawk.tools.credentials --verify")
         for _label, _status, _detail in (_cred_rows or []):
-            record("PASS" if _status in ("READY", "KEYLESS") else "WARN",
-                   _label, f"{_status}: {_detail}",
-                   # Portable installed-command hint: the raw module form
-                   # (python3 -m rhodawk.tools.credentials --setup) fails with
-                   # ModuleNotFoundError for pipx / standalone-symlink installs
-                   # running outside the repo checkout or a venv.
-                   "rhodawk setup"
-                   if _status not in ("READY", "KEYLESS") else "")
+            # QA Stage-1 (Bug 3): "SKIPPED (blank)" groups are unconfigured
+            # optional platforms -> SKIP (informational), not WARN.
+            if _status in ("READY", "KEYLESS"):
+                record("PASS", _label, f"{_status}: {_detail}", "")
+            elif _status == "SKIPPED (blank)":
+                record("SKIP", _label, f"{_status}: {_detail}",
+                       "rhodawk setup")
+            else:
+                record("WARN", _label, f"{_status}: {_detail}",
+                       # Portable installed-command hint: the raw module form
+                       # (python3 -m rhodawk.tools.credentials --setup) fails with
+                       # ModuleNotFoundError for pipx / standalone-symlink installs
+                       # running outside the repo checkout or a venv.
+                       "rhodawk setup")
 
     cfg = load_config()
     provider = (os.environ.get("BRAIN_PROVIDER") or cfg.get("provider") or "")
@@ -2198,8 +2216,20 @@ def cmd_doctor(args):
         except Exception:  # noqa: BLE001 — detection is best-effort
             pass
     if not provider:
-        record("WARN", "LLM provider", "not configured — AI analysis disabled",
+        # QA Stage-1 (Bug 3): an unconfigured provider is a SKIP, not a WARN
+        # — keyless installs must pass `rhodawk doctor --strict`.
+        record("SKIP", "LLM provider", "not configured — AI analysis disabled",
                "rhodawk setup")
+    elif not getattr(args, "probe_llm", False):
+        # QA Stage-1 (Bug 3): default `rhodawk doctor` is STRICTLY OFFLINE —
+        # zero outbound network packets (README "Safe First Run ... Offline").
+        # The old code ran a live client.chat() readiness probe whenever any
+        # provider key was set (e.g. NVIDIA_API_KEY), so doctor sent packets
+        # on a supposedly offline first run. Configuration alone is checked
+        # locally here; the live probe is opt-in via --probe-llm.
+        record("PASS", f"LLM provider {provider}",
+               "configured (offline check — pass --probe-llm for a live "
+               "readiness probe)")
     else:
         try:
             client = _get_client()
@@ -2287,7 +2317,8 @@ def cmd_doctor(args):
     if not _quiet:
         header("Environment doctor (rhodawk doctor)")
         for status, label, detail, fix in results:
-            color = {"PASS": GREEN, "WARN": YELLOW, "FAIL": RED}[status]
+            color = {"PASS": GREEN, "WARN": YELLOW, "FAIL": RED,
+                     "SKIP": DIM}[status]
             print(f"{color}  [{status}]{NC} {label:<20} {detail}")
             if fix:
                 print(f"        fix: {fix}")
@@ -2302,22 +2333,32 @@ def cmd_doctor(args):
             if fix:
                 print(f"        fix: {fix}")
         _warn_rows = [r for r in results if r[0] == "WARN"]
+        _skip_rows = [r for r in results if r[0] == "SKIP"]
         _cred_warns = [r for r in _warn_rows if r[3] == "rhodawk setup"]
         _other_warns = [r for r in _warn_rows if r[3] != "rhodawk setup"]
         if _cred_warns:
             print(f"{YELLOW}  {len(_cred_warns)} optional credential/provider WARN(s) suppressed — run: rhodawk setup{NC}")
         if _other_warns:
             print(f"{YELLOW}  {len(_other_warns)} other optional WARN(s) suppressed — run: rhodawk doctor (full output){NC}")
+        if _skip_rows:
+            print(f"{DIM}  {len(_skip_rows)} optional/keyless feature(s) not configured (informational — never fails --strict){NC}")
     fails = sum(1 for r in results if r[0] == "FAIL")
     warns = sum(1 for r in results if r[0] == "WARN")
+    skips = sum(1 for r in results if r[0] == "SKIP")
     print()
+    # Bug 4A (QA Stage-1): every summary line is terminated with \n (print's
+    # default end) and explicitly flushed BEFORE the exit code propagates —
+    # the final line must never appear truncated in a captured/piped run.
     if fails:
-        print(f"{RED}  {fails} FAIL, {warns} WARN — fix the FAILs above{NC}")
+        print(f"{RED}  {fails} FAIL, {warns} WARN, {skips} SKIP — fix the FAILs above{NC}",
+              flush=True)
         raise SystemExit(1)
     if _strict and warns:
-        print(f"{YELLOW}  0 FAIL, {warns} WARN — --strict: warnings present, exit 1{NC}")
+        print(f"{YELLOW}  0 FAIL, {warns} WARN, {skips} SKIP — --strict: warnings present, exit 1{NC}",
+              flush=True)
         raise SystemExit(1)
-    print(f"{GREEN}  0 FAIL, {warns} WARN — environment ready{NC}")
+    print(f"{GREEN}  0 FAIL, {warns} WARN, {skips} SKIP — environment ready{NC}",
+          flush=True)
     raise SystemExit(0)
 
 
@@ -3153,13 +3194,16 @@ def main():
     sub.add_parser("status",    aliases=["s"], help="Show hunt pipeline status")
     p_doctor = sub.add_parser(
         "doctor",
-        help="Fast environment diagnostic (PASS/WARN/FAIL + 1-line fixes)",
+        help="Fast environment diagnostic (PASS/WARN/SKIP/FAIL + 1-line fixes)",
         description=(
-            "Fast environment diagnostic (PASS/WARN/FAIL + 1-line fixes).\n"
+            "Fast environment diagnostic (PASS/WARN/SKIP/FAIL + 1-line fixes).\n"
+            "Strictly offline: zero outbound network packets by default — "
+            "pass --probe-llm to opt in to a live LLM readiness probe.\n"
             "Exit-code contract: 0 = usable environment (WARN = an optional "
             "feature is off, e.g. missing tool binaries or unset platform "
-            "credentials); 1 = at least one FAIL row, or — with --strict — "
-            "any WARN row."
+            "credentials; SKIP = optional/keyless/unconfigured feature, "
+            "informational only); 1 = at least one FAIL row, or — with "
+            "--strict — any WARN row."
         ),
     )
     # Layer 1 polish (audit item 4): make the exit contract explicit and
@@ -3167,7 +3211,18 @@ def main():
     # existing callers/tests stay backward-compatible.
     p_doctor.add_argument(
         "--strict", action="store_true",
-        help="Exit 1 when WARN rows exist too, not only on FAIL rows",
+        help="Exit 1 when WARN rows exist too, not only on FAIL rows "
+             "(SKIP rows — optional/keyless/unconfigured features — never "
+             "fail --strict)",
+    )
+    # QA Stage-1 (Bug 3): the LLM readiness probe is the ONLY doctor check
+    # that touches the network; it is opt-in so the default `rhodawk doctor`
+    # stays strictly offline (README "Safe First Run ... Offline").
+    p_doctor.add_argument(
+        "--probe-llm", action="store_true",
+        help="Run the live LLM provider readiness probe (makes ONE outbound "
+             "API call). Without it, provider configuration is checked "
+             "locally only — rhodawk doctor never sends packets by default",
     )
     p_doctor.add_argument(
         "-q", "--quiet", action="store_true",
@@ -3528,7 +3583,8 @@ def main():
 
     # ── Multi-platform credential vault (Commit 1) ─────────────────────────
     # Every subcommand gets the 4-tier credential loader (env ->
-    # $RHODAWK_CREDENTIALS_FILE -> ~/.rhodawk/.env -> /root/.secrets/h1_api)
+    # $RHODAWK_CREDENTIALS_FILE -> ~/.rhodawk/.env, or $RHODAWK_HOME/.env
+    # when $RHODAWK_HOME is set — no hardcoded host fallback path)
     # applied first, so platform tools (bbscope, HuntDeck, h1-brain, PDCP/
     # Chaos-backed recon) and LLM providers all see the same credentials.
     # Non-interactive here by design: the wizard runs via `rhodawk setup`
