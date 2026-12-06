@@ -146,7 +146,8 @@ def test_uninstall_noninteractive_without_yes_exits2_removes_nothing(tmp_path):
     assert proc.returncode == 2, f"exit={proc.returncode}\n{proc.stdout}"
     # the hint must be actionable: name --yes (and stderr, not stdout)
     assert "--yes" in proc.stderr, proc.stderr
-    assert "Non-interactive stdin detected" in proc.stderr
+    # QA Batches 1-5 (Issue 2): the guard now covers BOTH channels
+    assert "Non-interactive stdin/stdout detected" in proc.stderr
     # nothing was modified
     assert (bin_dir / "rhodawk").is_symlink()
     assert venv_dir.exists()

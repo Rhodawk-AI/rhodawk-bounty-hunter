@@ -1305,7 +1305,8 @@ def _pick_triage_model(preferred: str = None) -> str | None:
 # inside reasoning_content BEFORE emitting the answer: a 1,000-token gate
 # call truncated mid-deliberation and the verdict parsed as UNKNOWN.
 _REASONING_MODEL_RE = re.compile(
-    r"(nemotron|deepseek[-_]?r1|[-_]r1\b|reasoning|thinking|qwq|o1[-_ ]?(mini|preview|pro)?\b|o3[-_ ]?(mini)?\b|o4-mini)",
+    r"(nemotron|deepseek[-_]?r1|[-_]r1\b|reasoning|thinking|qwq|qwen[-_]?3"
+    r"|o1[-_ ]?(mini|preview|pro)?\b|o3[-_ ]?(mini)?\b|o4-mini)",
     re.IGNORECASE)
 
 
@@ -1325,9 +1326,46 @@ _VERDICT_RE = re.compile(
     r"(SUBMIT|CHAIN|DROP)\b")
 
 
+# QA Batches 1-5 (Issue 5): Ollama reasoning models (qwen3 family) stream a
+# <think>…</think> deliberation INSIDE the answer channel. The deliberation
+# drafts verdicts too ("VERDICT: DROP" mid-think), so a first-match search
+# over the raw text could latch onto a discarded draft instead of the final
+# answer after </think>. Split on closed think blocks and prefer the
+# post-reasoning region; the raw-text fallback still rescues a verdict that
+# only exists inside an UNclosed think block (budget truncation).
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def _has_unclosed_think(text: str) -> bool:
+    """True when a <think> block never closed.
+
+    The Ollama streaming path reports no finish_reason, so a reasoning model
+    that ran out of num_predict mid-deliberation shows up ONLY as an unclosed
+    <think> tag — the same truncation signal the cloud path surfaces via
+    _last_finish_reason == "length"."""
+    t = str(text or "")
+    return t.count("<think>") > t.count("</think>")
+
+
 def _parse_gate_verdict(text: str) -> "tuple[str | None, str]":
-    """Tolerant VERDICT extraction. Returns (verdict|None, matched_line)."""
-    m = _VERDICT_RE.search(str(text or ""))
+    """Tolerant VERDICT extraction. Returns (verdict|None, matched_line).
+
+    <think>-aware: when the completion contains closed <think>…</think>
+    blocks, the regions AFTER them (the actual answer) are searched FIRST so
+    a mid-think draft verdict can never outrank the final one. Only when the
+    post-think region holds no verdict does the search fall back to the full
+    text — which rescues a truncation that died inside the deliberation
+    after drafting a verdict."""
+    text = str(text or "")
+    m = None
+    parts = _THINK_BLOCK_RE.split(text)
+    if len(parts) > 1:
+        for region in parts[1:]:
+            m = _VERDICT_RE.search(region)
+            if m:
+                break
+    if m is None:
+        m = _VERDICT_RE.search(text)
     if m:
         return m.group(1).upper(), m.group(0).strip()
     return None, ""
@@ -2463,7 +2501,12 @@ IF DROP: What would need to change for this to become viable?"""
         verdict, _matched = _parse_gate_verdict(result)
         if verdict is None and (
                 getattr(self._llm, "_last_finish_reason", "") == "length"
-                or getattr(self._llm, "_last_content_empty", False)):
+                or getattr(self._llm, "_last_content_empty", False)
+                # QA Batches 1-5 (Issue 5): the Ollama streaming path never
+                # sets finish_reason — a qwen3-class model that burned the
+                # whole num_predict budget inside <think> is detectable only
+                # by its unclosed tag. Same truncation, same retry.
+                or _has_unclosed_think(result)):
             result = self._stream_fast(prompt, "Finding Triage (retry — "
                                        "completion truncated, 2× budget)",
                                        2000)

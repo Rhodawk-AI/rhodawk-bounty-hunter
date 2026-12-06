@@ -402,6 +402,45 @@ def extract_host_port(url: str) -> str:
     return f"{host_str}:{port}" if port is not None else host_str
 
 
+def apex_wildcard_hint(target: str, allow_patterns) -> str:
+    """QA Batches 1-5 (Issue 3): actionable hint for the classic
+    "authorize *.example.com, then scan the apex example.com" mistake.
+
+    README workflows repeatedly showed `recon target.com --scope-domain
+    '*.target.com'`, but the fail-closed matching rule (deliberate, tested:
+    *_domain_matches anchors wildcards to subdomains ONLY so a wildcard can
+    never silently widen the apex) blocks the apex — rc=3 with a block line
+    that used to name the patterns without explaining the mismatch.
+
+    Returns "" unless the target parses as a domain AND a `*.<target>`
+    wildcard is present in allow_patterns (i.e. the subdomain space IS
+    authorized but the apex itself is not). The hint is purely additive UX on
+    top of the block message: matching semantics stay untouched and the block
+    still fails closed. Callers that cannot resolve a manifest's patterns
+    simply pass None/[] and get "".
+    """
+    if not allow_patterns:
+        return ""
+    parsed = _normalize_and_parse(target) if isinstance(target, str) else None
+    if parsed is None or parsed[0] != "domain":
+        return ""
+    host = parsed[1]
+    for raw in allow_patterns:
+        if not isinstance(raw, str):
+            continue
+        p = raw.strip().lower()
+        # Strip an optional scheme, path and :port the way _parse_pattern does,
+        # so manifest patterns written as "https://*.target.com/" still hint.
+        if "://" in p:
+            p = p.split("://", 1)[1]
+        p = p.partition("/")[0].partition(":")[0].rstrip(".")
+        if p.startswith("*.") and p[2:] == host:
+            return (f"Hint: '{p}' matches subdomains only — include "
+                    f"'{host},{p}' (comma- or flag-separated) to authorize the "
+                    f"apex domain '{host}', or scan one of its subdomains")
+    return ""
+
+
 class ScopeChecker:
     """Deterministic scope validator for bug bounty targets."""
 

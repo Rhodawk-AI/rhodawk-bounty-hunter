@@ -3243,10 +3243,27 @@ Token budget:
     try:
         from rhodawk import __version__ as _agent_version  # noqa: PLC0415
     except Exception:
+        _agent_version = ""
         try:
             from importlib.metadata import version as _dist_version  # noqa: PLC0415
             _agent_version = _dist_version("rhodawk-bounty-hunter")
         except Exception:
+            pass
+        if not _agent_version:
+            # QA Batches 1-5: bare-checkout SCRIPT mode (python3
+            # rhodawk/agent.py --version) keeps __init__.py beside this file
+            # even though the package is not importable — read the literal
+            # before "unknown" so --version never lies about itself.
+            try:
+                _m = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']',
+                               (Path(__file__).resolve().parent
+                                / "__init__.py").read_text(encoding="utf-8"),
+                               re.MULTILINE)
+                if _m:
+                    _agent_version = _m.group(1)
+            except Exception:
+                pass
+        if not _agent_version:
             _agent_version = "unknown"
     parser.add_argument("-V", "--version", action="version",
                         version=f"rhodawk-agent {_agent_version}",

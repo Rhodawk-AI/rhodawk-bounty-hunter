@@ -89,8 +89,12 @@ if [ "$ASSUME_YES" != "yes" ]; then
     # the old `read -r -p "Continue?"` hit EOF and — under `set -e` — aborted
     # the script with exit 1 and no explanation, having modified nothing.
     # Fail LOUDLY with the actionable fix instead, and never touch files.
-    if [ ! -t 0 ]; then
-        echo "Non-interactive stdin detected: pass --agent <target> --yes (or run from an interactive terminal)." >&2
+    # QA Batches 1-5 (Issue 2): stdout redirected (TTY stdin kept) is the same
+    # hang class the installer's Burp prompt had — `read -p` prompts on
+    # stderr, so `./uninstall.sh >out.log` waited forever on the TTY. A
+    # non-interactive invocation never touches files: exit 2 either way.
+    if [ ! -t 0 ] || [ ! -t 1 ]; then
+        echo "Non-interactive stdin/stdout detected: pass --agent <target> --yes (or run from an interactive terminal)." >&2
         exit 2
     fi
     echo "This will uninstall RhodawkAI Bounty Hunter components for: $AGENT ($SCOPE)."

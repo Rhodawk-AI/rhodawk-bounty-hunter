@@ -1541,6 +1541,15 @@ if command -v ffuf &>/dev/null && [ -s "$RECON_DIR/live/urls.txt" ]; then
         # Fuzz top 5 live hosts
         FUZZ_COUNT=0
         MAX_FUZZ=$([ "$QUICK_MODE" = "--quick" ] && echo 2 || echo 5)
+        # QA Batches 1-5 (Issue 5): ffuf's -timeout 10 caps a SINGLE request —
+        # with no overall deadline, an ffuf run against a dead/filtered host
+        # (Batch-5 local lab: target 127.0.0.1 seeded port-80 URLs while the
+        # app listened on :8080) hammered the full wordlist and Phase 6
+        # dominated the run until the harness timeout. -maxtime bounds every
+        # invocation (results captured so far still land in the -o JSON);
+        # RHODAWK_FFUF_MAXTIME overrides, --quick halves it.
+        FFUF_MAXTIME="${RHODAWK_FFUF_MAXTIME:-120}"
+        [ "$QUICK_MODE" = "--quick" ] && FFUF_MAXTIME=$(( FFUF_MAXTIME / 2 ))
 
         while IFS= read -r url && [ "$FUZZ_COUNT" -lt "$MAX_FUZZ" ]; do
             domain=$(echo "$url" | sed 's|https\?://||;s|[/:].*||')
@@ -1552,6 +1561,7 @@ if command -v ffuf &>/dev/null && [ -s "$RECON_DIR/live/urls.txt" ]; then
                 -t "$THREADS" \
                 -rate "$RATE_LIMIT" \
                 -sf \
+                -maxtime "$FFUF_MAXTIME" \
                 -timeout 10 \
                 ${RHODAWK_AUTH_ARGS[@]+"${RHODAWK_AUTH_ARGS[@]}"} \
                 -o "$RECON_DIR/dirs/ffuf_${domain}.json" \

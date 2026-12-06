@@ -111,10 +111,14 @@ a keyless public fallback — Bugcrowd / Intigriti / YesWeHack compile keyless
 via the hourly-updated [arkadiyt/bounty-targets-data](https://github.com/arkadiyt/bounty-targets-data)
 dump with an exact handle match, no `bbscope` install or credentials needed).
 No platform at all? Pattern-mode manifests compile straight from pinned
-scope — `rhodawk scope-compile --domain '*.target.com' [--exclude …]
+scope — `rhodawk scope-compile --domain 'target.com,*.target.com' [--exclude …]
 [--handle …]` seals the same hash-verified manifest without any program
-handle — and `--scope-domain '*.target.com'` / `--scope-exclude` patterns
-still work directly on `rhodawk recon` / `rhodawk hunt`.
+handle — and `--scope-domain 'target.com,*.target.com'` / `--scope-exclude`
+patterns still work directly on `rhodawk recon` / `rhodawk hunt`.
+`*.target.com` matches **subdomains only** — the apex `target.com` is NOT
+covered by the wildcard, so scanning the apex requires both patterns
+(`'target.com,*.target.com'`); when the apex is blocked while its wildcard
+is authorized the SCOPE BLOCK prints a hint naming the fix.
 
 ---
 
@@ -385,7 +389,8 @@ rhodawk chain
 rhodawk report
 
 # No platform manifest? Pin scope explicitly (repeatable / comma-separated):
-rhodawk recon target.com --scope-domain '*.target.com' --scope-exclude blog.target.com
+# '*.target.com' matches subdomains ONLY — include the apex for apex scans:
+rhodawk recon target.com --scope-domain 'target.com,*.target.com' --scope-exclude blog.target.com
 rhodawk recon target.com --scope-manifest ~/.rhodawk/recon/<program-handle>/scope/compiled_scope.json
 ```
 
@@ -417,7 +422,8 @@ docker build -f docker/enclave/Dockerfile.reconftw -t rhodawk-enclave-reconftw:l
 rhodawk scope-compile <program-handle>
 
 # No platform manifest? --scope-domain works directly with --sandbox --engine reconftw:
-rhodawk recon target.com --scope-domain '*.target.com' --sandbox --engine reconftw --mode p
+# '*.target.com' matches subdomains ONLY — include the apex for apex scans:
+rhodawk recon target.com --scope-domain 'target.com,*.target.com' --sandbox --engine reconftw --mode p
 
 # Passive recon (-p): every active-exploit module force-disabled.
 rhodawk recon target.com --sandbox --engine reconftw --mode p
@@ -579,7 +585,7 @@ while scanners execute inside the 3-plane enclave.
 | `rhodawk telemetry [--target T] [--days N] [--json]` | `telem` | Token/USD spend report per target — turns, tokens, estimated cost, avg cost/turn, WITHIN_BUDGET / OVER_BUDGET vs the $5.00/day default (v2.3.0); `--json` emits clean banner-free JSON straight from line 1 of stdout, directly pipeable to `jq` (no `--no-banner` needed) |
 | `rhodawk doctor [--strict] [-q/--quiet] [--probe-llm]` | | PASS/WARN/SKIP/FAIL environment diagnostic — offline by default (zero packets); `--probe-llm` opts in to the live LLM readiness probe; `--strict` exits 1 on WARN rows (SKIP rows never fail it) |
 | `rhodawk chat` | `ask` | Interactive AI shell |
-| `rhodawk scope-compile [<handle>] [--domain PAT\|--patterns PAT] [--exclude PAT] [--handle H] [--output] [--h1scope-csv] [--huntdeck-db] [--bbscope-cache]` | `sc` | Compile a SHA-256 scope manifest — HackerOne: authenticated paginated REST with a keyless public fallback; Bugcrowd/Intigriti/YesWeHack URLs auto-detected and compiled keyless via the hourly `bounty-targets-data` dump (exact handle match); `[<handle>]` is OPTIONAL in pattern mode — `--domain '*.target.com' [--exclude …] [--handle H]` seals a valid manifest for custom/self-owned targets with no platform program (v2.3.2) |
+| `rhodawk scope-compile [<handle>] [--domain PAT\|--patterns PAT] [--exclude PAT] [--handle H] [--output] [--h1scope-csv] [--huntdeck-db] [--bbscope-cache]` | `sc` | Compile a SHA-256 scope manifest — HackerOne: authenticated paginated REST with a keyless public fallback; Bugcrowd/Intigriti/YesWeHack URLs auto-detected and compiled keyless via the hourly `bounty-targets-data` dump (exact handle match); `[<handle>]` is OPTIONAL in pattern mode — `--domain 'target.com,*.target.com' [--exclude …] [--handle H]` seals a valid manifest for custom/self-owned targets with no platform program (v2.3.2). `--h1scope-csv` / `--huntdeck-db` / `--bbscope-cache` are **reconciliation-only**: they intersect a third-party scope export into an ALREADY-primary scope, so a positional `<handle>` OR `--domain/--patterns` is required — passing only one of them exits 2 with an error naming that requirement |
 | `rhodawk recon <target> [--quick] [--engine {auto,reconftw,native}] [--fast] [--mode {r,p,s,n,w,a,z}] [--sandbox] [--proxy URL] [--scope-manifest PATH] [--scope-domain PAT] [--scope-exclude PAT] [--js-crawl] [--no-scope-check]` | `r` | Scoped recon + AI surface analysis (`--engine reconftw --sandbox` = full reconFTW in the 3-plane enclave) |
 | `rhodawk hunt <target> [--quick] [--engine {auto,reconftw,native}] [--fast] [--mode {r,p,s,n,w,a,z}] [--sandbox] [--proxy URL] [--scope-manifest PATH] [--scope-domain PAT] [--scope-exclude PAT] [--js-crawl] [--no-scope-check]` | `h` | Full hunt pipeline (recon → hypothesis → verify) |
 | `rhodawk validate ["<finding>"] [--allow-unverified]` | `v` | 7-Question Gate on a finding (also reads stdin) |
@@ -588,7 +594,7 @@ while scanners execute inside the 3-plane enclave.
 | `rhodawk chain [--findings-dir DIR] ["<finding>"]` | `c` | Build an A→B→C exploit chain |
 | `rhodawk mcp [serve\|doctor\|tools]` | | MCP server (stdio) / doctor / tool catalog (default: `serve`) |
 | `rhodawk proxy start\|up\|down\|status\|exec\|verify-audit\|chaos-test\|pi-test` | | Scope-enforcement proxy & enclave control — see the sub-rows below and [Workflow 2/3](#-end-to-end-hunting-workflows) |
-| `rhodawk proxy start --scope <handle\|manifest> [--listen 127.0.0.1:8080] [--enable-dns] [--enable-socks] [--policy PATH] [--audit-log PATH]` | | Local 3-plane PEP supervisor, no Docker: HTTP :8080 always; `--enable-dns` adds Plane 2 (Scoped DNS :53), `--enable-socks` adds Plane 3 (Scoped SOCKS5 :1080) |
+| `rhodawk proxy start --scope <handle\|manifest> [--listen 127.0.0.1:8080] [--enable-dns] [--enable-socks] [--dns-port N] [--socks-port N] [--policy PATH] [--audit-log PATH]` | | Local 3-plane PEP supervisor, no Docker: HTTP :8080 always; `--enable-dns` adds Plane 2 (Scoped DNS :53), `--enable-socks` adds Plane 3 (Scoped SOCKS5 :1080); `--dns-port` / `--socks-port` move Planes 2/3 to non-default ports for unprivileged runs (defaults `$RHODAWK_PROXY_DNS_PORT` / `$RHODAWK_PROXY_SOCKS_PORT`, else 53 / 1080 — v2.2.2) |
 | `rhodawk proxy up --scope <handle\|manifest> [--build] [--profile reconftw \| --reconftw] [--policy PATH] [--subnet CIDR] [--port N]` | | Docker enclave: scope-proxy + rhodawk-runner; `--build` rebuilds the enclave images first; `--reconftw` is shorthand for `--profile reconftw` (+ the FULL reconFTW runner) |
 | `rhodawk proxy down [--scope <handle\|manifest>]` | | Tear the enclave down (the hash-chained audit receipt is retained); an explicit `--scope` that owns no enclave state FAILS CLOSED with a non-zero exit listing known handles (v2.3.2 — the old silent rc=0 is gone); omit `--scope` to tear down every known enclave (rc=0 when nothing is running) |
 | `rhodawk proxy status [--scope <handle\|manifest>]` | | Enclave containers + **all 3 planes** (HTTP :8080, Scoped DNS :53, SOCKS5 :1080) + audit-chain status (JSON); the scope resolves exactly like `proxy up` (handle or compiled manifest path) |
@@ -599,7 +605,12 @@ while scanners execute inside the 3-plane enclave.
 
 `--scope-domain` / `--scope-exclude` are repeatable (or comma-separated) and are
 the explicit scope authority when no compiled manifest exists; `--no-scope-check`
-is for local demo testing only.
+is for local demo testing only. Wildcards are anchored to subdomains —
+`*.target.com` matches `sub.target.com` and `a.b.target.com` but NOT the apex
+`target.com` (fail-closed, so a wildcard can never silently widen scope): to
+scan the apex pass both patterns (`--scope-domain 'target.com,*.target.com'`);
+when an apex is blocked while its own `*.apex` wildcard is authorized, the
+SCOPE BLOCK message prints a hint naming exactly that fix.
 
 v2.2.0 recon/hunt flags: `--engine {auto,reconftw,native}` picks the pipeline.
 `auto` (the default) selects the reconftw engine **only when `--sandbox` is

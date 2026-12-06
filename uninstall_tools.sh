@@ -93,6 +93,14 @@ fi
 echo ""
 
 if [ "$SKIP_CONFIRM" = false ]; then
+    # QA Batches 1-5 (Issue 2): a non-interactive invocation (stdin OR stdout
+    # redirected — `read -p` prompts on stderr) used to either hit EOF or
+    # hang on the never-answered TTY. The safe default for an uninstaller is
+    # to remove nothing: abort with the actionable flag instead.
+    if [ ! -t 0 ] || [ ! -t 1 ]; then
+        echo "Non-interactive stdin/stdout detected: pass --yes to skip the confirmation (or run from an interactive terminal)." >&2
+        exit 2
+    fi
     read -p "Continue? (y/N): " confirm
     if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
         echo "Aborted."
