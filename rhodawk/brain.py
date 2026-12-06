@@ -470,6 +470,12 @@ class LLMClient:
         self._http       = None   # requests session for OpenAI-compatible APIs
         self.available   = False
         self.description = ""
+        # B2-05: a configured-but-offline provider (e.g. ollama) is probed by
+        # the explicit init AND again by the auto-detect fallback walk below —
+        # the same "[Brain] Ollama connection failed" line printed twice,
+        # back-to-back. Record warned providers so each failure prints once
+        # per invocation.
+        self._warned_providers: set = set()
         # Live-run fix: ~/.rhodawk/config.json (written by `rhodawk setup`)
         # is the durable provider config — provider, API key, NIM base URL and
         # model. The setup wizard only exported those into ITS OWN process, so
@@ -599,7 +605,12 @@ class LLMClient:
                 # machine all the time — a refused local connection there is
                 # expected, not actionable, and used to print straight above
                 # the clean "Provider: not configured" status line.
-                if not getattr(self, "_quiet", False):
+                # B2-05: print at most once per invocation — the explicit
+                # init AND the auto-detect fallback walk both probe ollama,
+                # which duplicated the connection-refused line back-to-back.
+                if (not getattr(self, "_quiet", False)
+                        and provider not in self._warned_providers):
+                    self._warned_providers.add(provider)
                     print(
                         f"{YELLOW}[Brain] Ollama connection failed "
                         f"({OLLAMA_HOST}): {e}{NC}",
