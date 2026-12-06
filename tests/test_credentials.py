@@ -5,9 +5,11 @@ Covers the Commit-1 acceptance list:
 - interactive wizard (mocked input/getpass) saving configured keys AND writing
   skipped keys as KEY="" in a 0o600 ~/.rhodawk/.env (dir 0o700),
 - auto-loader ignoring blank KEY="" entries while exporting configured ones,
-- tier-1 os.environ priority, H1_TOKEN=user:token parsing, loading an existing
-  /root/.secrets/h1_api (env-style and bare user:token), and auto-tightening
+- tier-1 os.environ priority, H1_TOKEN=user:token parsing, and auto-tightening
   loose file permissions to 0o600,
+- NO host-level credential fallback: the retired /root/.secrets/h1_api path
+  (and any file outside the isolated $RHODAWK_HOME) is never read (QA
+  Stage-1 isolation regression tests),
 - keyless fallback mode when every prompt is skipped,
 - mocked HTTP 200 / HTTP 401 HackerOne verification with zero secret leakage.
 
@@ -39,18 +41,14 @@ SECRET_TOKEN = "h1-token-xyz-DO-NOT-PRINT"
 
 @pytest.fixture
 def vault_home(tmp_path, monkeypatch):
-    """Isolated HOME + clean managed env + isolated /root/.secrets path."""
+    """Isolated HOME + clean managed env (no legacy host path is ever read —
+    the /root/.secrets/h1_api fallback was removed; see the QA Stage-1
+    regression tests below)."""
     monkeypatch.setenv("HOME", str(tmp_path))
     for var in credentials.ALL_MANAGED_VARS + ["H1_TOKEN",
-                                               "RHODAWK_CREDENTIALS_FILE"]:
+                                               "RHODAWK_CREDENTIALS_FILE",
+                                               "RHODAWK_ROOT_SECRETS_FILE"]:
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setattr(credentials, "ROOT_SECRETS_FILE",
-                        tmp_path / "root-secrets" / "h1_api")
-    # Keep the env override (set by the conftest autouse fixture) pointed at
-    # the same isolated path — the env var wins in
-    # credentials.legacy_root_secrets_file(), so this fixture must re-point it.
-    monkeypatch.setenv("RHODAWK_ROOT_SECRETS_FILE",
-                       str(tmp_path / "root-secrets" / "h1_api"))
     return tmp_path
 
 
@@ -269,8 +267,14 @@ class TestLoader:
         assert os.environ["H1_API_TOKEN"] == "just-a-token"
         assert not os.environ.get("H1_USERNAME")
 
-    def test_root_secrets_h1_api_bare_user_token(
+    def test_legacy_root_secrets_file_never_loaded(
             self, vault_home, monkeypatch):
+        """QA Stage-1 (S2 isolation leak) regression: a populated legacy
+        /root/.secrets/h1_api-style file must NEVER be read, in either the
+        bare "user:token" or the env-style form. The hardcoded host fallback
+        ignored $RHODAWK_HOME entirely — `rhodawk doctor` under a scrubbed
+        environment (env -i, isolated empty $RHODAWK_HOME) still loaded the
+        host's H1_USERNAME/H1_API_TOKEN as [PASS] READY."""
         root_file = vault_home / "root-secrets" / "h1_api"
         root_file.parent.mkdir(parents=True)
         root_file.write_text("rootuser:roottoken\n")
@@ -278,33 +282,71 @@ class TestLoader:
 
         result = credentials.load_credentials()
 
-        assert os.environ["H1_USERNAME"] == "rootuser"
-        assert os.environ["H1_API_TOKEN"] == "roottoken"
-        assert result["auth_mode"] == "authenticated_rest"
-        assert str(root_file) in result["sources"]
-        # Loose permissions auto-tightened on read.
-        assert stat_mode(root_file) == 0o600
+        assert os.environ.get("H1_USERNAME", "") == ""
+        assert os.environ.get("H1_API_TOKEN", "") == ""
+        assert result["auth_mode"] == "keyless_public"
+        assert result["sources"] == []
+        assert str(root_file) not in result["sources"]
 
-    def test_root_secrets_h1_api_env_style(self, vault_home, monkeypatch):
+    def test_legacy_root_secrets_env_style_never_loaded(
+            self, vault_home, monkeypatch):
+        """QA Stage-1 regression: an env-style legacy file with explicit
+        H1_USERNAME/H1_API_TOKEN entries is never consulted either."""
         root_file = vault_home / "root-secrets" / "h1_api"
         root_file.parent.mkdir(parents=True)
         root_file.write_text('H1_TOKEN="envuser:envtoken"\n')
         credentials.load_credentials()
-        assert os.environ["H1_USERNAME"] == "envuser"
-        assert os.environ["H1_API_TOKEN"] == "envtoken"
+        assert os.environ.get("H1_USERNAME", "") == ""
+        assert os.environ.get("H1_API_TOKEN", "") == ""
 
-    def test_vault_h1_token_precedence_over_legacy_bare_line(
+    def test_isolated_rhodawk_home_never_reads_host_vault(
             self, vault_home, monkeypatch):
-        """Regression (v2.0.5 Issue #3): H1_TOKEN=user:token in the managed
-        vault (~/.rhodawk/.env) must take STRICT precedence over the legacy
-        /root/.secrets/h1_api fallback. A populated legacy file must never
-        inject H1_USERNAME/H1_API_TOKEN once the vault already resolved
-        H1_TOKEN — on a production VPS those are LIVE host credentials that
-        leaked into pytest assertion diffs before the fix."""
-        _write_vault(vault_home, 'H1_TOKEN="vaultuser:vault-token-123"\n')
+        """QA Stage-1 regression: with $RHODAWK_HOME explicitly set, the
+        credential loaders read ONLY $RHODAWK_HOME/.env (+ explicit env vars
+        / $RHODAWK_CREDENTIALS_FILE) — never ~/.rhodawk/.env under the real
+        home, and never any hardcoded host path."""
+        # A populated vault under the (isolated) HOME — the pre-fix code
+        # would pick it up as ~/.rhodawk/.env when RHODAWK_HOME pointed
+        # somewhere empty; a populated "host" legacy file must also stay
+        # invisible.
+        host_vault = vault_home / ".rhodawk"
+        host_vault.mkdir(parents=True)
+        (host_vault / ".env").write_text(
+            'H1_USERNAME="hostuser"\nH1_API_TOKEN="host-LEAK-token"\n')
         root_file = vault_home / "root-secrets" / "h1_api"
         root_file.parent.mkdir(parents=True)
-        root_file.write_text("hostuser:host-LEAK-token\n")
+        root_file.write_text("hostuser2:host-LEAK-token-2\n")
+
+        isolated_home = vault_home / "isolated-rh"
+        isolated_home.mkdir()
+        monkeypatch.setenv("RHODAWK_HOME", str(isolated_home))
+        monkeypatch.delenv("RHODAWK_ROOT_SECRETS_FILE", raising=False)
+
+        values, sources = credentials._resolve_all()
+
+        assert "hostuser" not in values.values()
+        assert "host-LEAK-token" not in values.values()
+        assert "host-LEAK-token-2" not in values.values()
+        assert values.get("H1_USERNAME", "") == ""
+        assert values.get("H1_API_TOKEN", "") == ""
+        assert sources == []
+
+        result = credentials.load_credentials()
+        assert result["auth_mode"] == "keyless_public"
+        assert result["vault_file"] == str(isolated_home / ".env")
+        assert result["sources"] == []
+
+    def test_vault_h1_token_precedence_over_stray_h1_file(
+            self, vault_home, monkeypatch):
+        """Regression (v2.0.5 Issue #3, updated for the QA Stage-1 fix):
+        H1_TOKEN=user:token in the managed vault ($RHODAWK_HOME/.env) must
+        take STRICT precedence — a stray H1-bearing file elsewhere on disk
+        is not even read (first-hit-wins per variable, and only candidate
+        files are ever opened)."""
+        _write_vault(vault_home, 'H1_TOKEN="vaultuser:vault-token-123"\n')
+        stray_file = vault_home / "root-secrets" / "h1_api"
+        stray_file.parent.mkdir(parents=True)
+        stray_file.write_text("hostuser:host-LEAK-token\n")
 
         values, sources = credentials._resolve_all()
 
@@ -312,27 +354,8 @@ class TestLoader:
         assert values.get("H1_API_TOKEN") == "vault-token-123"
         assert "hostuser" not in values.values()
         assert "host-LEAK-token" not in values.values()
-        # strict priority order: the vault file is read (and wins) first
-        assert sources == [str(credentials.vault_env_file()),
-                           str(root_file)]
-
-    def test_vault_h1_token_precedence_over_legacy_env_style(
-            self, vault_home, monkeypatch):
-        """Regression (v2.0.5 Issue #3): even an env-style legacy file with
-        explicit H1_USERNAME/H1_API_TOKEN entries must not displace the pair
-        derived from the vault's H1_TOKEN (earlier files win per variable)."""
-        _write_vault(vault_home, 'H1_TOKEN="vaultuser:vault-token-123"\n')
-        root_file = vault_home / "root-secrets" / "h1_api"
-        root_file.parent.mkdir(parents=True)
-        root_file.write_text('H1_USERNAME="hostuser"\n'
-                             'H1_API_TOKEN="host-LEAK-token"\n')
-
-        values, _sources = credentials._resolve_all()
-
-        assert values.get("H1_USERNAME") == "vaultuser"
-        assert values.get("H1_API_TOKEN") == "vault-token-123"
-        assert "hostuser" not in values.values()
-        assert "host-LEAK-token" not in values.values()
+        # only the managed vault is read — no host fallback tier exists
+        assert sources == [str(credentials.vault_env_file())]
 
     def test_loader_tightens_loose_vault_perms(self, vault_home):
         env_file = _write_vault(vault_home, 'H1_USERNAME="u"\nH1_API_TOKEN="t"\n')
@@ -502,16 +525,9 @@ class TestCLI:
     def test_subprocess_verify_end_to_end(self, vault_home):
         """`python3 rhodawk/tools/credentials.py --verify` contract.
 
-        Uses a non-H1 key so no live network call happens at all. The /root
-        probe is guarded: on Python 3.12+ Path.is_file() raises
-        PermissionError when a parent directory is unreadable."""
-        root_readable = False
-        try:
-            root_readable = Path("/root/.secrets/h1_api").is_file()
-        except OSError:
-            root_readable = False  # unreadable -> tier 3 skips it
-        if root_readable:
-            pytest.skip("/root/.secrets/h1_api is readable on this host")
+        Uses a non-H1 key so no live network call happens at all. No /root
+        probe is needed anymore: the legacy host fallback tier was removed
+        (QA Stage-1), so the subprocess can never read host secrets."""
         _write_vault(vault_home, 'GROQ_API_KEY="gsk_sub_test"\n')
         env = {k: v for k, v in os.environ.items()
                if k not in credentials.ALL_MANAGED_VARS + ["H1_TOKEN",
