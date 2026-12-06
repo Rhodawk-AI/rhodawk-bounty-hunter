@@ -158,6 +158,10 @@ def save_config(cfg: dict):
     fd = os.open(str(cfg_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(json.dumps(cfg, indent=2))
+        # QA Stage 2-4 (Fix 4): POSIX text files end with a newline — a bare
+        # `}` EOF made the config diff-versus-pretty-print tooling and shell
+        # consumers (cat/jq pipelines) treat the file as truncated.
+        f.write("\n")
     os.chmod(cfg_path, 0o600)
 
 

@@ -390,9 +390,16 @@ def vault_env_file() -> Path:
 
 
 def _stdin_isatty() -> bool:
-    """TTY probe (isolated so tests can force the interactive branch)."""
+    """TTY probe (isolated so tests can force the interactive branch).
+
+    QA Stage 2-4 (Fix 4A): BOTH ends must be a TTY. `./install.sh ... >
+    install.log` with a TTY stdin and a piped stdout used to pass the old
+    stdin-only check, launch the wizard, and hang forever on the first
+    prompt — the wizard's interactive I/O contract needs a real terminal on
+    both sides (sys.stdin.isatty() and sys.stdout.isatty())."""
     try:
-        return bool(sys.stdin and sys.stdin.isatty())
+        return bool(sys.stdin and sys.stdin.isatty()
+                    and sys.stdout and sys.stdout.isatty())
     except Exception:
         return False
 

@@ -13,6 +13,7 @@ regression cannot come back unnoticed on a bash 4+ developer machine.
 """
 
 import importlib
+import importlib.util
 import os
 import re
 import shutil
@@ -320,3 +321,107 @@ def test_install_sh_tightening_block_prunes_venv(tmp_path):
     assert stat.S_IMODE((rh / "notes.txt").stat().st_mode) == 0o600
     assert stat.S_IMODE(outside.stat().st_mode) == 0o644
     assert (rh / "linked.log").is_symlink()
+
+
+# ── QA Stage 2-4 Fix 4: non-TTY stdout wizard skip, rtw_home sandbox leak,
+#    config.json trailing newline ─────────────────────────────────────────────
+
+def _stage2_env(sandbox, rh, extra=None):
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(sandbox),
+        "RHODAWK_HOME": str(rh),
+        "RHODAWK_BIN_DIR": str(sandbox / "bin"),
+        "RHODAWK_SKIP_DEPS": "1",
+        "RHODAWK_SKIP_RTW": "0",
+    }
+    env.update(extra or {})
+    return env
+
+
+def test_install_wizard_skipped_when_stdout_not_tty(tmp_path):
+    """Fix 4A: the credential bootstrap wizard must launch only when BOTH
+    stdin AND stdout are TTYs. `./install.sh --agent standalone > log` with
+    a TTY stdin (stdout redirected) used to pass the stdin-only gate,
+    launch the wizard, and hang forever on 'H1_USERNAME [Enter=skip]:'."""
+    import pty
+    sandbox = tmp_path / "sandbox"
+    rh = tmp_path / "rh"
+    sandbox.mkdir()
+    rh.mkdir()
+    # A REAL TTY for stdin (pty slave), stdout = pipe (NOT a TTY). The
+    # master is closed immediately so any accidental prompt reads EOF
+    # instead of hanging the harness.
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.run(
+            [BASH, os.path.join(REPO, "install.sh"), "--agent", "standalone"],
+            cwd=REPO, env=_stage2_env(sandbox, rh),
+            stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=120)
+    finally:
+        os.close(master)
+        os.close(slave)
+    out = proc.stdout.decode("utf-8", "replace")
+    assert proc.returncode == 0, out[-800:]
+    assert "Credential bootstrap" not in out, \
+        "wizard banner must not print when stdout is not a TTY"
+    # the gate itself requires both ends: static guard against regression
+    src = open(os.path.join(REPO, "install.sh"), encoding="utf-8").read()
+    assert "[ -t 0 ] && [ -t 1 ]" in src
+
+
+def test_rtw_home_respects_overridden_home(tmp_path):
+    """Fix 4B: an RTW_HOME inherited from the host environment (e.g.
+    /root/Tools/reconftw from an earlier root install) must not leak into an
+    install whose HOME was overridden. Discovery falls back to
+    $HOME/Tools/reconftw, and the persist step writes
+    $RHODAWK_HOME/config.json (the path the runtime reads) with a trailing
+    newline, mode 0600."""
+    sandbox = tmp_path / "sandbox"
+    rh = tmp_path / "rh"
+    rtw = sandbox / "Tools" / "reconftw"
+    rtw.mkdir(parents=True)
+    script = rtw / "reconftw.sh"
+    script.write_text("#!/bin/bash\nexit 0\n")
+    script.chmod(0o755)
+    proc = subprocess.run(
+        [BASH, os.path.join(REPO, "install.sh"), "--agent", "standalone"],
+        cwd=REPO, timeout=120,
+        env=_stage2_env(sandbox, rh,
+                        {"RTW_HOME": "/root/Tools/reconftw"}),
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT)
+    out = proc.stdout.decode("utf-8", "replace")
+    assert proc.returncode == 0, out[-800:]
+    assert f"reconFTW already present at {rtw}" in out, \
+        "discovery must fall back to $HOME/Tools/reconftw, not the leaked host path"
+    assert "points outside the overridden HOME" in out
+
+    cfg_path = rh / "config.json"
+    assert cfg_path.is_file(), \
+        "rtw_home must persist to $RHODAWK_HOME/config.json, not ~/.rhodawk"
+    import json as _json
+    data = _json.loads(cfg_path.read_text())
+    assert data["rtw_home"] == str(rtw), \
+        f"host rtw_home leaked into the sandbox config: {data}"
+    raw = cfg_path.read_bytes()
+    assert raw.endswith(b"\n"), "config.json must end with a trailing newline"
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+
+
+def test_engine_save_config_trailing_newline_and_mode(tmp_path, monkeypatch):
+    """Fix 4: engine.save_config (the `rhodawk setup` writer) ends config.json
+    with a trailing newline and keeps mode 0600."""
+    spec = importlib.util.spec_from_file_location(
+        "engine_stage2", os.path.join(REPO, "rhodawk", "engine.py"))
+    engine = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(engine)
+    cfg_path = tmp_path / "cfg" / "config.json"
+    monkeypatch.setenv("RHODAWK_CONFIG_FILE", str(cfg_path))
+    engine.save_config({"provider": "ollama", "rtw_home": "/tmp/x"})
+    raw = cfg_path.read_bytes()
+    assert raw.endswith(b"\n"), "config.json must end with a trailing newline"
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+    import json as _json
+    assert _json.loads(raw)["provider"] == "ollama"
