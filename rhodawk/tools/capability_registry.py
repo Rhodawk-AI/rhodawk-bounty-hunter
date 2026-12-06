@@ -46,6 +46,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -277,21 +278,42 @@ def which_tool(tool: str) -> Optional[str]:
     return shutil.which(tool)
 
 
+def _looks_like_version(line: str) -> bool:
+    """QA Stage 2-4 (Fix 5): a clean version line carries a digit (v3.0.0,
+    2.3.3, 'nuclei v3.3.7', 'Version: 1.2.3'). Error text ('jq: Unknown
+    option -version'), Go flag errors ("flag provided but not defined"),
+    usage screens and ASCII banners are rejected so they never surface as
+    a tool's version."""
+    return bool(line) and len(line) <= 120 and re.search(r"\d", line) is not None
+
+
 def probe_version(tool: str, path: str) -> Optional[str]:
     """Best-effort version probe (`tool -version` / `--version` / `-V`).
 
-    Returns the first non-empty output line, or None when the binary does not
+    Returns the first clean version line, or None when the binary does not
     answer any conventional flag within the timeout. Never raises.
-    """
+
+    QA Stage 2-4 (Fix 5): the old probe returned the first output line
+    REGARDLESS of the tool's exit code, so tools that do not support
+    `-version` surfaced their error text or usage banner as the "version"
+    (live repro: 'jq: Unknown option -version', 'anew: flag provided but
+    not defined: -version', 'puredns: Usage:', "jsluice: unknown shorthand
+    flag: 'v' in -version"). The probe now (a) requires exit code 0 and
+    (b) accepts only a clean version-shaped line — callers fall back to a
+    plain 'installed' display instead of error noise."""
     for flag in ("-version", "--version", "-V"):
         try:
             proc = subprocess.run(
                 [path, flag], capture_output=True, text=True, timeout=15,
                 shell=False,
             )
-            out = (proc.stdout or "").strip() or (proc.stderr or "").strip()
-            if out:
-                return out.splitlines()[0].strip()
+            if proc.returncode != 0:
+                continue
+            out = (proc.stdout or "").strip()
+            for line in out.splitlines() or []:
+                line = line.strip()
+                if _looks_like_version(line):
+                    return line
         except (OSError, subprocess.SubprocessError):
             continue
     return None
@@ -651,8 +673,12 @@ def install_capability(cap_id: str) -> int:
     for tool in spec.required_tools + spec.optional_tools:
         if which_tool(tool):
             st = tool_status(tool)
+            # Fix 5 (QA Stage 2-4): a tool that does not answer -version
+            # cleanly shows a plain 'installed' instead of error text or
+            # a usage banner surfaced as the "version".
             print(f"[+] {tool} already on PATH ({st['path']})"
-                  + (f" — {st['version']}" if st["version"] else ""))
+                  + (f" — {st['version']}" if st["version"]
+                     else " — installed"))
             continue
         if tool not in RTW_TOOL_MODULES and tool not in RTW_TOOL_PINS:
             # Rhodawk-native inventory (jq, anew, ffuf, httpx, ...) — install_tools.sh
