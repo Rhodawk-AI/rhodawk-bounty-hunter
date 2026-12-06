@@ -242,6 +242,12 @@ def test_capabilities_state_files_written_0600(tmp_path, monkeypatch):
         assert mode == 0o600, f"{name} written with mode {oct(mode)}, want 0600"
     assert stat.S_IMODE(os.stat(caps_dir).st_mode) == 0o700
 
+    # a pre-existing looser file is tightened on rewrite too
+    os.chmod(caps_dir / "capabilities.json", 0o644)
+    capability_registry.rebuild(write=True)
+    assert stat.S_IMODE(
+        os.stat(caps_dir / "capabilities.json").st_mode) == 0o600
+
 
 def test_rtwdeps_refresh_preserves_chromium_path(tmp_path, monkeypatch):
     """Fix 1 (QA Stage 2-4, S3): install_tools.sh --browser records
@@ -286,8 +292,86 @@ def test_rtwdeps_refresh_preserves_chromium_path(tmp_path, monkeypatch):
     assert "chromium_path" not in data  # unreadable prior content: rebuilt
     assert stat.S_IMODE(os.stat(caps_path).st_mode) == 0o600
 
-    # a pre-existing looser file is tightened on rewrite too
-    os.chmod(caps_dir / "capabilities.json", 0o644)
-    capability_registry.rebuild(write=True)
-    assert stat.S_IMODE(
-        os.stat(caps_dir / "capabilities.json").st_mode) == 0o600
+
+# ── Fix 3: env-only capability gaps point at rhodawk setup, not installers ────
+
+def test_missing_reason_differentiates_tools_from_env():
+    """Fix 3 (QA Stage 2-4): --install-capability / --rtw-deps cannot set an
+    env key — an env-only gap must direct to exports / `rhodawk setup`."""
+    sys.path.insert(0, str(REPO / "rhodawk" / "tools"))
+    try:
+        import capability_registry  # noqa: PLC0415
+    finally:
+        sys.path.pop(0)
+    # env-only (the exact QA symptom: CAP_ASN_ENUM with all binaries present)
+    reason = capability_registry._missing_reason([], ["PDCP_API_KEY"])
+    assert "missing env keys: PDCP_API_KEY" in reason
+    assert "export PDCP_API_KEY=..." in reason
+    assert "rhodawk setup" in reason
+    assert "--install-capability" not in reason
+    assert "--rtw-deps" not in reason
+    # binaries-only keeps the installer hint
+    reason = capability_registry._missing_reason(["dnsx"], [])
+    assert "missing binaries: dnsx" in reason
+    assert "--install-capability" in reason
+    # both missing: both halves of the remediation
+    reason = capability_registry._missing_reason(["dnsx"], ["PDCP_API_KEY"])
+    assert "--install-capability" in reason
+    assert "export PDCP_API_KEY=..." in reason
+    assert "rhodawk setup" in reason
+
+
+def test_doctor_capabilities_row_env_only_hint(keyless_doctor_env, capsys):
+    """Fix 3: with every backing binary installed and only PDCP_API_KEY /
+    CHAOS_API_KEY missing, the doctor capabilities row directs to
+    `rhodawk setup` / exports — never to --rtw-deps."""
+    engine = keyless_doctor_env
+    # An executable (present) reconFTW checkout — the QA scenario had the
+    # checkout and all backing binaries installed, only env keys missing.
+    # (A missing checkout makes every capability early-return on
+    # reconftw.sh, so no env evaluation happens at all.)
+    rtw = Path(os.environ["RTW_HOME"])
+    rtw.mkdir(parents=True, exist_ok=True)
+    script = rtw / "reconftw.sh"
+    script.write_text("#!/bin/bash\nexit 0\n")
+    script.chmod(0o755)
+    with pytest.raises(SystemExit) as exc:
+        engine.cmd_doctor(argparse.Namespace(strict=False, quiet=False,
+                                             probe_llm=False))
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    row = next(line for line in out.splitlines()
+               if "reconFTW capabilities" in line and "ready" in line)
+    fix = next(line for line in out.splitlines()
+               if "fix:" in line and "rhodawk setup" in line)
+    assert "backing binaries" in row
+    assert "--rtw-deps" not in out.replace(
+        "install_tools.sh --browser", ""), \
+        "env-only gap must not suggest --rtw-deps"
+    assert "export PDCP_API_KEY=..." in fix
+
+
+def test_doctor_capabilities_row_tools_missing_hint(tmp_path, monkeypatch,
+                                                    capsys):
+    """When backing binaries ARE missing, the row keeps the --rtw-deps hint."""
+    engine = _import_engine()
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("RHODAWK_HOME", str(tmp_path / "rhodawk-home"))
+    monkeypatch.setenv("RTW_HOME", str(tmp_path / "no-such-rtw"))
+    monkeypatch.setenv("RHODAWK_CONFIG_FILE", str(tmp_path / "no-config.json"))
+    monkeypatch.setenv("RHODAWK_CAPABILITIES_FILE",
+                       str(tmp_path / "rhodawk-home" / "capabilities.json"))
+    for var in ("BRAIN_PROVIDER", "PDCP_API_KEY", "CHAOS_API_KEY",
+                "H1_API_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.setattr(engine, "_doctor_mcp_check",
+                        lambda: ("PASS", "cli.py imports cleanly", ""))
+    with pytest.raises(SystemExit) as exc:
+        engine.cmd_doctor(argparse.Namespace(strict=False, quiet=False,
+                                             probe_llm=False))
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "install_tools.sh --rtw-deps" in out

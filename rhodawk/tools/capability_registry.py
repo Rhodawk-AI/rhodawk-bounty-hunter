@@ -442,12 +442,26 @@ def evaluate_capability(cap_id: str, rtw: Optional[dict] = None) -> dict:
 
 
 def _missing_reason(missing_tools: List[str], missing_env: List[str]) -> str:
+    """Actionable reason string, differentiated by WHAT is missing
+    (QA Stage 2-4 Fix 3): neither --install-capability nor --rtw-deps can
+    set an env key, so an env-only gap must point at
+    `export KEY=...` / `rhodawk setup` — never at a binary installer."""
     parts = []
     if missing_tools:
         parts.append("missing binaries: " + ", ".join(missing_tools))
     if missing_env:
         parts.append("missing env keys: " + ", ".join(missing_env))
-    return "; ".join(parts) + " — run: capability_registry.py --install-capability <id>"
+    env_hint = ", ".join(f"export {k}=..." for k in missing_env)
+    if missing_tools and not missing_env:
+        return "; ".join(parts) + " — run: capability_registry.py --install-capability <id>"
+    if missing_env and not missing_tools:
+        return ("; ".join(parts)
+                + f" — run: {env_hint} (or: rhodawk setup)")
+    if missing_tools and missing_env:
+        return ("; ".join(parts)
+                + " — binaries: capability_registry.py --install-capability <id>"
+                + f"; env: {env_hint} (or: rhodawk setup)")
+    return "; ".join(parts)
 
 
 def evaluate_all() -> dict:
@@ -592,12 +606,30 @@ def print_summary(state: Optional[dict] = None) -> None:
 
     install.sh used to dump the raw state dict (or the full banner table)
     into the install log after the Done! message; this replaces that with a
-    single actionable line that still points at the gap-fill installer."""
+    single actionable line. The hint differentiates binaries from env keys
+    (QA Stage 2-4 Fix 3): when every backing binary is installed and only
+    env keys are missing, point at `rhodawk setup` / exports instead of the
+    binary installer that cannot set them."""
     if state is None:
         state = load_state()
     total = len(CAPABILITIES)
     ready = sum(1 for st in state.values()
                 if st in (STATE_NATIVE, STATE_RTW_AVAILABLE))
+    try:
+        evaluations = evaluate_all()
+        missing_tools = sorted({t for ev in evaluations.values()
+                                for t in ev.get("missing_tools", [])
+                                if t != "reconftw.sh"})
+        missing_env = sorted({k for ev in evaluations.values()
+                              for k in ev.get("missing_env", [])})
+    except Exception:  # noqa: BLE001 — hint only, never breaks install output
+        missing_tools, missing_env = [], []
+    if missing_env and not missing_tools:
+        keys = ", ".join(f"export {k}=..." for k in missing_env)
+        print(f"[i] reconFTW gap-fill capabilities: {ready}/{total} ready "
+              f"(backing binaries installed — set the missing env keys: {keys}, "
+              "or run 'rhodawk setup')")
+        return
     print(f"[i] reconFTW gap-fill capabilities: {ready}/{total} ready "
           f"(run 'bash install_tools.sh --rtw-deps' to install missing backing binaries)")
 

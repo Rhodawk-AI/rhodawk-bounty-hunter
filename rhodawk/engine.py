@@ -2112,12 +2112,14 @@ def cmd_doctor(args):
             from tools.capability_registry import (  # noqa: PLC0415
                 CAPABILITIES as _RTW_CAPS, load_state as _rtw_load_state,
                 STATE_NATIVE as _RTW_S_NATIVE,
-                STATE_RTW_AVAILABLE as _RTW_S_RTW_OK)
+                STATE_RTW_AVAILABLE as _RTW_S_RTW_OK,
+                evaluate_all as _rtw_eval_all)
         except ImportError:  # flat / script execution layout
             from capability_registry import (  # noqa: PLC0415
                 CAPABILITIES as _RTW_CAPS, load_state as _rtw_load_state,
                 STATE_NATIVE as _RTW_S_NATIVE,
-                STATE_RTW_AVAILABLE as _RTW_S_RTW_OK)
+                STATE_RTW_AVAILABLE as _RTW_S_RTW_OK,
+                evaluate_all as _rtw_eval_all)
         _rtw_state = _rtw_load_state() or {}
         _rtw_ready = sum(1 for _st in _rtw_state.values()
                          if _st in (_RTW_S_NATIVE, _RTW_S_RTW_OK))
@@ -2128,10 +2130,33 @@ def cmd_doctor(args):
         else:
             # QA Stage-1 (Bug 3): optional --rtw-deps backing binaries are a
             # SKIP, not a WARN — keyless installs must pass --strict.
-            record("SKIP", "reconFTW capabilities",
-                   f"{_rtw_ready}/{_rtw_total} ready — delegated phases "
-                   "silently skip (RTW_MISSING_DEPS)",
-                   "bash install_tools.sh --rtw-deps   # repo checkout — install delegated-capability backing binaries")
+            # QA Stage 2-4 (Fix 3): differentiate the remediation hint —
+            # --rtw-deps cannot set an env key, so an env-only gap points at
+            # `rhodawk setup` / exports instead of the binary installer.
+            _rtw_missing_tools: set = set()
+            _rtw_missing_env: set = set()
+            try:
+                for _ev in _rtw_eval_all().values():
+                    _rtw_missing_tools.update(
+                        _t for _t in _ev.get("missing_tools", [])
+                        if _t != "reconftw.sh")
+                    _rtw_missing_env.update(_ev.get("missing_env", []))
+            except Exception:  # noqa: BLE001 — hint only
+                pass
+            if _rtw_missing_env and not _rtw_missing_tools:
+                _env_hint = ", ".join(f"export {_k}=..."
+                                      for _k in sorted(_rtw_missing_env))
+                record("SKIP", "reconFTW capabilities",
+                       f"{_rtw_ready}/{_rtw_total} ready — backing binaries "
+                       "installed, delegated phases skip on missing env keys "
+                       "(RTW_MISSING_DEPS)",
+                       "rhodawk setup   # set the missing env keys: "
+                       f"{_env_hint}")
+            else:
+                record("SKIP", "reconFTW capabilities",
+                       f"{_rtw_ready}/{_rtw_total} ready — delegated phases "
+                       "silently skip (RTW_MISSING_DEPS)",
+                       "bash install_tools.sh --rtw-deps   # repo checkout — install delegated-capability backing binaries")
     except Exception as _rtw_exc:  # noqa: BLE001 — diagnostic only, never fails doctor
         record("WARN", "reconFTW capabilities",
                f"readiness unknown: {_rtw_exc}",
