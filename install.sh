@@ -448,7 +448,14 @@ install_claude() {
         # the whole install with exit 1. Non-interactive runs (--non-interactive
         # or stdin not a TTY) skip the prompt cleanly; even on a TTY the read is
         # guarded so Ctrl+D degrades to "no" instead of killing the installer.
-        if [ "$NONINTERACTIVE" = "1" ] || [ ! -t 0 ]; then
+        # QA Batches 1-5 (Issue 2): stdin is not the only interactive channel —
+        # `read -p` writes the prompt to STDERR, so an SSH session with stdin
+        # on a PTY but stdout/stderr redirected to files (./install.sh
+        # --agent claude >out.log 2>err.log) printed the prompt into err.log
+        # and hung FOREVER waiting on the never-answered TTY. Skip the prompt
+        # whenever stdout is redirected too (same contract as the credential
+        # wizard gate below: [ -t 0 ] && [ -t 1 ]).
+        if [ "$NONINTERACTIVE" = "1" ] || [ ! -t 0 ] || [ ! -t 1 ]; then
             SETUP_BURP="no"
         else
             local setup_burp_answer=""

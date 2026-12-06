@@ -179,7 +179,31 @@ COMMAND_ALIASES = {
     "report": {"report", "rep"},
     "chain": {"chain", "c"},
     "doctor": {"doctor"},
+    "telemetry": {"telemetry", "telem"},
+    "scope-compile": {"scope-compile", "sc"},
+    "mcp": {"mcp"},
+    "proxy": {"proxy"},
 }
+
+
+# QA Batches 1-5 (Issue 1): the single alias -> canonical map. argparse
+# records whatever the user TYPED in args.command ("init", "p", "r", ...),
+# and the hand-maintained dispatch/quiet tables had drifted — 10 of the 14
+# registered aliases silently printed top-level --help and exited 0 without
+# executing anything. Canonicalize args.command through THIS map immediately
+# after parse_args() so every consumer (quiet_cmds, banner suppression,
+# dispatch) sees the canonical name and future aliases can never drift again.
+_ALIAS_TO_CANONICAL = {alias: canon
+                       for canon, aliases in COMMAND_ALIASES.items()
+                       for alias in aliases}
+
+
+def canonical_command(name):
+    """Normalize a registered CLI alias to its canonical command name.
+
+    Unknown names pass through unchanged (e.g. None / a not-yet-registered
+    token), so callers stay safe during parser construction."""
+    return _ALIAS_TO_CANONICAL.get(name, name)
 
 
 # ── Provider registry (v2.1.2 — single source of truth for `setup`) ───────────
@@ -1141,8 +1165,10 @@ def _build_ephemeral_scope_manifest(allow_patterns, exclude_patterns,
         checker = ScopeChecker.from_manifest(manifest)
         if base_manifest_path is None and target:
             if not checker.is_in_scope(target):
-                return None, (f"target '{target}' is outside the --scope-domain "
-                              f"patterns {sorted(manifest.allow_patterns)}")
+                block = (f"target '{target}' is outside the --scope-domain "
+                         f"patterns {sorted(manifest.allow_patterns)}")
+                hint = _apex_wildcard_hint(target, manifest.allow_patterns)
+                return None, block + (f" {hint}" if hint else "")
         return manifest, ""
     except Exception as exc:  # noqa: BLE001 — any unusable authority blocks
         return None, f"invalid scope authority: {exc}"
@@ -1177,6 +1203,26 @@ def _metadata_target_block_reason(target: str) -> str:
             sys.path.insert(0, str(tools_dir))
         from scope_checker import metadata_target_block_reason
     return metadata_target_block_reason(target)
+
+
+def _apex_wildcard_hint(target: str, allow_patterns) -> str:
+    """QA Batches 1-5 (Issue 3): actionable hint appended to a SCOPE BLOCK
+    message when the apex domain is blocked while `*.apex` IS authorized
+    (e.g. `recon example.com --scope-domain '*.example.com'` — README used to
+    show exactly that fail-closed combination). Thin wrapper over the shared
+    scope_checker helper so the engine block messages and any future caller
+    render the same text. Best-effort: never alters the block itself."""
+    try:
+        from rhodawk.tools.scope_checker import apex_wildcard_hint
+    except ImportError:  # flat / script execution layout
+        tools_dir = Path(__file__).resolve().parent / "tools"
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        from scope_checker import apex_wildcard_hint
+    try:
+        return apex_wildcard_hint(target, allow_patterns)
+    except Exception:  # noqa: BLE001 — a hint must never break a block
+        return ""
 
 
 def _metadata_target_preflight(args, target: str) -> None:
@@ -1215,11 +1261,15 @@ def _manifest_membership_block(manifest_path: str, target: str) -> str:
         checker = ScopeChecker.from_manifest(str(manifest_path))
         if checker.is_in_scope(target):
             return ""
+        allow = list(getattr(getattr(checker, "manifest", None),
+                             "allow_patterns", None) or [])
+        block = (f"target '{target}' is outside the compiled scope manifest "
+                 f"{manifest_path}")
+        hint = _apex_wildcard_hint(target, allow)
+        return block + (f" {hint}" if hint else "")
     except Exception as exc:  # noqa: BLE001 — any unusable authority blocks
         return (f"resolved scope manifest is unusable: {exc} "
                 f"({manifest_path})")
-    return (f"target '{target}' is outside the compiled scope manifest "
-            f"{manifest_path}")
 
 
 def _audit_scope_block(target: str, reason: str,
@@ -2464,9 +2514,27 @@ def cmd_scope_compile(args):
 
     try:
         if not (getattr(args, "handle", "") or "").strip():
-            err("no program handle given — pass a platform handle/URL, or "
-                "use pattern mode: rhodawk scope-compile --domain "
-                "\"lab.local,*.lab.local\" [--exclude ...] [--handle private]")
+            # QA Batches 1-5 (Issue 4): --h1scope-csv/--huntdeck-db/--bbscope-
+            # cache are reconciliation-only (they intersect a third-party
+            # export into an ALREADY-primary scope). A bare reconciliation
+            # flag used to exit 2 with a generic "no program handle" line
+            # that never mentioned the flags — name the requirement
+            # explicitly so the fix is obvious from the error alone.
+            reconcile_flags = [f for f in ("--h1scope-csv", "--huntdeck-db",
+                                           "--bbscope-cache")
+                               if getattr(args, f.lstrip("-").replace("-", "_"),
+                                          None)]
+            if reconcile_flags:
+                err(f"{', '.join(reconcile_flags)} reconcile an EXISTING "
+                    "primary scope — they cannot compile one on their own. "
+                    "Pass a primary scope first: a positional <handle> "
+                    "(platform program) or --domain 'host,*.host' "
+                    "(pattern mode), then re-run with the reconciliation "
+                    "flag(s).")
+            else:
+                err("no program handle given — pass a platform handle/URL, or "
+                    "use pattern mode: rhodawk scope-compile --domain "
+                    "\"lab.local,*.lab.local\" [--exclude ...] [--handle private]")
             sys.exit(2)
         handle = scope_compiler.normalize_handle(args.handle)
     except ValueError as exc:
@@ -2533,7 +2601,22 @@ def _import_proxy_module(submodule: str):
     try:
         return importlib.import_module(f"rhodawk.proxy.{submodule}")
     except ImportError:
+        pass
+    try:
         return importlib.import_module(f"proxy.{submodule}")
+    except ImportError:
+        pass
+    # QA Batches 1-5: bare-checkout SCRIPT mode (python3 rhodawk/engine.py
+    # --sandbox / proxy ...) resolves the proxy package but every
+    # submodule's flat fallback (`from config import ...`) needs the proxy/
+    # directory ITSELF on sys.path — without it the import died with
+    # "No module named 'config'" and --sandbox / proxy up were unusable
+    # from a git clone. Add the dir and import the submodule top-level;
+    # its own flat imports (config/audit/policy/...) then all resolve.
+    proxy_dir = str(HERE / "proxy")
+    if proxy_dir not in sys.path:
+        sys.path.insert(0, proxy_dir)
+    return importlib.import_module(submodule)
 
 
 def _proxy_manifest_or_exit(scope_value: str):
@@ -3159,17 +3242,74 @@ def _version_string(prog: str) -> str:
     try:
         from rhodawk import __version__  # noqa: PLC0415
     except Exception:
+        __version__ = ""
         try:
             from importlib.metadata import version as _dist_version  # noqa: PLC0415
             __version__ = _dist_version("rhodawk-bounty-hunter")
         except Exception:
+            pass
+        if not __version__:
+            # QA Batches 1-5: bare-checkout SCRIPT mode (python3
+            # rhodawk/engine.py --version) has the package dir — not the
+            # repo root — as sys.path[0], so `import rhodawk` fails AND the
+            # distribution is unregistered; the version still sits in the
+            # __init__.py beside this file. Read it before reporting
+            # "unknown" so `rhodawk --version` never lies about itself.
+            try:
+                _m = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']',
+                               (HERE / "__init__.py").read_text(
+                                   encoding="utf-8"), re.MULTILINE)
+                if _m:
+                    __version__ = _m.group(1)
+            except Exception:
+                pass
+        if not __version__:
             __version__ = "unknown"
     return f"{prog} {__version__}"
 
 
-def main():
-    ensure_home_migrated()
-    argv = _normalize_cli_argv(sys.argv[1:])
+# ── Dispatch tables (QA Batches 1-5, Issue 1) ────────────────────────────────
+# Canonical-name-only, keyed to COMMAND_ALIASES: args.command is normalized
+# through canonical_command() immediately after parse_args, so aliases never
+# need entries here and can never drift from the dispatch map again. The
+# regression tests introspect BOTH tables against the live argparse parser.
+DISPATCH = {
+    "setup":         cmd_setup,
+    "login":         cmd_login,
+    "providers":     cmd_providers,
+    "models":        cmd_models,
+    "recon":         cmd_recon,
+    "hunt":          cmd_hunt,
+    "validate":      cmd_validate,
+    "triage":        cmd_triage,
+    "report":        cmd_report,
+    "chain":         cmd_chain,
+    "chat":          cmd_chat,
+    "status":        cmd_status,
+    "telemetry":     cmd_telemetry,
+    "doctor":        cmd_doctor,
+    "mcp":           cmd_mcp,
+    "scope-compile": cmd_scope_compile,
+    "proxy":         cmd_proxy,
+}
+
+# v2.3.2 (fix 16): `telemetry --json` printed the ASCII banner before the
+# JSON object, breaking `| jq`. These commands (canonical names) skip the
+# banner, and any invocation that declares structured output (--json anywhere
+# in argv) suppresses it too so machine piping always parses.
+_QUIET_COMMANDS = frozenset({
+    "status", "providers", "models", "mcp", "login", "doctor",
+    "scope-compile", "proxy", "telemetry", None,
+})
+
+
+def build_arg_parser():
+    """Build the full rhodawk argparse parser.
+
+    QA Batches 1-5 (Issue 1): module-level so the regression tests can
+    introspect the ACTUAL registered subcommands/aliases (via
+    _SubParsersAction.choices) and assert every one resolves to a dispatch
+    handler — the hand-maintained alias tables had drifted apart silently."""
     parser = argparse.ArgumentParser(
         prog="rhodawk",
         description="Standalone RhodawkAI Bounty Hunter Engine — works without Claude Code",
@@ -3598,7 +3738,22 @@ def main():
                             help="Live mode: audit_chain.jsonl path shared "
                                  "with the running PEP")
 
+    return parser
+
+
+def main():
+    ensure_home_migrated()
+    argv = _normalize_cli_argv(sys.argv[1:])
+    parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    # QA Batches 1-5 (Issue 1): canonicalize the alias IMMEDIATELY after
+    # parse_args — argparse records whatever the user typed ("init", "p",
+    # "r", ...) while the dispatch/quiet/banner tables are keyed on canonical
+    # names. Normalizing here (single source of truth: COMMAND_ALIASES) means
+    # every downstream consumer sees the same name and a new argparse alias
+    # can never again silently fall through to the help-and-exit-0 branch.
+    args.command = canonical_command(args.command)
 
     # Apply provider/model override — the global flags and the recon/hunt
     # subcommand-level duplicates (Step 1A) forward identically.
@@ -3648,49 +3803,22 @@ def main():
         if not os.environ.get(env_var) and cfg.get(env_var):
             os.environ[env_var] = cfg[env_var]
 
-    # v2.3.2 (fix 16): `telemetry --json` printed the ASCII banner before
-    # the JSON object, breaking `| jq`. telemetry/telem join the quiet set,
-    # AND any invocation that declares structured output (--json anywhere
-    # in argv) suppresses the banner so machine piping always parses.
-    quiet_cmds = {"status", "providers", "models", "mcp", "login", "auth",
-                  "doctor", "scope-compile", "sc", "proxy", "telemetry",
-                  "telem", None}
+    # v2.3.2 (fix 16): quiet set — args.command is canonical by now, so the
+    # alias entries ("auth"/"sc"/"telem") the old table carried are gone.
+    quiet_cmds = set(_QUIET_COMMANDS)
     # v2.1.2: flag-driven non-interactive setup prints a single clean
     # confirmation line — no banner. Interactive `rhodawk setup` (no flags)
     # keeps the banner, exactly as before.
-    if (args.command in {"setup", "init"}
+    if (args.command == "setup"
             and (getattr(args, "setup_provider", None)
                  or getattr(args, "setup_model", None)
                  or getattr(args, "provider", None)
                  or getattr(args, "model", None))):
-        quiet_cmds = quiet_cmds | {args.command}
+        quiet_cmds |= {"setup"}
     if (not getattr(args, "no_banner", False)
             and args.command not in quiet_cmds
             and "--json" not in sys.argv):
         _print_banner()
-
-    dispatch = {
-        "setup":     cmd_setup,
-        "login":     cmd_login,
-        "auth":      cmd_login,
-        "providers": cmd_providers,
-        "models":    cmd_models,
-        "recon":     cmd_recon,
-        "hunt":      cmd_hunt,
-        "validate":  cmd_validate,
-        "triage":    cmd_triage,
-        "report":    cmd_report,
-        "chain":     cmd_chain,
-        "chat":      cmd_chat,
-        "status":    cmd_status,
-        "telemetry": cmd_telemetry,
-        "telem":     cmd_telemetry,
-        "doctor":    cmd_doctor,
-        "mcp":       cmd_mcp,
-        "scope-compile": cmd_scope_compile,
-        "sc":        cmd_scope_compile,
-        "proxy":     cmd_proxy,
-    }
 
     if not args.command:
         parser.print_help()
@@ -3698,11 +3826,17 @@ def main():
         _print_quick_help()
         return
 
-    fn = dispatch.get(args.command)
-    if fn:
-        fn(args)
-    else:
-        parser.print_help()
+    fn = DISPATCH.get(args.command)
+    if fn is None:
+        # QA Batches 1-5 (Issue 1): an argparse-accepted subcommand with no
+        # handler must NEVER silently print help and exit 0 (the alias drift
+        # made `rhodawk p` / `rhodawk r <target>` no-ops). Fail loudly so a
+        # future registration/dispatch drift is impossible to miss.
+        err(f"internal dispatch error: '{args.command}' is registered with "
+            "argparse but has no dispatch handler — this is a rhodawk bug, "
+            "please report it")
+        raise SystemExit(2)
+    fn(args)
 
 
 if __name__ == "__main__":
