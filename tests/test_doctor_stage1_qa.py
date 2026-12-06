@@ -242,6 +242,50 @@ def test_capabilities_state_files_written_0600(tmp_path, monkeypatch):
         assert mode == 0o600, f"{name} written with mode {oct(mode)}, want 0600"
     assert stat.S_IMODE(os.stat(caps_dir).st_mode) == 0o700
 
+
+def test_rtwdeps_refresh_preserves_chromium_path(tmp_path, monkeypatch):
+    """Fix 1 (QA Stage 2-4, S3): install_tools.sh --browser records
+    chromium_path in capabilities.json; a later `install_tools.sh
+    --rtw-deps` run (capability_registry rebuild) must NOT wipe it. The
+    rebuild is read-modify-write: foreign keys survive, capability IDs are
+    re-evaluated, and the file stays 0600."""
+    import json  # noqa: PLC0415
+    sys.path.insert(0, str(REPO / "rhodawk" / "tools"))
+    try:
+        import capability_registry  # noqa: PLC0415
+    finally:
+        sys.path.pop(0)
+    caps_dir = tmp_path / "rh-home"
+    caps_path = caps_dir / "capabilities.json"
+    monkeypatch.setenv("RHODAWK_CAPABILITIES_FILE", str(caps_path))
+    monkeypatch.setenv("RTW_HOME", str(tmp_path / "no-such-rtw"))
+
+    # Step 1 — install_tools.sh --browser writes chromium_path (its own
+    # read-modify-write; here simulated directly with the same shape).
+    caps_dir.mkdir(parents=True)
+    caps_path.write_text(json.dumps({"chromium_path": "/opt/rhodawk/chromium"}),
+                         encoding="utf-8")
+
+    # Step 2 — install_tools.sh --rtw-deps triggers a capability rebuild.
+    mapping = capability_registry.rebuild(write=True)
+
+    # foreign key preserved + capability IDs re-evaluated
+    data = json.loads(caps_path.read_text(encoding="utf-8"))
+    assert data.get("chromium_path") == "/opt/rhodawk/chromium", \
+        f"--rtw-deps refresh clobbered chromium_path: {data}"
+    assert mapping, "rebuild must still return the CAP_* mapping"
+    for cap_id in mapping:
+        assert data.get(cap_id) == mapping[cap_id]
+    # mode stays 0600 through the refresh
+    assert stat.S_IMODE(os.stat(caps_path).st_mode) == 0o600
+
+    # Step 3 — a corrupt prior file degrades gracefully (rebuilt, still 0600)
+    caps_path.write_text("not json at all", encoding="utf-8")
+    capability_registry.rebuild(write=True)
+    data = json.loads(caps_path.read_text(encoding="utf-8"))
+    assert "chromium_path" not in data  # unreadable prior content: rebuilt
+    assert stat.S_IMODE(os.stat(caps_path).st_mode) == 0o600
+
     # a pre-existing looser file is tightened on rewrite too
     os.chmod(caps_dir / "capabilities.json", 0o644)
     capability_registry.rebuild(write=True)
