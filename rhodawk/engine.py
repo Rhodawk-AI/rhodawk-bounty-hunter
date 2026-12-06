@@ -491,7 +491,10 @@ def _cmd_setup_noninteractive(requested_provider, requested_model) -> None:
         _warn_ollama_reachability(requested_model)
     ok("Setup complete: provider=" + provider
        + (f" model={requested_model}" if requested_model else "")
-       + f" config={CONFIG}")
+       # B2-03: display the DYNAMIC config path — a bare CONFIG constant lied
+       # whenever RHODAWK_CONFIG_FILE was set (the write went to the override,
+       # the confirmation line pointed at ~/.rhodawk/config.json).
+       + f" config={_config_file_path()}")
 
 
 def _warn_ollama_reachability(model) -> None:
@@ -520,6 +523,22 @@ def _warn_ollama_reachability(model) -> None:
               f"'{model}' is not pulled — the first LLM call will fail.",
               file=sys.stderr)
         print(f"{YELLOW}    Fix: ollama pull {model}", file=sys.stderr)
+
+
+def _wizard_input(prompt: str, default: str | None = "") -> str:
+    """QA Batch 2 (B2-01): input() for the interactive setup wizard that can
+    never crash the CLI. EOF (piped/closed stdin, `rhodawk setup < /dev/null`)
+    and Ctrl-C degrade to `default`; default=None reports a clean actionable
+    error and exits 2 (mirrors cmd_login's non-TTY guard) — never an
+    unhandled EOFError traceback."""
+    try:
+        return input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        if default is None:
+            err("setup input cancelled (EOF / Ctrl-C) — run: "
+                "rhodawk setup --provider <p> --model <m>  (zero-prompt form)")
+            sys.exit(2)
+        return default
 
 
 def cmd_setup(args):
@@ -602,7 +621,9 @@ def cmd_setup(args):
         "9":  ("litellm",     "LiteLLM     (100+ providers)    — uses per-provider keys or LITELLM_API_KEY"),
         "10": ("requesty",    "Requesty    (multi-model)       — needs REQUESTY_API_KEY"),
         "11": ("antigravity", "Antigravity / Gemini (Google OAuth — Gemini AI)"),
-        "13": ("nvidia",     "NVIDIA NIM (hosted / self-hosted) — needs NVIDIA_API_KEY"),
+        # B2-01: the menu jumped 11 -> 13 (no entry 12) — nvidia is now "12" so
+        # the keys are strictly sequential 1..12.
+        "12": ("nvidia",     "NVIDIA NIM (hosted / self-hosted) — needs NVIDIA_API_KEY"),
     }
 
     requested_provider = (
@@ -613,12 +634,22 @@ def cmd_setup(args):
         provider = requested_provider.lower()
         info(f"Selected provider: {provider}")
     else:
+        # B2-01: the interactive backend menu crashed `rhodawk setup < /dev/null`
+        # with an unhandled EOFError right after the clean "no TTY" onboarding
+        # note — mirror cmd_login: no terminal means the wizard cannot run.
+        if not sys.stdin.isatty():
+            err("interactive setup needs a terminal — stdin is not a TTY, "
+                "so the backend menu would EOF (this run made no changes).")
+            info("Non-interactive alternative: rhodawk setup --provider <p> "
+                 "--model <m>  (e.g. rhodawk setup --provider ollama "
+                 "--model qwen2.5:14b)")
+            sys.exit(2)
         print("Choose your AI backend:\n")
         for k, (_, desc) in providers.items():
             print(f"  {k:>2}) {desc}")
         print()
 
-        choice = input("Enter number [1]: ").strip() or "1"
+        choice = _wizard_input("Enter number [1]: ", default=None) or "1"
         provider = providers.get(choice, ("ollama", ""))[0]
 
     # NVIDIA NIM aliases normalize to the canonical provider id.
@@ -662,15 +693,15 @@ def cmd_setup(args):
             email = creds.get("email") or "Google Account"
             ok(f"Google OAuth session active: {email}")
             if not requested_provider and sys.stdin.isatty():
-                relogin = input("Login with another Google account? (y/N): ").strip().lower()
+                relogin = _wizard_input("Login with another Google account? (y/N): ", default="n").lower()
                 if relogin.startswith("y"):
-                    no_browser = input("Use manual authorization code instead of browser? (y/N): ").strip().lower().startswith("y")
+                    no_browser = _wizard_input("Use manual authorization code instead of browser? (y/N): ", default="").startswith("y")
                     creds = interactive_google_oauth_login(no_browser=no_browser)
                     ok(f"Google OAuth login successful: {creds.get('email', 'authenticated')}")
         elif not requested_provider and sys.stdin.isatty():
-            do_oauth = input("Sign in with Google OAuth in browser now? (Y/n): ").strip().lower()
+            do_oauth = _wizard_input("Sign in with Google OAuth in browser now? (Y/n): ", default="n").strip().lower()
             if not do_oauth.startswith("n"):
-                no_browser = input("Use manual copy-paste code instead of opening browser? (y/N): ").strip().lower().startswith("y")
+                no_browser = _wizard_input("Use manual copy-paste code instead of opening browser? (y/N): ", default="").startswith("y")
                 try:
                     creds = interactive_google_oauth_login(no_browser=no_browser)
                     ok(f"Google OAuth login successful: {creds.get('email', 'authenticated')}")
@@ -683,7 +714,7 @@ def cmd_setup(args):
         print(f"\nEnter {env_var} (blank = keep existing): ", end="")
         try:
             api_key = input().strip()
-        except EOFError:
+        except (EOFError, KeyboardInterrupt):
             # Non-interactive `setup --provider <p> --model <m>`: keep whatever
             # the environment (or an earlier setup) already configured instead
             # of crashing with an EOFError traceback.
@@ -704,7 +735,7 @@ def cmd_setup(args):
                  or "https://integrate.api.nvidia.com/v1")
         try:
             nim_base = input(f"\nEnter NVIDIA_NIM_BASE_URL (blank = {shown}): ").strip()
-        except EOFError:
+        except (EOFError, KeyboardInterrupt):
             nim_base = ""
         if nim_base:
             cfg["NVIDIA_NIM_BASE_URL"] = nim_base
@@ -742,7 +773,8 @@ def cmd_setup(args):
                     for index, model_name in enumerate(models, start=1):
                         marker = " (current)" if model_name == current else ""
                         print(f"  {index}) {model_name}{marker}")
-                    choice = input(f"\nEnter number [{default_index}]: ").strip()
+                    choice = _wizard_input(f"\nEnter number [{default_index}]: ",
+                                           default=str(default_index))
                     try:
                         selected_model = models[int(choice or default_index) - 1]
                     except (ValueError, IndexError):
@@ -771,7 +803,8 @@ def cmd_setup(args):
                     label_str = f" — {label}" if label else ""
                     marker = " (current)" if model_name == current else ""
                     print(f"  {index:>2}) {model_name:<25}{label_str}{marker}")
-                choice = input(f"\nEnter number [{default_index}]: ").strip()
+                choice = _wizard_input(f"\nEnter number [{default_index}]: ",
+                                       default=str(default_index))
                 try:
                     selected_model = models[int(choice or default_index) - 1]
                 except (ValueError, IndexError):
@@ -794,7 +827,7 @@ def cmd_setup(args):
             ok(f"Selected model: {selected_model}")
 
         save_config(cfg)
-        ok(f"Config saved to {CONFIG}")
+        ok(f"Config saved to {_config_file_path()}")  # B2-03: dynamic path (RHODAWK_CONFIG_FILE honored)
         # max_tokens >= 256: reasoning models (e.g. NVIDIA NIM nemotron) spend
         # budget on reasoning_content before emitting final content — a tiny
         # cap (10) makes the connectivity ping return an empty reply.
@@ -804,7 +837,7 @@ def cmd_setup(args):
     else:
         if not requested_model:
             save_config(cfg)
-            ok(f"Config saved to {CONFIG}")
+            ok(f"Config saved to {_config_file_path()}")  # B2-03: dynamic path (RHODAWK_CONFIG_FILE honored)
         else:
             warn("Configuration was not changed because the requested model could not be verified")
         err(f"Provider '{provider}' not available")
@@ -910,6 +943,14 @@ def cmd_providers(args):
         "openrouter":   "OPENROUTER_API_KEY",
         "orcarouter":   "ORCAROUTER_API_KEY",
         "requesty":     "REQUESTY_API_KEY",
+        # B2-04: litellm + gemini are supported (setup/--help advertise them,
+        # brain.py auto-detect walks them, doctor checks GEMINI_API_KEY) but
+        # the providers table omitted them entirely. LiteLLM is an OpenAI-
+        # compatible proxy: LITELLM_API_KEY, or a per-provider key (e.g.
+        # MISTRAL_API_KEY / CEREBRAS_API_KEY) that brain.py forwards through
+        # the proxy. gemini = direct Google API key.
+        "litellm":      "LITELLM_API_KEY",
+        "gemini":       "GEMINI_API_KEY",
         "nvidia":       "NVIDIA_API_KEY",
     }
     tier = {
@@ -923,6 +964,8 @@ def cmd_providers(args):
         "openrouter":   "subscription",
         "orcarouter":   "subscription",
         "requesty":     "pay-as-you-go",
+        "litellm":      "proxy (100+ providers)",
+        "gemini":       "pay-as-you-go",
         "nvidia":       "pay-as-you-go",
     }
 
@@ -956,7 +999,7 @@ def cmd_providers(args):
         marker = f" {BOLD}<- active{NC}" if prov == saved else ""
         print(f"  {BOLD}{prov:<14}{NC} {tier[prov]:<16} {status:<32} {DIM}{note}{NC}{marker}")
 
-    print(f"\n  Config: {CONFIG}")
+    print(f"\n  Config: {_config_file_path()}")  # B2-03: dynamic path
     print(f"  Change: rhodawk setup\n")
 
 
@@ -966,8 +1009,11 @@ def cmd_models(args):
     provider = getattr(args, "provider", None) or cfg.get("provider")
     client = _get_client(provider)
     if not client.available:
+        # B2-05: `models` exited 0 when the active provider was unavailable —
+        # inconsistent with `chat` (exit 1) and invisible to scripts. Exit 1
+        # with the same actionable message.
         err(f"Provider '{client.provider}' not available. Run: rhodawk setup")
-        return
+        sys.exit(1)
     models = client.list_models()
     info(f"Provider: {client.description}")
     selected = _configured_model(cfg, client.provider)
@@ -1957,14 +2003,30 @@ def cmd_status(args):
         pass
 
     print(f"\n  {BOLD}Provider:{NC} ", end="")
+    # B2-02: respect the global -p/--provider and -m/--model flags (they were
+    # silently ignored — `rhodawk -p ollama -m qwen2.5:14b status` still said
+    # "not configured"), and never call a configured-but-dead provider
+    # "not configured": that state is "offline / unreachable".
+    _status_cfg = load_config()
+    _status_provider = (getattr(args, "provider", None)
+                        or _status_cfg.get("provider") or "")
+    _status_model = getattr(args, "model", None)
     # quiet=True: status is a passive inspection — a refused local Ollama
     # probe must not spew "[Brain] Ollama connection failed ..." noise above
-    # the clean "Provider: not configured" line on fresh machines.
-    client = _get_client(quiet=True)
+    # the clean Provider line on fresh machines.
+    client = _get_client(_status_provider or None, quiet=True)
     if client.available:
-        model = _configured_model(load_config(), client.provider)
+        model = _status_model or _configured_model(_status_cfg, client.provider)
         model_note = f" | model: {model}" if model else " | model: automatic"
         print(f"{GREEN}{client.description}{model_note}{NC}")
+    elif _status_provider:
+        model = _status_model or _configured_model(_status_cfg,
+                                                   _status_provider)
+        print(f"{RED}{_status_provider}"
+              + (f" ({model})" if model else "")
+              + f"{NC} — offline / unreachable")
+        print(f"         start the provider (e.g. `ollama serve`) or "
+              "reconfigure: rhodawk setup")
     else:
         print(f"{RED}not configured{NC} — run: rhodawk setup")
     print()
@@ -1976,7 +2038,15 @@ def cmd_telemetry(args):
     estimated USD spend, turns, avg cost/turn and WITHIN_BUDGET / OVER_BUDGET
     against the $5.00/day default."""
     sys.path.insert(0, str(HERE))
-    days = int(getattr(args, "days", 1) or 1)
+    # B3-02: `--days 0` silently fell back to 1 via `or 1` and `--days -5`
+    # printed "last -5d" — the falsy-zero coalesce is REMOVED so 0 reaches
+    # the validation below; anything < 1 exits 2 with a clear error in BOTH
+    # the plain and --json output modes (validated before any work).
+    days = int(getattr(args, "days", 1) or 0)
+    if days < 1:
+        err(f"--days must be a positive integer (>= 1), got {days} — "
+            "e.g. rhodawk telemetry --days 7")
+        sys.exit(2)
     target = getattr(args, "target", None) or None
     as_json = bool(getattr(args, "json", False))
     try:
@@ -2174,7 +2244,20 @@ def cmd_doctor(args):
                 STATE_NATIVE as _RTW_S_NATIVE,
                 STATE_RTW_AVAILABLE as _RTW_S_RTW_OK,
                 evaluate_all as _rtw_eval_all)
-        _rtw_state = _rtw_load_state() or {}
+        # B3-01: evaluate LIVE (this process's env keys + PATH binaries) —
+        # `load_state()` returned the STALE cached capabilities.json, so with
+        # `PDCP_API_KEY=dummy rhodawk doctor` (binaries already installed by
+        # --rtw-deps) the row still said "6/7 ready — delegated phases
+        # silently skip" with a misleading `install_tools.sh --rtw-deps` fix,
+        # while the PDCP row right above said [PASS]. Live evaluation makes
+        # CAP_ASN_ENUM flip to RTW_AVAILABLE within the same invocation.
+        try:
+            _rtw_evals = _rtw_eval_all()
+            _rtw_state = {cap_id: ev["state"]
+                          for cap_id, ev in _rtw_evals.items()}
+        except Exception:  # noqa: BLE001 — fall back to the cached mapping
+            _rtw_state = _rtw_load_state() or {}
+            _rtw_evals = {}
         _rtw_ready = sum(1 for _st in _rtw_state.values()
                          if _st in (_RTW_S_NATIVE, _RTW_S_RTW_OK))
         _rtw_total = len(_RTW_CAPS)
@@ -2187,16 +2270,26 @@ def cmd_doctor(args):
             # QA Stage 2-4 (Fix 3): differentiate the remediation hint —
             # --rtw-deps cannot set an env key, so an env-only gap points at
             # `rhodawk setup` / exports instead of the binary installer.
-            _rtw_missing_tools: set = set()
-            _rtw_missing_env: set = set()
-            try:
-                for _ev in _rtw_eval_all().values():
-                    _rtw_missing_tools.update(
-                        _t for _t in _ev.get("missing_tools", [])
-                        if _t != "reconftw.sh")
-                    _rtw_missing_env.update(_ev.get("missing_env", []))
-            except Exception:  # noqa: BLE001 — hint only
-                pass
+            # B3-01: missing tools/env come from the SAME live evaluation as
+            # the ready count (re-evaluating twice risked contradictory rows);
+            # when binaries exist and only an env key is missing, --rtw-deps
+            # is never suggested.
+            _rtw_missing_tools: set = {
+                _t for _ev in _rtw_evals.values()
+                for _t in _ev.get("missing_tools", []) if _t != "reconftw.sh"}
+            _rtw_missing_env: set = {
+                _k for _ev in _rtw_evals.values()
+                for _k in _ev.get("missing_env", [])}
+            if not _rtw_evals:
+                # stale-fallback path — try a best-effort live re-eval for the hint
+                try:
+                    for _ev in _rtw_eval_all().values():
+                        _rtw_missing_tools.update(
+                            _t for _t in _ev.get("missing_tools", [])
+                            if _t != "reconftw.sh")
+                        _rtw_missing_env.update(_ev.get("missing_env", []))
+                except Exception:  # noqa: BLE001 — hint only
+                    pass
             if _rtw_missing_env and not _rtw_missing_tools:
                 _env_hint = ", ".join(f"export {_k}=..."
                                       for _k in sorted(_rtw_missing_env))

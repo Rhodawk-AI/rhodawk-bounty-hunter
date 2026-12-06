@@ -1244,8 +1244,12 @@ if [ "$NONINTERACTIVE" != "1" ] && [ -t 0 ] && [ -t 1 ] \
     echo "─────────────────────────────────────────────"
     # QA Stage 2-4 (Fix 4A): print the ACTUAL resolved vault path — a
     # hardcoded ~/.rhodawk/.env lied whenever $RHODAWK_HOME was overridden.
-    if [ -n "$RHODAWK_HOME" ]; then
-        _vault_display="$RHODAWK_HOME/.env"
+    # QA Batch 2 (B1-08): a bare [ -n "$RHODAWK_HOME" ] died with
+    # "RHODAWK_HOME: unbound variable" under set -u whenever the override
+    # was simply absent (the default standalone run) — use the
+    # parameter-expansion default like every other read of this variable.
+    if [ -n "${RHODAWK_HOME:-}" ]; then
+        _vault_display="${RHODAWK_HOME}/.env"
     else
         _vault_display="$HOME/.rhodawk/.env"
     fi
