@@ -396,7 +396,7 @@ def test_rtw_home_respects_overridden_home(tmp_path):
     assert proc.returncode == 0, out[-800:]
     assert f"reconFTW already present at {rtw}" in out, \
         "discovery must fall back to $HOME/Tools/reconftw, not the leaked host path"
-    assert "points outside the overridden HOME" in out
+    assert "points inside another user's home" in out
 
     cfg_path = rh / "config.json"
     assert cfg_path.is_file(), \

@@ -1095,21 +1095,21 @@ install_rtw_capability_delegation() {
     # QA Stage 2-4 (Fix 4B — host rtw_home leak): an RTW_HOME inherited from
     # the surrounding environment (e.g. /root/Tools/reconftw from an earlier
     # root install) must never leak into an install whose HOME was overridden
-    # to a sandbox. Honor RTW_HOME only when it points INSIDE the active
-    # HOME, or when HOME was not overridden; otherwise fall back to the
-    # sandbox default $HOME/Tools/reconftw.
-    if [ -n "${RTW_HOME:-}" ]; then
-        local _passwd_home
-        _passwd_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
-        case "$rtw_home" in
-            "$HOME"|"$HOME"/*) ;;  # inside the active HOME — honor it
-            *)
-                if [ -n "$_passwd_home" ] && [ "$HOME" != "$_passwd_home" ]; then
-                    echo "[i] RTW_HOME=${RTW_HOME} points outside the overridden HOME — using $HOME/Tools/reconftw for this install"
+    # to a sandbox. ONLY a path inside ANOTHER user's home directory counts
+    # as a leak — a deliberate custom checkout (/opt/reconftw, a test tmp
+    # dir) stays honored, as does anything inside the active HOME.
+    if [ -n "${RTW_HOME:-}" ] && command -v getent >/dev/null 2>&1; then
+        while IFS= read -r _user_home; do
+            [ -n "$_user_home" ] || continue
+            [ "$_user_home" = "$HOME" ] && continue
+            case "$rtw_home" in
+                "$_user_home"|"$_user_home"/*)
+                    echo "[i] RTW_HOME=${RTW_HOME} points inside another user's home ($_user_home) while HOME is overridden — using $HOME/Tools/reconftw for this install"
                     rtw_home="$HOME/Tools/reconftw"
-                fi
-                ;;
-        esac
+                    break
+                    ;;
+            esac
+        done < <(getent passwd | cut -d: -f6 | sort -u)
     fi
     # B-3: air-gapped / offline opt-out — --no-rtw or RHODAWK_SKIP_RTW=1 skips
     # the external reconFTW fetch entirely. A missing clone is NOT an error:
