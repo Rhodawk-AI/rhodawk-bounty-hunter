@@ -73,7 +73,11 @@ while [ $# -gt 0 ]; do
         --workers) WORKERS="$2"; shift 2 ;;
         --keep) KEEP=1; shift ;;
         --workdir) WORKDIR="$2"; shift 2 ;;
-        -h|--help) grep '^#' "$0" | head -40; exit 0 ;;
+        # B9-01: the old `grep '^#' "$0" | head -40` intermittently died
+#        with SIGPIPE (rc=141) under pipefail when stdout was
+#        captured/piped (head closes the pipe before grep finishes).
+#        A single pipe-free awk cannot SIGPIPE.
+        -h|--help) awk '/^#/ { print; if (++n == 40) exit }' "$0"; exit 0 ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac
 done
