@@ -198,6 +198,22 @@ RTW_TOOL_MODULES: Dict[str, str] = {
     "mantra": "github.com/brosck/mantra",
     "subjs": "github.com/lc/subjs",
     "dsieve": "github.com/trickest/dsieve",
+    # B4-01: anew was previously treated as "Rhodawk-side — handled by
+    # install_tools.sh" — but install_tools.sh never installed it either, so
+    # every delegated capability hard-failed at runtime with
+    # `axiom.sh: line 103: anew: command not found` (SKIPPED_SILENT) even
+    # though the registry had it as optional and doctor said the capabilities
+    # were ready. reconFTW's shared axiom.sh pipes through anew on every
+    # delegated phase; it is a plain Go module, so --rtw-deps installs it
+    # like every other reconFTW-side binary (and install_tools.sh's default
+    # pass installs it too).
+    # NOTE on regulator (checked per B4-01): CAP_DNS_PERMUT lists it optional
+    # — reconFTW installs it by git-cloning crampet/regulator (a PYTHON repo
+    # tool, no setup.py/go.mod) and invokes it from the cloned directory; it
+    # is never a PATH binary, so its absence cannot silently break the
+    # delegated phase the way anew's did (required gotator/puredns are
+    # go-installed here).
+    "anew": "github.com/tomnomnom/anew",
 }
 
 # API keys surfaced by the setup banner. Provider rows are kept in sync with
@@ -664,13 +680,14 @@ def install_capability(cap_id: str,
     pinned go-install. Rhodawk-native tools keep routing to install_tools.sh;
     reconFTW's own installer is never run wholesale.
 
-    ``_logged_skips`` (B1-05, QA Batch 1): the "anew: Rhodawk-side tool —
+    ``_logged_skips`` (B1-05, QA Batch 1): the "jq: Rhodawk-side tool —
     handled by install_tools.sh" note used to print once per capability that
-    lists the same tool (anew is optional in 7 of them — 7 identical lines
-    per --rtw-deps run). ``install_all_rtw`` threads ONE shared set through
-    every call so each skipped tool is logged exactly once per run; a
-    standalone ``--install-capability <id>`` call passes None and logs its
-    own notes as before."""
+    lists the same tool (7 identical lines per --rtw-deps run).
+    ``install_all_rtw`` threads ONE shared set through every call so each
+    skipped tool is logged exactly once per run; a standalone
+    ``--install-capability <id>`` call passes None and logs its own notes as
+    before. (B4-01: anew/regulator no longer take this skip path — they are
+    reconFTW-side and installed here when missing.)"""
     spec = CAPABILITIES.get(cap_id)
     if spec is None:
         print(f"[-] unknown capability id: {cap_id}", file=sys.stderr)

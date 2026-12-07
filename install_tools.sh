@@ -485,6 +485,28 @@ else
     fi
 fi
 
+# anew — tomnomnom stream utility the delegated reconFTW capabilities
+# hard-require at runtime (QA B4-01): reconFTW's shared axiom.sh pipes every
+# delegated phase through anew. It used to be skipped by BOTH installers
+# ("Rhodawk-side" per --rtw-deps, absent from this script), so CAP_FAVICON /
+# CAP_JS_SOURCEMAPS / CAP_VHOSTS silently failed with `anew: command not
+# found` even though doctor reported the capabilities ready. @latest per
+# the QA-verified spec command. (regulator, checked per B4-01, is NOT a
+# PATH tool — reconFTW git-clones crampet/regulator, a Python repo tool,
+# and invokes it from the cloned directory, so it cannot take a go-install
+# entry and its absence cannot break a delegated phase.)
+if command -v anew &>/dev/null; then
+    log_ok "anew already installed ($(command -v anew))"
+else
+    echo "    Installing anew..."
+    if go install github.com/tomnomnom/anew@latest 2>/dev/null; then
+        log_ok "anew installed successfully"
+    else
+        log_err "anew failed to install — run manually:"
+        log_err "  go install github.com/tomnomnom/anew@latest"
+    fi
+fi
+
 # h1scope — HackerOne scope sync (uv, pipx fallback)
 install_h1scope
 
@@ -934,7 +956,7 @@ echo "============================================="
 echo "[*] Installation Verification"
 echo "============================================="
 
-ALL_TOOLS=(subfinder httpx nuclei ffuf nmap amass gau dalfox subjack dnsx h1scope)
+ALL_TOOLS=(subfinder httpx nuclei ffuf nmap amass gau dalfox subjack dnsx anew h1scope)
 # B1-04: sisakulint belongs to the --with-cicd-scanner group only — a clean
 # default run must verify (and count) just the default tools.
 if [ "$INSTALL_CICD_SCANNER" = true ]; then

@@ -1445,6 +1445,13 @@ def cmd_recon(args):
             # full_env=True + redaction: vault/platform/LLM secrets never reach
             # scanner subprocesses (mission fix 4); RECON_OUT_DIR still pinned.
             child_env = safe_scanner_env({"RECON_OUT_DIR": str(recon_dir)})
+            # B4-02: Phase 5.75 (js_crawl.py) needs Playwright from the
+            # managed venv — recon_engine.sh prefers $RHODAWK_PYTHON, then
+            # $RHODAWK_HOME/venv/bin/python, then bare python3. Pass THIS
+            # interpreter explicitly so a standalone (venv-managed) install
+            # never skips the headless JS crawl with "No module named
+            # 'playwright'".
+            child_env["RHODAWK_PYTHON"] = sys.executable
             if manifest_path:
                 child_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path
             _apply_proxy_env(child_env, _proxy_url_from_args(args))
@@ -1615,6 +1622,13 @@ def cmd_hunt(args):
             # full_env=True + redaction: vault/platform/LLM secrets never reach
             # scanner subprocesses (mission fix 4); RECON_OUT_DIR still pinned.
             child_env = safe_scanner_env({"RECON_OUT_DIR": str(recon_dir)})
+            # B4-02: Phase 5.75 (js_crawl.py) needs Playwright from the
+            # managed venv — recon_engine.sh prefers $RHODAWK_PYTHON, then
+            # $RHODAWK_HOME/venv/bin/python, then bare python3. Pass THIS
+            # interpreter explicitly so a standalone (venv-managed) install
+            # never skips the headless JS crawl with "No module named
+            # 'playwright'".
+            child_env["RHODAWK_PYTHON"] = sys.executable
             if manifest_path:
                 child_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path
             _apply_proxy_env(child_env, _proxy_url_from_args(args))
@@ -1719,6 +1733,17 @@ def cmd_validate(args):
     if not finding:
         finding = _read_stdin_or_prompt("Paste your finding description (Ctrl+D when done):\n")
 
+    # B4-04: blank input (empty positional, or empty stdin — e.g.
+    # `rhodawk validate < /dev/null`) used to print "[*] Finding:" blank and
+    # walk straight into the LLM / 7-Question Gate, even persisting an empty
+    # verdict row to validate_history.jsonl. Reject it before ANY provider
+    # call or history write.
+    finding = (finding or "").strip()
+    if not finding:
+        err('No finding provided — pass "<finding>" or pipe text via stdin '
+            "(e.g. cat finding.md | rhodawk validate)")
+        sys.exit(2)
+
     header("7-Question Gate")
     info(f"Finding: {finding[:120]}{'...' if len(finding) > 120 else ''}")
 
@@ -1796,6 +1821,13 @@ def cmd_triage(args):
 def cmd_report(args):
     """Generate a submission-ready bug report."""
     findings_dir = getattr(args, "findings_dir", "") or ""
+    # B4-05: an explicitly passed --findings-dir is validated UP FRONT — the
+    # old flow attempted the LLM connection first, then blamed the findings
+    # directory ("No report output — ensure findings directory has data")
+    # for BOTH a typo'd path and an unavailable provider.
+    if findings_dir and not Path(findings_dir).expanduser().is_dir():
+        err(f"Findings directory not found: {findings_dir}")
+        sys.exit(2)
     if not findings_dir:
         targets = sorted(FINDINGS.glob("*/")) if FINDINGS.exists() else []
         if targets:
@@ -1805,8 +1837,22 @@ def cmd_report(args):
             err("No findings dir found. Use: rhodawk report --findings-dir findings/<target>")
             sys.exit(1)
 
+    # B4-05: a directory that exists but holds no artifacts has nothing to
+    # report — say so precisely (exit 1) instead of calling the LLM and
+    # blaming "empty findings data" afterwards.
+    if not any(Path(findings_dir).expanduser().iterdir()):
+        err(f"No findings found in {findings_dir}")
+        sys.exit(1)
+
     header("Report Writer")
     brain = _get_brain()
+    # B4-05: an unavailable provider must be reported as exactly that —
+    # write_report() returns "" when the brain is disabled and the old
+    # fallback below blamed the findings directory for it (cmd_chain and
+    # cmd_chat already print this exact line).
+    if not getattr(brain, "enabled", False):
+        err("No AI provider available. Run: rhodawk setup")
+        sys.exit(1)
 
     recon_dir = ""
     target_name = Path(findings_dir).name
@@ -1850,10 +1896,21 @@ def cmd_chain(args):
     findings_dir = getattr(args, "findings_dir", "") or ""
     finding = getattr(args, "finding", "") or ""
 
+    # B4-05: an explicitly passed --findings-dir is validated up front —
+    # the old flow silently skipped chain-building when the path was
+    # missing and fell through to the stdin prompt with no error, and an
+    # empty directory went straight to the LLM.
+    if findings_dir and not Path(findings_dir).expanduser().is_dir():
+        err(f"Findings directory not found: {findings_dir}")
+        sys.exit(2)
     if not findings_dir:
         targets = sorted(FINDINGS.glob("*/")) if FINDINGS.exists() else []
         if targets:
             findings_dir = str(targets[-1])
+
+    if findings_dir and not any(Path(findings_dir).expanduser().iterdir()):
+        err(f"No findings found in {findings_dir}")
+        sys.exit(1)
 
     header("Chain Builder")
 
@@ -2570,11 +2627,29 @@ def cmd_scope_compile(args):
     # v2.3.3 (fix 5): flatten repeatable + comma-separated --domain/--exclude
     # flags (shared helper in tools/scope_compiler.py) — every occurrence
     # accumulates, nothing is dropped.
+    def _validate_reconcile_files() -> None:
+        """B4-03: explicitly passed reconciliation files must exist and be
+        readable — a typo'd path used to exit 0 in pattern mode (the flags
+        were silently ignored) and a generic compile failure in handle mode.
+        Runs AFTER the primary-scope gate so a BARE reconciliation flag
+        (no --domain / no handle) keeps the actionable "they reconcile an
+        EXISTING primary scope" hint from QA Batches 1-5."""
+        for _flag, _attr in (("--h1scope-csv", "h1scope_csv"),
+                             ("--huntdeck-db", "huntdeck_db"),
+                             ("--bbscope-cache", "bbscope_cache")):
+            _val = getattr(args, _attr, None)
+            if _val:
+                _path = Path(str(_val)).expanduser()
+                if not _path.is_file() or not os.access(_path, os.R_OK):
+                    err(f"{_flag} file not found or unreadable: {_val}")
+                    sys.exit(2)
+
     allow = scope_compiler.flatten_cli_patterns(
         getattr(args, "patterns", None))
     exclude = scope_compiler.flatten_cli_patterns(
         getattr(args, "exclude", None))
     if allow:
+        _validate_reconcile_files()
         handle = (getattr(args, "handle_override", "") or "").strip() \
             or (allow[0] if allow else "") or "private"
         import re as _re
@@ -2584,8 +2659,16 @@ def cmd_scope_compile(args):
                                     / "compiled_scope.json")
         info(f"Compiling pattern-mode scope for '{handle}'...")
         try:
+            # B4-03: the reconciliation flags are wired into pattern mode too
+            # (asymmetric allowlist intersection + denylist union, mirroring
+            # platform-handle mode) — previously they were silently ignored
+            # here, so exclusions like an out-of-scope CSV asset never
+            # reached the sealed manifest.
             summary = scope_compiler.compile_from_patterns(
-                handle, allow, exclude, output=output)
+                handle, allow, exclude, output=output,
+                h1scope_csv=getattr(args, "h1scope_csv", None) or None,
+                huntdeck_db=getattr(args, "huntdeck_db", None) or None,
+                bbscope_cache=getattr(args, "bbscope_cache", None) or None)
         except SystemExit:
             raise
         except Exception as exc:  # noqa: BLE001 — clean CLI error
@@ -2633,6 +2716,10 @@ def cmd_scope_compile(args):
     except ValueError as exc:
         err(f"invalid program handle: {exc}")
         sys.exit(2)
+
+    # B4-03: primary scope resolved — NOW validate the reconciliation files
+    # (before the network fetch, so a typo'd path fails fast and offline).
+    _validate_reconcile_files()
 
     # Default output lives beside the recon dir for this program, so
     # 'rhodawk scope-compile X' + 'rhodawk recon ...' read the same tree.

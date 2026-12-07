@@ -32,6 +32,24 @@ print(v if isinstance(v, str) else "")
     unset _rtw_cfg _rtw_from_cfg
 fi
 
+# ── B4-02: Python interpreter for Rhodawk-owned tool subprocesses ────────────
+# Phase 5.75 (js_crawl.py) needs Playwright, which --browser installs into the
+# MANAGED VENV ($RHODAWK_HOME/venv) — bare system `python3` on a standalone
+# install has no `playwright` module, so the phase always skipped with
+# "No module named 'playwright'" right after doctor reported Managed Chromium
+# as [PASS]. Resolution order: $RHODAWK_PYTHON (exported by engine.py as
+# sys.executable), then the managed-venv python, then system python3.
+RHODAWK_PY="${RHODAWK_PYTHON:-}"
+if [ -z "$RHODAWK_PY" ] || [ ! -x "$RHODAWK_PY" ]; then
+    _venv_py="${RHODAWK_HOME:-$HOME/.rhodawk}/venv/bin/python"
+    if [ -x "$_venv_py" ]; then
+        RHODAWK_PY="$_venv_py"
+    else
+        RHODAWK_PY="python3"
+    fi
+    unset _venv_py
+fi
+
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
@@ -156,13 +174,15 @@ fi
 _rtw_ready() {
     [ -n "${RTW_HOME:-}" ] || return 1
     [ -f "$RTW_ADAPTER" ] || return 1
-    command -v python3 >/dev/null 2>&1 || return 1
+    # B4-02: the adapter runs under $RHODAWK_PY (managed venv first) — the
+    # guard must accept that interpreter, not only system python3.
+    [ -x "${RHODAWK_PY:-}" ] || command -v python3 >/dev/null 2>&1 || return 1
 }
 
 _rtw_run_phase() {
     # $1 = phase id ("1.5" | "5.5"); SKIPPED capabilities are normal.
     _rtw_ready || return 1
-    python3 "$RTW_ADAPTER" phase "$1" --target "$TARGET" --recon-dir "$RECON_DIR" \
+    "$RHODAWK_PY" "$RTW_ADAPTER" phase "$1" --target "$TARGET" --recon-dir "$RECON_DIR" \
         ${RTW_SCOPE_ARGS[@]+"${RTW_SCOPE_ARGS[@]}"}
 }
 
@@ -210,7 +230,7 @@ _rhodawk_scope_filter() {
     local _tmp_in="$RECON_DIR/scope/.filter_in.txt"
     local _tmp_drop="$RECON_DIR/scope/.filter_dropped.txt"
     cp "$_f" "$_tmp_in" 2>/dev/null || return 0
-    if python3 "$BASE_DIR/tools/scope_checker.py" \
+    if "$RHODAWK_PY" "$BASE_DIR/tools/scope_checker.py" \
             ${_filter_args[@]+"${_filter_args[@]}"} \
             --input-file "$_tmp_in" --output "$_f" \
             --dropped-file "$_tmp_drop" >/dev/null 2>&1; then
@@ -431,7 +451,7 @@ fi
 _rhodawk_audit_scope_block() {
     # Reuse the adapter's schema-validated audit writer; if the adapter cannot
     # run, append the same JSON fields it would (make_audit_entry fallback).
-    if python3 "$RTW_ADAPTER" audit-block --target "$TARGET" --reason "$1" \
+    if "$RHODAWK_PY" "$RTW_ADAPTER" audit-block --target "$TARGET" --reason "$1" \
         >/dev/null 2>&1; then
         return 0
     fi
@@ -451,14 +471,14 @@ _rhodawk_audit_scope_block() {
 # warns loudly instead of failing silently.
 if [ "$SCOPE_OPT_OUT" != "1" ] && [ "${RHODAWK_SCOPE_UNSAFE:-}" != "1" ] \
    && command -v python3 >/dev/null 2>&1 \
-   && python3 "$BASE_DIR/tools/scope_checker.py" \
+   && "$RHODAWK_PY" "$BASE_DIR/tools/scope_checker.py" \
         --forbidden-target-check "$TARGET" >/dev/null 2>&1; then
     log_err "SCOPE BLOCK: link-local/cloud metadata target forbidden: $TARGET (169.254.0.0/16, fe80::/10, fd00:ec2::254, metadata.google.internal are never scan targets)"
     log_err "0 packets sent, 0 tools executed. Explicit authorized-lab override: RHODAWK_SCOPE_UNSAFE=1 or --no-scope-check."
     _rhodawk_audit_scope_block "link-local/cloud metadata target forbidden: $TARGET"
     exit 3
 elif [ "$SCOPE_OPT_OUT" = "1" ] || [ "${RHODAWK_SCOPE_UNSAFE:-}" = "1" ]; then
-    if python3 "$BASE_DIR/tools/scope_checker.py" \
+    if "$RHODAWK_PY" "$BASE_DIR/tools/scope_checker.py" \
             --forbidden-target-check "$TARGET" >/dev/null 2>&1; then
         log_warn "SCOPE: link-local/cloud metadata target '$TARGET' is FORBIDDEN — proceeding ONLY because --no-scope-check / RHODAWK_SCOPE_UNSAFE=1 is set (authorized lab testing; this may hit your own cloud metadata endpoint)"
     fi
@@ -476,7 +496,7 @@ fi
 if [ -z "$SCOPE_MANIFEST" ] && [ "$TARGET_TYPE" = "domain" ] \
     && command -v python3 >/dev/null 2>&1; then
     _resolve_err="$(mktemp "${TMPDIR:-/tmp}/rtw_resolve_err.XXXXXX")"
-    _resolve_out="$(python3 "$BASE_DIR/tools/scope_checker.py" \
+    _resolve_out="$("$RHODAWK_PY" "$BASE_DIR/tools/scope_checker.py" \
         --resolve-manifest "$TARGET" 2>"$_resolve_err")"
     _resolve_rc=$?
     if [ "$_resolve_rc" = "0" ] && [ -n "$_resolve_out" ]; then
@@ -527,9 +547,9 @@ elif [ -n "$SCOPE_MANIFEST" ]; then
     # by-line by _rhodawk_scope_filter (no more blind trust).
     if [ ! -f "$SCOPE_MANIFEST" ]; then
         SCOPE_GATE_BLOCK="--scope-manifest '$SCOPE_MANIFEST' not found (fail-closed)"
-    elif ! python3 "$BASE_DIR/tools/scope_checker.py" --manifest "$SCOPE_MANIFEST" >/dev/null 2>&1; then
+    elif ! "$RHODAWK_PY" "$BASE_DIR/tools/scope_checker.py" --manifest "$SCOPE_MANIFEST" >/dev/null 2>&1; then
         SCOPE_GATE_BLOCK="scope manifest failed SHA-256 integrity validation: $SCOPE_MANIFEST"
-    elif [ "$TARGET_TYPE" != "list" ] && ! python3 "$BASE_DIR/tools/scope_checker.py" --manifest "$SCOPE_MANIFEST" "$TARGET" >/dev/null 2>&1; then
+    elif [ "$TARGET_TYPE" != "list" ] && ! "$RHODAWK_PY" "$BASE_DIR/tools/scope_checker.py" --manifest "$SCOPE_MANIFEST" "$TARGET" >/dev/null 2>&1; then
         SCOPE_GATE_BLOCK="target '$TARGET' is outside the scope manifest"
     else
         log_info "Scope gate: compiled manifest verified ($SCOPE_MANIFEST)"
@@ -541,7 +561,7 @@ elif [ ${#SCOPE_DOMAIN_ARGS[@]} -gt 0 ]; then
     # silently self-scope and scan target.local while ignoring the explicit
     # contradicting authority. Explicit authority decides; an out-of-scope
     # target fails closed here (0 packets).
-    if ! python3 "$BASE_DIR/tools/scope_checker.py" \
+    if ! "$RHODAWK_PY" "$BASE_DIR/tools/scope_checker.py" \
             ${SC_CHECK_ARGS[@]+"${SC_CHECK_ARGS[@]}"} "$TARGET" >/dev/null 2>&1; then
         SCOPE_GATE_BLOCK="target '$TARGET' is outside the provided scope patterns"
     fi
@@ -553,7 +573,7 @@ elif [ "$TARGET_TYPE" != "domain" ]; then
 elif [ ${#SCOPE_DOMAIN_ARGS[@]} -eq 0 ]; then
     SCOPE_GATE_BLOCK="no --scope-domain pattern provided (fail-closed pre-flight gate)"
 else
-    if ! python3 "$BASE_DIR/tools/scope_checker.py" \
+    if ! "$RHODAWK_PY" "$BASE_DIR/tools/scope_checker.py" \
             ${SC_CHECK_ARGS[@]+"${SC_CHECK_ARGS[@]}"} "$TARGET" >/dev/null 2>&1; then
         SCOPE_GATE_BLOCK="target '$TARGET' is outside the provided scope patterns"
     fi
@@ -1122,7 +1142,7 @@ if [ -x "$HTTPX_BIN" ] && [ -s "$RECON_DIR/subdomains/all.txt" ]; then
             _dest_port=$(printf '%s' "$_loc" | sed -nE 's|https?://[^/]*:([0-9]+).*|\1|p')
             _in_scope=0
             if [ ${#SCOPE_DOMAIN_ARGS[@]} -gt 0 ]; then
-                python3 "$BASE_DIR/tools/scope_checker.py" \
+                "$RHODAWK_PY" "$BASE_DIR/tools/scope_checker.py" \
                     ${SC_CHECK_ARGS[@]+"${SC_CHECK_ARGS[@]}"} "$_loc" >/dev/null 2>&1 && _in_scope=1
             else
                 # Self-scoped target: the destination host must match the
@@ -1483,7 +1503,7 @@ if [ "$JS_CRAWL" = "1" ]; then
                 [ -n "$_js_seed_url" ] || continue
                 _js_crawl_args+=("--url" "$_js_seed_url")
             done < "$_js_seeds"
-            if python3 "$BASE_DIR/tools/js_crawl.py" \
+            if "$RHODAWK_PY" "$BASE_DIR/tools/js_crawl.py" \
                     ${_js_crawl_args[@]+"${_js_crawl_args[@]}"} \
                     --recon-dir "$RECON_DIR" \
                     ${_js_crawl_scope_args[@]+"${_js_crawl_scope_args[@]}"} \
@@ -1766,7 +1786,7 @@ if command -v dig &>/dev/null && [ -s "$RECON_DIR/subdomains/all.txt" ]; then
     n=$(wc -l < "$TAKEOVER_OUT" | tr -d ' ')
     if [ "$n" -gt 0 ]; then
         log_warn "$n potential takeover candidate(s) — review $TAKEOVER_OUT"
-        log_warn "Confirm with: ./tools/takeover_scanner.sh --recon $RECON_DIR"
+        log_warn "Confirm with: $BASE_DIR/tools/takeover_scanner.sh --recon $RECON_DIR"
     else
         log_done "Takeover quick-check: clean"
     fi
@@ -1854,7 +1874,7 @@ fi
 # Step 1B: honest per-capability health table for the reconFTW delegation —
 # a 0.1s silent no-op can never hide behind rc=0.
 if [ -f "$RTW_ADAPTER" ] && command -v python3 &>/dev/null; then
-    RTW_HEALTH="$(python3 "$RTW_ADAPTER" health-table --target "$TARGET" 2>/dev/null || true)"
+    RTW_HEALTH="$("$RHODAWK_PY" "$RTW_ADAPTER" health-table --target "$TARGET" 2>/dev/null || true)"
     if [ -n "$RTW_HEALTH" ]; then
         echo ""
         echo "$RTW_HEALTH"
@@ -1866,10 +1886,13 @@ echo ""
 echo "  Results: $RECON_DIR/"
 echo "============================================="
 echo ""
+# B4-06: the old relative ./tools/... hints only worked from the repo root —
+# `rhodawk recon` run from anywhere else produced commands that failed with
+# "No such file or directory". Print the ABSOLUTE resolved script paths.
 echo "  Next:"
-echo "    ./tools/vuln_scanner.sh $RECON_DIR        # active vuln probes"
-echo "    ./tools/takeover_scanner.sh --recon $RECON_DIR   # confirm CNAME takeovers"
-echo "    ./tools/secrets_hunter.sh --js-bundle $RECON_DIR  # leaked-cred sweep"
+echo "    $BASE_DIR/tools/vuln_scanner.sh $RECON_DIR        # active vuln probes"
+echo "    $BASE_DIR/tools/takeover_scanner.sh --recon $RECON_DIR   # confirm CNAME takeovers"
+echo "    $BASE_DIR/tools/secrets_hunter.sh --js-bundle $RECON_DIR  # leaked-cred sweep"
 echo "============================================="
 
 # B6: clean exit — remove the run-incomplete marker so the next run does not

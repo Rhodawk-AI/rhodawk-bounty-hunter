@@ -463,6 +463,10 @@ class TestWildcardEchoNotQuarantined:
 
 
 class _FakeBrain:
+    # B4-05: cmd_report checks brain.enabled up front to report an
+    # unavailable provider accurately — the fake models a WORKING brain.
+    enabled = True
+
     def __init__(self, ret):
         self.ret = ret
 
@@ -480,6 +484,10 @@ class TestReportGateExit:
                                                          monkeypatch):
         monkeypatch.setattr(rhodawk_engine, "_get_brain",
                             lambda: _FakeBrain(_GATE_NOTE))
+        # B4-05: cmd_report validates the findings dir up front — seed one
+        # artifact so the gate/exit flow under test is reached.
+        (tmp_path / "finding_01.json").write_text('{"title": "x"}\n',
+                                                  encoding="utf-8")
         with pytest.raises(SystemExit) as exc:
             rhodawk_engine.cmd_report(
                 argparse.Namespace(findings_dir=str(tmp_path)))
@@ -492,6 +500,8 @@ class TestReportGateExit:
     def test_successful_report_exits_0(self, tmp_path, capsys, monkeypatch):
         monkeypatch.setattr(rhodawk_engine, "_get_brain",
                             lambda: _FakeBrain("# REPORT 1\nAll good."))
+        (tmp_path / "finding_01.json").write_text('{"title": "x"}\n',
+                                                  encoding="utf-8")
         rhodawk_engine.cmd_report(
             argparse.Namespace(findings_dir=str(tmp_path)))
         out = capsys.readouterr().out
@@ -500,6 +510,8 @@ class TestReportGateExit:
     def test_empty_output_exits_1(self, tmp_path, capsys, monkeypatch):
         monkeypatch.setattr(rhodawk_engine, "_get_brain",
                             lambda: _FakeBrain(""))
+        (tmp_path / "finding_01.json").write_text('{"title": "x"}\n',
+                                                  encoding="utf-8")
         with pytest.raises(SystemExit) as exc:
             rhodawk_engine.cmd_report(
                 argparse.Namespace(findings_dir=str(tmp_path)))
