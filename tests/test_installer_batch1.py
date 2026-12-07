@@ -254,8 +254,14 @@ class TestB103BrewGuards:
 
 class TestB105RtwDedupeAndSummary:
     def test_install_all_logs_anew_skip_once(self, tmp_path, monkeypatch):
-        """anew is optional in 7 capabilities — the skip note must print once
-        per --install-all run, not 7 times."""
+        """Rhodawk-side tools (jq etc.) — the skip note must print once per
+        --install-all run, not once per capability listing them.
+
+        B4-01 update: anew/regulator are NO LONGER Rhodawk-side — they are
+        reconFTW-side Go modules installed by --rtw-deps itself (they used
+        to be skipped here AND missing from install_tools.sh, so delegated
+        capabilities failed at runtime with `anew: command not found`). jq
+        stays Rhodawk-side and is the dedupe witness."""
         sys.path.insert(0, str(REPO / "rhodawk" / "tools"))
         try:
             import capability_registry as reg
@@ -272,7 +278,9 @@ class TestB105RtwDedupeAndSummary:
             rc = reg.install_all_rtw()
         out = buf.getvalue()
         assert rc == 1  # go missing → every capability reports a go gap
-        assert out.count("anew: Rhodawk-side tool — handled by install_tools.sh") == 1
+        assert out.count("jq: Rhodawk-side tool — handled by install_tools.sh") == 1
+        # B4-01: anew is RTW-side now — it must NOT take the skip path
+        assert out.count("anew: Rhodawk-side tool — handled by install_tools.sh") == 0
         assert out.count("[!] Go toolchain not found") == len(reg.CAPABILITIES)
 
     def test_summary_prints_env_key_note_when_binaries_ready(

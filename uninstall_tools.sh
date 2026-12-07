@@ -72,7 +72,24 @@ remove_path() {
 }
 
 BREW_TOOLS=(nmap subfinder httpx nuclei ffuf amass)
-GO_TOOL_NAMES=(gau dalfox subjack)
+# B9-02: keep in sync with install_tools.sh — every binary it can put in
+# $GOPATH/bin on Linux must be listed here. That is the pinned trio
+# (gau/dalfox/subjack), the no-Homebrew fallback set (subfinder/httpx/
+# nuclei/katana/ffuf/amass), and the two @latest extras (dnsx/anew). The
+# old 3-entry list silently left six Go binaries behind on Ubuntu 24.04.
+GO_TOOL_NAMES=(
+    gau
+    dalfox
+    subjack
+    subfinder
+    httpx
+    nuclei
+    katana
+    ffuf
+    amass
+    dnsx
+    anew
+)
 GOPATH="${GOPATH:-$HOME/go}"
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -148,6 +165,9 @@ done
 echo ""
 echo "[*] Removing sisakulint..."
 remove_path "/usr/local/bin/sisakulint"
+# B9-02: install_tools.sh falls back to `go install .../sisakulint@latest`
+# when the release download fails — that lands in $GOPATH/bin too.
+remove_path "$GOPATH/bin/sisakulint"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # cicd_scanner — both possible install locations
@@ -185,12 +205,23 @@ echo "============================================="
 echo "[*] Verification"
 echo "============================================="
 
-ALL_TOOLS=(subfinder httpx nuclei ffuf nmap amass gau dalfox subjack sisakulint)
+# B9-02: every tool this script (or install_tools.sh's Go paths) can own —
+# the old list omitted katana/dnsx/anew/cicd_scanner, so leftovers were
+# never even checked.
+ALL_TOOLS=(subfinder httpx nuclei katana ffuf nmap amass gau dalfox subjack
+           dnsx anew sisakulint cicd_scanner)
 STILL_PRESENT=0
 
 for tool in "${ALL_TOOLS[@]}"; do
     if command -v "$tool" &>/dev/null; then
         log_warn "$tool still present at: $(which "$tool")"
+        STILL_PRESENT=$((STILL_PRESENT + 1))
+    elif [ -e "$GOPATH/bin/$tool" ] || [ -L "$GOPATH/bin/$tool" ]; then
+        # B9-02: $GOPATH/bin is often NOT on PATH — command -v misses the
+        # leftover there, and the old check then printed "[+] <tool>:
+        # removed" while the binary still existed on disk. Check the
+        # install location directly and report the truth.
+        log_warn "$tool still present at: $GOPATH/bin/$tool"
         STILL_PRESENT=$((STILL_PRESENT + 1))
     else
         log_ok "$tool: removed"

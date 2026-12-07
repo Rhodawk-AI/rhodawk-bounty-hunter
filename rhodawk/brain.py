@@ -1397,7 +1397,13 @@ class Brain:
         self._llm = LLMClient(provider or os.environ.get("BRAIN_PROVIDER"), model=model)
 
         if not self._llm.available:
-            print(f"{YELLOW}[!] No LLM provider available. Set BRAIN_PROVIDER and API key, or start Ollama.{NC}")
+            # B4-06: the old hint ("Set BRAIN_PROVIDER and API key") sent
+            # operators hunting for an undocumented env var — the supported
+            # route is `rhodawk setup`. BRAIN_PROVIDER stays a valid override,
+            # so the hint names the CLI first and keeps the override mention.
+            print(f"{YELLOW}[!] No LLM provider available — run: rhodawk setup "
+                  f"(or export BRAIN_PROVIDER + its API key, or start Ollama). "
+                  f"Check configured providers: rhodawk providers{NC}")
             self.enabled = False
             self.model   = None
             self.client  = None

@@ -4,7 +4,8 @@ agent.py — LangGraph-style ReAct hunting agent for bug bounty automation.
 
 Architecture
 ────────────
-Primary:  Real LangGraph + langchain-ollama  (pip install langgraph langchain-ollama)
+Primary:  Real LangGraph + langchain-ollama  (pipx install 'rhodawk-bounty-hunter[agent]'
+          — or install langgraph langchain-ollama into the managed venv)
 Fallback: Built-in ReAct loop using Ollama native tool calling  (works out of the box)
 
 Both paths expose identical tools and persistent memory — the difference is
@@ -2578,7 +2579,8 @@ class EphemeralEndpointWorker:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-#  LangGraph agent  (optional — requires: pip install langgraph langchain-ollama)
+#  LangGraph agent  (optional — requires the [agent] extra / langgraph+langchain-ollama
+#  in the managed venv — bare `pip install` is PEP 668-blocked on Ubuntu 24.04)
 # ──────────────────────────────────────────────────────────────────────────────
 
 def build_langgraph_agent(domain: str, dispatcher: ToolDispatcher,
@@ -2592,8 +2594,10 @@ def build_langgraph_agent(domain: str, dispatcher: ToolDispatcher,
     """
     if not _LANGGRAPH_OK:
         raise ImportError(
-            "LangGraph not installed. Run:\n"
-            "  pip install langgraph langchain-ollama\n"
+            "LangGraph not installed. Run (PEP 668-safe, Ubuntu 24.04):\n"
+            "  pipx install 'rhodawk-bounty-hunter[agent]'\n"
+            "  # or, into the managed venv:\n"
+            "  ~/.rhodawk/venv/bin/pip install langgraph langchain-ollama\n"
             "Or use the built-in ReAct loop (default, no extra deps)."
         )
 
@@ -2876,7 +2880,11 @@ def _agent_preflight_backend(args, resolved_provider: str | None = None) -> None
     if getattr(args, "langgraph", False):
         if not _LANGGRAPH_OK:
             print(f"{RED}[Agent] LangGraph backend requested but not installed.{NC}")
-            print(f"{YELLOW}[Agent] Fix: pip install langgraph langchain-ollama{NC}")
+            print(f"{YELLOW}[Agent] Fix: pipx install 'rhodawk-bounty-hunter[agent]'"
+                  f"{NC}")
+            print(f"{YELLOW}[Agent]   (or: ~/.rhodawk/venv/bin/pip install "
+                  f"langgraph langchain-ollama — bare pip is PEP 668-blocked "
+                  f"on Ubuntu 24.04){NC}")
             sys.exit(1)
         if not _OLLAMA_OK:
             print(f"{RED}[Agent] The LangGraph backend still needs the ollama package.{NC}")
@@ -3333,6 +3341,10 @@ Token budget:
     if args.list_models:
         # v2.3.0: provider-aware listing over REST — preserves the Ollama
         # listing behavior without requiring the ollama package.
+        # B6-04: an unreachable provider or an HTTP 401 used to print
+        # "Available models via <provider> (0):" and exit 0 — the failure
+        # reason is now surfaced and the exit code is 1.
+        _list_error = None
         try:
             if _PROVIDERS_OK:
                 client = ToolCallingClient(provider=args.provider, model=args.model,
@@ -3345,12 +3357,16 @@ Token budget:
                 client = None
         except ProviderError as exc:
             print(f"{RED}[Agent] {exc}{NC}")
-            return
+            sys.exit(1)
         except Exception as e:
-            print(f"Cannot reach provider: {e}")
-            client = None
+            print(f"{RED}[Agent] Cannot reach provider: {e}{NC}")
+            sys.exit(1)
         if client is not None:
-            models = client.list_models()
+            models, _list_error = client.list_models_detailed()
+            if _list_error is not None:
+                print(f"{RED}[Agent] Model listing failed for provider "
+                      f"'{client.provider}': {_list_error}{NC}")
+                sys.exit(1)
             print(f"\nAvailable models via {client.provider} ({len(models)}):")
             for m in models:
                 marker = " ← recommended" if any(m.startswith(p.split(":")[0]) for p in
@@ -3362,11 +3378,56 @@ Token budget:
 
     if args.bump:
         session_dir, message = args.bump
-        bump_file = os.path.join(session_dir, "agent_bump.txt")
-        Path(bump_file).write_text(message.strip())
+        # B6-01: a typo'd/nonexistent session dir used to crash with a raw
+        # FileNotFoundError traceback at write_text(). Validate first —
+        # clean exit 2, zero traceback.
+        sdir = Path(session_dir).expanduser()
+        if not sdir.is_dir():
+            print(f"{RED}[Agent] Session directory not found: {session_dir}{NC}")
+            print(f"{YELLOW}[Agent] Pass the run's session directory (printed "
+                  f"at agent startup, e.g. "
+                  f"$RHODAWK_HOME/recon/<target>/sessions/<session-id>).{NC}")
+            sys.exit(2)
+        bump_file = sdir / "agent_bump.txt"
+        try:
+            bump_file.write_text(message.strip())
+        except OSError as exc:
+            print(f"{RED}[Agent] Cannot write bump file {bump_file}: {exc}{NC}")
+            sys.exit(2)
         print(f"[Bump] Wrote guidance to {bump_file}")
         print(f"[Bump] Agent will pick it up on next step.")
         return
+
+    if args.resume and not args.target:
+        # B6-04: README Workflow 4 runs `rhodawk-agent --resume <id>` without
+        # --target; the old flow dumped the entire --help screen and exited 1.
+        # Resolve the session from $RHODAWK_HOME/recon/*/sessions/<id> and
+        # infer the target when it matches exactly one run.
+        _home = Path(os.environ.get("RHODAWK_HOME", "").strip()
+                     or (Path.home() / ".rhodawk")).expanduser()
+        _recon_root = _home / "recon"
+        _matches = []
+        if _recon_root.is_dir():
+            for _tdir in sorted(_recon_root.iterdir()):
+                _sdir = _tdir / "sessions" / args.resume
+                if _sdir.is_dir():
+                    _matches.append(_sdir)
+        if len(_matches) == 1:
+            args.target = _matches[0].parent.parent.name
+            print(f"{DIM}[Agent] Resumed session {args.resume} — inferred "
+                  f"target: {args.target}{NC}", flush=True)
+        else:
+            if len(_matches) > 1:
+                print(f"{RED}[Agent] Ambiguous session id {args.resume} — found "
+                      f"under multiple targets:{NC}")
+                for _m in _matches:
+                    print(f"  {_m.parent.parent.name}")
+            else:
+                print(f"{RED}[Agent] Session not found: {args.resume}{NC}")
+            print(f"{YELLOW}[Agent] Look for session ids under "
+                  f"{_recon_root}/*/sessions/, or pass --target explicitly "
+                  f"with --resume.{NC}")
+            sys.exit(2)
 
     if not args.target:
         parser.print_help()
@@ -3446,17 +3507,56 @@ Token budget:
                   f"{os.environ.get('RHODAWK_RATE_LIMIT', '5.0')}){NC}", flush=True)
         else:
             domains = _split_patterns(args.domain)
+            excludes = _split_patterns(args.exclude_domain)
             if domains:
                 try:
                     scope_checker = ScopeChecker(
                         domains=domains,
-                        excluded_domains=_split_patterns(args.exclude_domain),
+                        excluded_domains=excludes,
                     )
                 except ScopeError as exc:
                     print(f"{RED}[Agent] Invalid scope configuration: {exc}{NC}")
                     print(f"{YELLOW}[Agent] Fix the --domain/--exclude-domain patterns "
                           f"and retry.{NC}")
                     sys.exit(2)
+                # B6-02: -d/-x IS a scope authority — enforce it on the
+                # target PRE-FLIGHT exactly like a signed --scope manifest
+                # does (audit row + SCOPE REFUSED + exit 3). The old flow
+                # built the checker but never checked args.target with it,
+                # so `-d '*.lab.local' -x admin.lab.local` happily connected
+                # to the LLM and started a session for an excluded target.
+                _expl = scope_checker.explain(args.target)
+                if not _expl.get("in_scope"):
+                    _reason = str(_expl.get("reason") or "out of scope")
+                    _audit_scope_event(
+                        args.target,
+                        f"target refused by -d/-x scope ({_reason})")
+                    print(f"{RED}[Agent] SCOPE REFUSED: {args.target} is not in "
+                          f"the --domain scope ({_reason}).{NC}")
+                    print(f"{YELLOW}[Agent] Refused pre-flight — no LLM contact, "
+                          f"no session directory created.{NC}")
+                    sys.exit(3)
+            elif excludes:
+                # Exclude-only (no allowlist): tool traffic stays fail-closed
+                # below, but an explicitly EXCLUDED target must still be
+                # refused up front (B6-02) instead of reaching the provider.
+                try:
+                    _excl_checker = ScopeChecker(
+                        domains=[args.target],
+                        excluded_domains=excludes,
+                    )
+                except ScopeError as exc:
+                    print(f"{RED}[Agent] Invalid scope configuration: {exc}{NC}")
+                    sys.exit(2)
+                if not _excl_checker.is_in_scope(args.target):
+                    _audit_scope_event(
+                        args.target,
+                        "target refused by --exclude-domain (pre-flight)")
+                    print(f"{RED}[Agent] SCOPE REFUSED: {args.target} is "
+                          f"excluded by --exclude-domain.{NC}")
+                    print(f"{YELLOW}[Agent] Refused pre-flight — no LLM contact, "
+                          f"no session directory created.{NC}")
+                    sys.exit(3)
 
         if scope_checker is None:
             print(f"{YELLOW}[Agent] No --scope / --domain given — every tool that "

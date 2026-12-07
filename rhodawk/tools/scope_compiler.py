@@ -1033,7 +1033,9 @@ def fetch_program_scope(handle_or_url: str, *, creds: dict | None = None,
 
 def compile_from_patterns(handle: str, allow_patterns, exclude_patterns=(),
                           *, output=None,
-                          program_name: str = "") -> dict:
+                          program_name: str = "",
+                          h1scope_csv=None, huntdeck_db=None,
+                          bbscope_cache=None) -> dict:
     """Seal a valid CompiledScopeManifest from explicit operator patterns.
 
     v2.3.2 (fix 10): `--sandbox` requires a compiled manifest, but
@@ -1044,6 +1046,13 @@ def compile_from_patterns(handle: str, allow_patterns, exclude_patterns=(),
     save() (SHA-256 chain) under auth_mode="cli_flags", exactly like the
     engine's ephemeral --scope-domain manifests.
 
+    B4-03: the reconciliation flags (--h1scope-csv/--huntdeck-db/
+    --bbscope-cache) used to be wired ONLY into compile_and_save — pattern
+    mode silently ignored them (exit 0, `sources: cli-patterns`, CSV
+    exclusions dropped). They now run through the SAME asymmetric merge as
+    platform-handle mode: allowlist intersection + denylist union, with
+    every dropped/extended pattern recorded in drift_audit.
+
     Returns the same redacted summary dict as compile_and_save."""
     allow = [str(p).strip() for p in (allow_patterns or []) if str(p).strip()]
     exclude = [str(p).strip() for p in (exclude_patterns or [])
@@ -1053,13 +1062,44 @@ def compile_from_patterns(handle: str, allow_patterns, exclude_patterns=(),
             "no allow patterns given — --domain/--patterns must name at "
             "least one in-scope host/CIDR (fail-closed: an empty "
             "allowlist authorizes nothing and is rejected)")
+
+    sources = ["cli-patterns (operator-supplied)"]
+    extra_sources: list[dict] = []
+    if h1scope_csv:
+        parsed = parse_h1scope_csv(h1scope_csv)
+        extra_sources.append({"name": f"h1scope-csv:{h1scope_csv}",
+                              **parsed})
+        sources.append(f"h1scope-csv:{h1scope_csv}")
+    if huntdeck_db:
+        parsed = parse_huntdeck_db(huntdeck_db)
+        extra_sources.append({"name": f"huntdeck-db:{huntdeck_db}",
+                              **parsed})
+        sources.append(f"huntdeck-db:{huntdeck_db} (sqlite read-only)")
+    if bbscope_cache:
+        parsed = parse_bbscope_cache(bbscope_cache)
+        extra_sources.append({"name": f"bbscope-cache:{bbscope_cache}",
+                              **parsed})
+        sources.append(f"bbscope-cache:{bbscope_cache} (-o tu)")
+
+    drift: list[dict] = []
+    if extra_sources:
+        allow, exclude, drift = _asymmetric_merge(allow, exclude,
+                                                  extra_sources)
+        if not allow:
+            raise ValueError(
+                "allowlist intersection dropped every --domain pattern — "
+                "the reconciliation source(s) list none of them as "
+                "in-scope (fail-closed: an empty allowlist authorizes "
+                "nothing and is rejected)")
+
     manifest = CompiledScopeManifest(
         program_handle=handle,
         program_name=program_name or f"cli patterns ({handle})",
         auth_mode="cli_flags",
-        sources=["cli-patterns (operator-supplied)"],
+        sources=sources,
         allow_patterns=allow,
         exclude_patterns=exclude,
+        drift_audit=drift,
     )
     paths = resolve_output_paths(handle, output)
     manifest.save(paths["primary"])
@@ -1084,7 +1124,7 @@ def compile_from_patterns(handle: str, allow_patterns, exclude_patterns=(),
         "manifest": str(paths["primary"]),
         "mirror": str(paths["mirror"]),
         "manifest_sha256": manifest.manifest_sha256[:16],
-        "drift_count": 0,
+        "drift_count": len(manifest.drift_audit),
     }
 
 
