@@ -192,6 +192,38 @@ def _gate(tool: str, args: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _target_precheck(target: str, source: str | None) -> dict[str, Any] | None:
+    """B7-01: fail closed when the resolved scope checker refuses the target.
+
+    The checker is the ONE scope authority (manifest exclude_patterns reach
+    it via ScopeChecker.from_manifest in POLICY.load_manifest) — but the old
+    active tools passed only the allow-patterns list downstream, so an
+    explicitly excluded host could be targeted through MCP while
+    `rhodawk recon` / `rhodawk-agent --scope` correctly exited 3 on it.
+    Every target-bearing tool runs this precheck after the policy gate; the
+    read-only rhodawk_scope_check instead REPORTS the verdict."""
+    checker = POLICY._checker
+    if checker is None or not str(target or "").strip():
+        return None
+    expl = checker.explain(target)
+    if expl.get("in_scope"):
+        return None
+    return {
+        "status": "denied",
+        "error": "OUT_OF_SCOPE",
+        "target": target,
+        "scope_source": source,
+        "reason": str(expl.get("reason") or f"{target} is out of scope"),
+        "domains": list(POLICY._domains or []),
+        "excluded": [str(d) for d in
+                     (getattr(checker, "excluded_domains", None) or [])],
+        "next_action": {
+            "fix": ("Target an in-scope asset, or recompile the scope "
+                    "manifest if this exclusion is wrong"),
+        },
+    }
+
+
 def _ann(*, read_only: bool = False, open_world: bool = False, destructive: bool = False):
     return ToolAnnotations(
         read_only_hint=read_only,
@@ -236,7 +268,11 @@ def rhodawk_research(
     denied = _gate("rhodawk_research", args)
     if denied:
         return denied
-    return redact_obj(adapters.research(target, mode, scope, approve=approve))
+    denied = _target_precheck(target, source)
+    if denied:
+        return denied
+    return redact_obj(adapters.research(target, mode, scope, approve=approve,
+                                        scope_checker=POLICY._checker))
 
 
 @mcp.tool(title="Scope check", annotations=_ann(read_only=True))
@@ -254,7 +290,9 @@ def rhodawk_scope_check(
     scope, source, denied = _resolve_scope(scope_domains, manifest_path)
     if denied:
         return denied
-    result = adapters.scope_check(target, scope)
+    # B7-01: pass the FULL checker (manifest exclude_patterns included) —
+    # a bare allowlist rebuild used to report an excluded host as in_scope.
+    result = adapters.scope_check(target, scope, checker=POLICY._checker)
     result["scope_source"] = source
     return redact_obj(result)
 
@@ -267,6 +305,8 @@ def rhodawk_get_scope(scope_domains: list[str] | None = None) -> dict[str, Any]:
     return {
         "status": "completed",
         "domains": list(POLICY._domains),
+        "excluded": [str(d) for d in
+                     (getattr(POLICY._checker, "excluded_domains", None) or [])],
         "authorized": sorted(POLICY.authorized),
         "discovered": sorted(POLICY.discovered),
         "summary": "Session scope snapshot",
@@ -295,6 +335,9 @@ def rhodawk_recon(
     if manifest_path:
         args["manifest_path"] = manifest_path
     denied = _gate("rhodawk_recon", args)
+    if denied:
+        return denied
+    denied = _target_precheck(target, source)
     if denied:
         return denied
     return redact_obj(adapters.run_recon(target, scope_checker=POLICY._checker))
@@ -338,6 +381,9 @@ def rhodawk_run_rtw_capability(
     if source == "domains":
         _audit_caller_scope("rhodawk_run_rtw_capability", capability_id,
                             target, scope)
+    denied = _target_precheck(target, source)
+    if denied:
+        return denied
     return redact_obj(
         adapters.run_rtw_capability(capability_id, target,
                                     scope_checker=POLICY._checker))
@@ -393,6 +439,9 @@ def rhodawk_hunt(
     denied = _gate("rhodawk_hunt", args)
     if denied:
         return denied
+    denied = _target_precheck(target, source)
+    if denied:
+        return denied
     return redact_obj(adapters.run_hunt(target, scope_checker=POLICY._checker))
 
 
@@ -427,6 +476,9 @@ def rhodawk_hunt_class(
     if manifest_path:
         args["manifest_path"] = manifest_path
     denied = _gate("rhodawk_hunt_class", args)
+    if denied:
+        return denied
+    denied = _target_precheck(target, source)
     if denied:
         return denied
     out = adapters.run_hunt(target, scope_checker=POLICY._checker)
@@ -491,6 +543,9 @@ def rhodawk_validate(
     if manifest_path:
         args["manifest_path"] = manifest_path
     denied = _gate("rhodawk_validate", args)
+    if denied:
+        return denied
+    denied = _target_precheck(target, source)
     if denied:
         return denied
     return redact_obj(adapters.get_validation(target))

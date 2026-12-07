@@ -3028,6 +3028,43 @@ def _proxy_chaos_test(args):
     argv = ["--mode", args.mode]
     if getattr(args, "scope", ""):
         argv += ["--scope", args.scope]
+
+    # B5-01: `--mode enclave` on the HOST (no $HTTP_PROXY from
+    # entrypoint-runner.sh, no --proxy-url) used to die with the incomplete
+    # "enclave mode requires $HTTP_PROXY ... or --proxy-url" line — and the
+    # obvious workaround (--proxy-url) LEAKS raw-socket IMDS checks because
+    # the host is not air-gapped. Two safe routes, in order:
+    #   1. --scope resolves to an ACTIVE enclave runner -> auto-exec inside
+    #      it (same flow as `rhodawk proxy exec`);
+    #   2. otherwise an actionable hint for the air-gapped routes.
+    if (str(getattr(args, "mode", "")) == "enclave"
+            and not os.environ.get("HTTP_PROXY")
+            and not os.environ.get("http_proxy")
+            and not getattr(args, "proxy_url", "")):
+        scope = getattr(args, "scope", "") or ""
+        if scope:
+            try:
+                enclave_mod = _import_proxy_module("enclave")
+                orch = enclave_mod.EnclaveOrchestrator()
+                info(f"Scope '{scope}' resolves to an active enclave runner "
+                     f"— exec-ing the chaos test inside the air-gapped "
+                     f"runner...")
+                rc = orch.exec_in_runner(
+                    scope, ["rhodawk", "proxy", "chaos-test", *argv])
+                sys.exit(rc)
+            except SystemExit:
+                raise
+            except Exception as exc:  # noqa: BLE001 — hint path below
+                warn(f"Auto-exec into the enclave runner failed: {exc}")
+        err("Enclave chaos-test must run INSIDE the air-gapped runner — "
+            "the host has no $HTTP_PROXY and --proxy-url would leak the "
+            "raw-socket IMDS probes onto a non-air-gapped network.")
+        err("Run it via the runner, e.g.:")
+        err("  rhodawk proxy exec --scope <handle> -- rhodawk proxy "
+            "chaos-test --mode enclave --scope <handle>")
+        err("  (or the host receipt script: sudo bash scripts/verify_zero_leakage.sh)")
+        sys.exit(2)
+
     if getattr(args, "policy", ""):
         argv += ["--policy", args.policy]
     if getattr(args, "proxy_url", ""):

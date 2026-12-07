@@ -147,20 +147,36 @@ def _safe_under(base: Path, *parts: str) -> Path:
     return candidate
 
 
-def scope_check(target: str, domains: list[str], excluded: list[str] | None = None) -> dict[str, Any]:
+def scope_check(target: str, domains: list[str], excluded: list[str] | None = None,
+                checker=None) -> dict[str, Any]:
+    """B7-01: honor the FULL scope — allow AND exclude patterns.
+
+    The server passes the policy engine's ScopeChecker (built by
+    ScopeChecker.from_manifest, which carries manifest.exclude_patterns)
+    via `checker`; a bare domains list rebuilds an allow-only checker,
+    which is what let an explicitly excluded host (e.g. admin.lab.local
+    under --exclude admin.lab.local) come back in_scope: true. Out-of-scope
+    verdicts now carry an explicit `reason` from the checker's explain()."""
     _sys_path()
     from tools.scope_checker import ScopeChecker
 
-    checker = ScopeChecker(domains=domains, excluded_domains=excluded)
-    ok = checker.is_in_scope(target)
-    return {
+    if checker is None:
+        checker = ScopeChecker(domains=domains, excluded_domains=excluded)
+    expl = checker.explain(target)
+    ok = bool(expl.get("in_scope"))
+    excl = [str(d) for d in (getattr(checker, "excluded_domains", None) or [])]
+    out = {
         "status": "completed",
         "target": target,
-        "scope": {"status": "authorized" if ok else "out_of_scope", "domains": domains},
+        "scope": {"status": "authorized" if ok else "out_of_scope",
+                  "domains": list(domains), "excluded": excl},
         "in_scope": ok,
         "summary": f"{target} is {'in' if ok else 'OUT OF'} scope",
         "next_action": "continue" if ok else "stop",
     }
+    if not ok:
+        out["reason"] = str(expl.get("reason") or f"{target} is out of scope")
+    return out
 
 
 def run_recon(target: str, *, timeout: int = 600, scope_checker=None) -> dict[str, Any]:
@@ -601,15 +617,24 @@ def research(
     domains: list[str],
     *,
     approve: bool = False,
+    scope_checker=None,
 ) -> dict[str, Any]:
-    """High-level workflow stages — does not auto-run everything."""
+    """High-level workflow stages — does not auto-run everything.
+
+    B7-01: `scope_checker` (the policy engine's ScopeChecker, including
+    manifest exclude_patterns) takes precedence over a rebuild from the
+    bare domains list — the old rebuild silently dropped exclusions for
+    every research stage."""
     mode = (mode or "RECON").upper()
-    checker = _build_checker(domains)
+    checker = scope_checker if scope_checker is not None else _build_checker(domains)
     stages: list[dict[str, Any]] = []
     out: dict[str, Any] = {
         "status": "completed",
         "target": target,
-        "scope": {"status": "authorized", "domains": domains},
+        "scope": {"status": "authorized", "domains": domains,
+                  "excluded": [str(d) for d in
+                               (getattr(checker, "excluded_domains", None)
+                                or [])]},
         "research": {"stage": mode.lower()},
         "findings": [],
         "leads": [],

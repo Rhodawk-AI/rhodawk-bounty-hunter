@@ -438,14 +438,29 @@ class ToolCallingClient:
         )
 
     def list_models(self) -> list[str]:
-        """Best-effort model listing for `rhodawk-agent --list-models`."""
+        """Best-effort model listing for `rhodawk-agent --list-models`.
+
+        B6-04: the bare list swallowed connection/auth failures (the CLI then
+        printed "Available models via <provider> (0):" and exited 0). Use
+        list_models_detailed() when the failure reason must be surfaced."""
+        models, _reason = self.list_models_detailed()
+        return models
+
+    def list_models_detailed(self) -> tuple[list[str], str | None]:
+        """Return (models, failure_reason) — reason is None on success.
+
+        B6-04: distinguishes a genuinely empty model list from an
+        unreachable provider or an HTTP 401, so `--list-models` can exit
+        non-zero with a clear error instead of pretending success."""
         try:
             if self.family == "ollama":
                 status, body, _ = self._request(
                     "GET", f"{self.base_url}/api/tags", headers={}, payload=None)
                 if status != 200:
-                    return []
-                return [m.get("name", "") for m in body.get("models", []) if m.get("name")]
+                    return [], (f"provider returned HTTP {status} for "
+                                f"{self.base_url}/api/tags")
+                return ([m.get("name", "") for m in body.get("models", [])
+                         if m.get("name")], None)
             if self.family == "gemini":
                 status, body, _ = self._request(
                     "GET",
@@ -454,19 +469,22 @@ class ToolCallingClient:
                     payload=None,
                 )
                 if status != 200:
-                    return []
-                return [m.get("name", "").removeprefix("models/")
-                        for m in body.get("models", []) if m.get("name")]
+                    return [], (f"provider returned HTTP {status} for "
+                                f"{self.base_url}/models (check the API key)")
+                return ([m.get("name", "").removeprefix("models/")
+                         for m in body.get("models", []) if m.get("name")], None)
             # openai-compat + anthropic both expose GET /models
             headers = self._auth_headers()
             status, body, _ = self._request("GET", f"{self.base_url}/models",
                                             headers=headers, payload=None)
             if status != 200:
-                return []
+                return [], (f"provider returned HTTP {status} for "
+                            f"{self.base_url}/models (check the API key)")
             data = body.get("data", body.get("models", []))
-            return [m.get("id") or m.get("name", "") for m in data if isinstance(m, dict)]
-        except Exception:  # noqa: BLE001 - listing is best-effort
-            return []
+            return ([m.get("id") or m.get("name", "") for m in data
+                     if isinstance(m, dict)], None)
+        except Exception as exc:  # noqa: BLE001 - listing is best-effort
+            return [], str(exc)
 
     # ── HTTP core with bounded backoff ───────────────────────────────────
 
