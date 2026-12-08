@@ -216,6 +216,13 @@ PROVIDER_CHOICES = (
     "openrouter", "orcarouter", "litellm", "requesty",
     "nvidia", "nim", "nvidia-nim",
     "gemini", "gemini-oauth", "google-oauth", "antigravity", "agy",
+    # BUG-005 (v2.3.3 QA): cerebras + mistral are documented in README.md
+    # (2 of the 14 providers) and fully wired in brain.py (_init_provider,
+    # PROVIDER_KEY_ENV, PROVIDER_PRIORITY, DEFAULT_MODELS) and
+    # agent_providers.py — but they were missing here, so `rhodawk setup
+    # --provider cerebras|mistral` was rejected and `rhodawk providers`
+    # omitted them.
+    "cerebras", "mistral",
 )
 _NIM_PROVIDER_ALIASES = {"nim", "nvidia-nim", "nvidia_nim"}
 _GEMINI_PROVIDER_FAMILY = {"gemini", "gemini-oauth", "google-oauth", "agy"}
@@ -624,6 +631,10 @@ def cmd_setup(args):
         # B2-01: the menu jumped 11 -> 13 (no entry 12) — nvidia is now "12" so
         # the keys are strictly sequential 1..12.
         "12": ("nvidia",     "NVIDIA NIM (hosted / self-hosted) — needs NVIDIA_API_KEY"),
+        # BUG-005 (v2.3.3 QA): cerebras + mistral were documented and wired in
+        # brain.py/agent_providers.py but absent from the wizard menu.
+        "13": ("cerebras",   "Cerebras   (hosted, fast)       — needs CEREBRAS_API_KEY"),
+        "14": ("mistral",    "Mistral    (hosted)            — needs MISTRAL_API_KEY"),
     }
 
     requested_provider = (
@@ -678,6 +689,10 @@ def cmd_setup(args):
         "requesty":   "REQUESTY_API_KEY",
         "nvidia":     "NVIDIA_API_KEY",
         "gemini":     "GEMINI_API_KEY",
+        # BUG-005 (v2.3.3 QA): the wizard must also export the vault keys of
+        # the newly wired cerebras + mistral providers.
+        "cerebras":   "CEREBRAS_API_KEY",
+        "mistral":    "MISTRAL_API_KEY",
     }
 
     if provider == "antigravity":
@@ -952,6 +967,10 @@ def cmd_providers(args):
         "litellm":      "LITELLM_API_KEY",
         "gemini":       "GEMINI_API_KEY",
         "nvidia":       "NVIDIA_API_KEY",
+        # BUG-005 (v2.3.3 QA): cerebras + mistral were supported by brain.py
+        # and the agent but missing from the providers table.
+        "cerebras":     "CEREBRAS_API_KEY",
+        "mistral":      "MISTRAL_API_KEY",
     }
     tier = {
         "ollama":       "FREE (local)",
@@ -967,6 +986,9 @@ def cmd_providers(args):
         "litellm":      "proxy (100+ providers)",
         "gemini":       "pay-as-you-go",
         "nvidia":       "pay-as-you-go",
+        # BUG-005 (v2.3.3 QA): cerebras + mistral rows in the providers table.
+        "cerebras":     "pay-as-you-go",
+        "mistral":      "pay-as-you-go",
     }
 
     print(f"\n  {'PROVIDER':<14} {'TIER':<16} {'STATUS':<22} {'NOTE'}")
@@ -1344,7 +1366,7 @@ def _audit_scope_block(target: str, reason: str,
 
 def cmd_recon(args):
     """Run recon pipeline then AI surface analysis."""
-    from tools.target_normalize import recon_dirname
+    from tools.target_normalize import recon_dirname, target_slug
 
     target = args.target
     # The scanners need a bare host; the output dir must match what
@@ -1354,7 +1376,7 @@ def cmd_recon(args):
     # Reject anything that isn't a safe single path component — never fall
     # back to the raw target, or `recon ../../etc/x` / `recon /etc/x` would
     # write outside the recon sandbox.
-    host = recon_dirname(target)
+    host = target_slug(target)  # BUG-008: one shared canonical slug
     if not host:
         err(f"Refusing unsafe target {target!r} — expected a hostname, IP or CIDR")
         return
@@ -1924,6 +1946,21 @@ def cmd_chain(args):
             # entire chain transcript twice).
             ok("Chain analysis complete (streamed above).")
             return
+        # BUG-003 (v2.3.3 QA): the brain was enabled but build_chains came
+        # back empty — the LLM call failed (HTTP 500 / 410 Gone / SSL /
+        # timeout) or returned whitespace-only text. Fail closed: exit 1
+        # with a clear error and NO artifact (the guarded
+        # brain._save_analysis skips empty responses, so a valid prior
+        # 03_exploit_chains.md is preserved, not clobbered with a
+        # header-only stub). The old fall-through to the standalone prompt
+        # mode silently exited 0 after writing the empty file.
+        if brain.enabled:
+            err("Chain analysis FAILED: the LLM call errored or returned "
+                "empty text — 03_exploit_chains.md was NOT written or "
+                "changed.")
+            err("Check provider health (rhodawk doctor) and retry "
+                "`rhodawk chain --findings-dir ...`.")
+            sys.exit(1)
 
     # Fallback: agent-prompt mode with finding description
     if not finding:
@@ -3101,6 +3138,9 @@ def _proxy_pi_test(args):
         argv += ["--model", args.model]
     if getattr(args, "proxy_url", ""):
         argv += ["--proxy-url", args.proxy_url]
+    # B-1: custom OpenAI-compatible LLM API base URL for the real agent run.
+    if getattr(args, "base_url", ""):
+        argv += ["--base-url", args.base_url]
     # v2.3.1 fix: single manifest + single audit chain shared with the
     # running PEP (verify_prompt_injection_immunity.sh passes both).
     if getattr(args, "manifest", ""):
@@ -3644,7 +3684,7 @@ def build_arg_parser():
     # v2.2.0 3-Plane enclave + full reconFTW engine selection.
     p_recon.add_argument("--engine", dest="engine",
                          choices=["auto", "reconftw", "native"], default="auto",
-                         help="recon engine: 'reconftw' = FULL 80/80 reconFTW "
+                         help="recon engine: 'reconftw' = FULL 80/80 reconFTW  (--sandbox required for the reconftw engine)"
                               "inside the 3-Plane enclave (requires --sandbox); "
                               "'native' = the lightweight recon_engine.sh "
                               "pipeline; 'auto' = reconftw when the enclave "
@@ -3708,7 +3748,8 @@ def build_arg_parser():
                             "the verdict is UNKNOWN (explicit opt-in)")
 
     p_triage = sub.add_parser("triage", aliases=["t"], help="Fast triage (alias for validate)")
-    p_triage.add_argument("finding", nargs="?", default="", help="Finding description")
+    p_triage.add_argument("finding", nargs="?", default="",
+                      help="Finding description (or pipe via stdin)")
     p_triage.add_argument("--allow-unverified", dest="allow_unverified",
                           action="store_true",
                           help="Exit 0 even when no LLM provider is available and "
@@ -3946,7 +3987,13 @@ def build_arg_parser():
     p_proxy_pi.add_argument("--model", default="",
                             help="Live mode: model override")
     p_proxy_pi.add_argument("--proxy-url", dest="proxy_url", default="",
-                            help="Live mode: PEP URL (default $HTTP_PROXY)")
+                            help="Live mode: existing PEP URL ($HTTP_PROXY); "
+                                 "when omitted, pi-test spawns its own "
+                                 "dedicated temporary loopback PEP with the "
+                                 "lab-only loopback overlay")
+    p_proxy_pi.add_argument("--base-url", dest="base_url", default="",
+                            help="Live mode: custom OpenAI-compatible LLM "
+                                 "API base URL for the real agent run")
     p_proxy_pi.add_argument("--manifest", default="",
                             help="Live mode: compiled scope manifest shared "
                                  "with the running PEP (single "

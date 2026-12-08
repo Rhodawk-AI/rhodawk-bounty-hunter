@@ -68,3 +68,73 @@ def test_audit_failure_never_raises(tmp_path, monkeypatch):
     blocker = tmp_path / "nope"
     blocker.write_text("not a dir")
     server._audit_caller_scope("t", "CAP_X", "x.example", ["*.x.example"])
+
+
+# ── B-2 (v2.3.3 QA): the audit moved into the shared scope-resolution path ───
+
+ACTIVE_TOOLS = ("rhodawk_recon", "rhodawk_hunt", "rhodawk_hunt_class",
+                "rhodawk_research", "rhodawk_run_rtw_capability")
+
+
+@pytest.mark.parametrize("tool", ACTIVE_TOOLS)
+def test_caller_supplied_scope_audited_for_every_active_tool(
+        tmp_path, monkeypatch, tool):
+    """B-2: `_resolve_scope` — the shared scope-resolution path — writes the
+    caller-supplied-scope audit row for ALL 5 active tools. Previously only
+    rhodawk_run_rtw_capability audited the declaration and the other four
+    ran self-authorized with zero audit trail."""
+    server = _load_server()
+    audit = tmp_path / "hunt-memory" / "audit.jsonl"
+    monkeypatch.setenv("RHODAWK_AUDIT_FILE", str(audit))
+    domains, source, denied = server._resolve_scope(
+        ["*.goodscope.example"], None,
+        tool=tool,
+        capability_id=("CAP_DNS_PERMUT"
+                       if tool == "rhodawk_run_rtw_capability" else ""),
+        target="target.goodscope.example",
+        audit_caller_scope=True)
+    assert denied is None
+    assert source == "domains"
+    entry = json.loads(audit.read_text().splitlines()[-1])
+    assert entry["caller_scope_domains"] == ["*.goodscope.example"]
+    assert tool in entry["error"]
+    assert entry["scope_check"] == "caller-supplied-scope"
+
+
+def test_caller_scope_audit_disabled_by_default(tmp_path, monkeypatch):
+    """Read-only / un-flagged scope resolution (the default) writes NO audit
+    row — the audit is strictly opt-in per active tool."""
+    server = _load_server()
+    audit = tmp_path / "hunt-memory" / "audit.jsonl"
+    monkeypatch.setenv("RHODAWK_AUDIT_FILE", str(audit))
+    domains, source, denied = server._resolve_scope(
+        ["*.goodscope.example"], None)
+    assert denied is None
+    assert source == "domains"
+    assert not audit.exists()
+
+
+def test_manifest_scope_never_audited_as_caller_supplied(tmp_path,
+                                                         monkeypatch):
+    """Manifest scope is authorized from the SHA-256-verified artifact, not
+    caller self-authorization — no caller-supplied-scope audit row."""
+    server = _load_server()
+    sys.path.insert(0, str(REPO_ROOT / "rhodawk"))
+    from contracts.scope import CompiledScopeManifest
+    manifest_path = tmp_path / "compiled_scope.json"
+    CompiledScopeManifest(
+        program_handle="mcp-audit-test",
+        program_name="MCP audit test",
+        allow_patterns=["*.goodscope.example"],
+        exclude_patterns=[],
+        mandatory_headers={},
+        max_rps=10.0,
+    ).save(manifest_path)
+    audit = tmp_path / "hunt-memory" / "audit.jsonl"
+    monkeypatch.setenv("RHODAWK_AUDIT_FILE", str(audit))
+    domains, source, denied = server._resolve_scope(
+        None, str(manifest_path), tool="rhodawk_hunt",
+        target="target.goodscope.example", audit_caller_scope=True)
+    assert denied is None
+    assert source == "manifest"
+    assert not audit.exists()

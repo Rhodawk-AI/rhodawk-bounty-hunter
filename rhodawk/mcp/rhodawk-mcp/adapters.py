@@ -109,13 +109,29 @@ _RECON_URL_FILES = (
 )
 
 
+def _recon_dir_for(target: str) -> Path:
+    """BUG-008 (v2.3.3 QA): the MCP server used to key recon dirs on the RAW
+    caller-supplied target string, so `127.0.0.1:8080` landed in
+    ``recon/127.0.0.1:8080`` while the CLI keyed ``recon/127.0.0.1_8080`` —
+    the same target, two different artifact trees. Route EVERY derivation
+    through the ONE shared canonical slug (tools.target_normalize.target_slug,
+    the same helper engine.py uses); unsafe targets raise UnsafeTargetError
+    exactly like a path-escape attempt."""
+    _sys_path()
+    from tools.target_normalize import target_slug
+    slug = target_slug(target)
+    if not slug:
+        raise UnsafeTargetError(f"unsafe target: {target!r}")
+    return _safe_under(_recon_root(), slug)
+
+
 def _filter_recon_to_scope(target: str, checker) -> dict[str, int]:
     """Drop out-of-scope URLs from recon files in place. Returns per-file counts.
     No-op when checker is None (caller decides fail-closed behavior separately)."""
     dropped: dict[str, int] = {}
     if checker is None:
         return dropped
-    recon_dir = _recon_root() / target
+    recon_dir = _recon_dir_for(target)
     for parts in _RECON_URL_FILES:
         f = recon_dir.joinpath(*parts)
         if not f.is_file():
@@ -189,7 +205,7 @@ def run_recon(target: str, *, timeout: int = 600, scope_checker=None) -> dict[st
     if not script.exists():
         return {"status": "failed", "error": "RESEARCH_FAILED", "reason": "recon_engine.sh missing"}
     try:
-        recon_dir = _safe_under(_recon_root(), target)
+        recon_dir = _recon_dir_for(target)
     except UnsafeTargetError as exc:
         return {"status": "failed", "error": "INVALID_TARGET", "reason": str(exc)}
     # B-1: was os.environ.copy() unredacted — vault/platform/LLM secrets
@@ -284,7 +300,7 @@ def read_recon_file(target: str, relative: str, limit: int = 50) -> dict[str, An
     # Both `target` and `relative` are untrusted; contain the joined path so it
     # cannot become an arbitrary-file-read primitive outside the recon root.
     try:
-        path = _safe_under(_recon_root(), target, relative)
+        path = _safe_under(_recon_dir_for(target), relative)
     except UnsafeTargetError as exc:
         return {"status": "failed", "error": "INVALID_TARGET", "reason": str(exc), "target": target}
     if not path.exists():

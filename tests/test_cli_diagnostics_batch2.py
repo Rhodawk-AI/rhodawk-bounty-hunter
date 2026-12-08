@@ -170,7 +170,7 @@ class TestB201SetupNonTtyAndMenu:
                             getattr(t, "id", None) == "providers"
                             for t in sub.targets):
                         keys = [k.value for k in sub.value.keys]
-        assert keys == [str(i) for i in range(1, 13)], keys
+        assert keys == [str(i) for i in range(1, 15)], keys
 
 
 # ── B2-02: status ignores -p/-m + false "not configured" ─────────────────────

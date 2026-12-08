@@ -61,7 +61,19 @@ def initial_host_blocked(url: str) -> bool:
     went out unchecked. Verifiers and the PoC bundler now call this before
     opening any socket, closing the hop-0 SSRF seam."""
     try:
-        return is_blocked_host(urlparse(url).hostname)
+        raw = str(url or "").strip()
+        scheme_pos = raw.find("://")
+        if scheme_pos != -1:
+            authority = raw[scheme_pos + 3:].split("/", 1)[0].split(
+                "?", 1)[0].split("#", 1)[0]
+            if (authority.count(":") >= 2 and not authority.startswith("[")
+                    and not authority.endswith("]")):
+                raw = (raw[:scheme_pos + 3] + "[" + authority + "]"
+                       + raw[scheme_pos + 3 + len(authority):])
+        host = urlparse(raw).hostname
+        if host is None:
+            return True  # unparseable -> fail closed
+        return is_blocked_host(host)
     except ValueError:
         return True
 

@@ -32,6 +32,7 @@ __all__ = [
     "is_safe_host",
     "safe_target_dirname",
     "recon_dirname",
+    "target_slug",
 ]
 
 _SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.\-]*://", re.IGNORECASE)
@@ -176,13 +177,16 @@ def safe_target_dirname(raw: str) -> str | None:
     return host if is_safe_host(host) else None
 
 
-def recon_dirname(raw: str) -> str | None:
-    """Output-directory key for a recon run: the normalized host, suffixed
-    with ``_<port>`` when the target carries an explicit port (C10 —
-    ``127.0.0.1:8082`` and ``127.0.0.1:8083`` previously collided on the bare
-    host name and overwrote each other's artifacts). Portless targets keep
-    today's bare-host name. Returns None for anything unsafe (same contract
-    as safe_target_dirname — None means reject the target)."""
+def target_slug(raw: str) -> str | None:
+    """BUG-008 (v2.3.3 QA): THE canonical target -> artifact-directory slug,
+    shared by the CLI (engine.py), the MCP server (mcp/rhodawk-mcp/adapters
+    .py) and recon_engine.sh (which keys its standalone default the same way
+    via this helper). The normalized host, suffixed with ``_<port>`` when the
+    target carries an explicit port (C10 — ``127.0.0.1:8082`` and
+    ``127.0.0.1:8083`` previously collided on the bare host name and
+    overwrote each other's artifacts); portless targets keep the bare-host
+    name. Returns None for anything unsafe (same contract as
+    safe_target_dirname — None means reject the target)."""
     host, port = normalize_target(raw)
     if not host or not is_safe_host(host):
         return None
@@ -190,6 +194,12 @@ def recon_dirname(raw: str) -> str | None:
         candidate = f"{host}_{port}"
         return candidate if is_safe_host(candidate) else None
     return host
+
+
+def recon_dirname(raw: str) -> str | None:
+    """Backwards-compatible alias for :func:`target_slug` — the recon output
+    directory key and the canonical slug are the SAME mapping."""
+    return target_slug(raw)
 
 
 if __name__ == "__main__":  # tiny CLI for shell/debug parity checks
