@@ -30,10 +30,14 @@ Four fixes, one regression area each:
     died with "[FTL] Could not run nuclei: no templates provided for scan"
     because Dockerfile.runner baked the nuclei binary but NO template
     corpus. The runner now bakes nuclei-templates at build time into a
-    root-owned WORLD-READABLE /opt/nuclei-templates and points UID 10002 at
-    them via $HOME/.config/nuclei/config.yaml (templates-directory) —
-    offline resolution for bare `nuclei` invocations in both scripts, with
-    build-time fail-closed verification.
+    root-owned WORLD-READABLE /opt/nuclei-templates and wires UID 10002 to
+    them the way nuclei v3 actually resolves templates (live-Docker
+    follow-up: a bare `templates-directory:` config.yaml key is ignored —
+    the real wiring is ~/.config/nuclei/.templates-config.json with the
+    `nuclei-templates-directory` JSON key plus the default
+    $HOME/nuclei-templates symlink) — and the build FAILS CLOSED unless
+    `nuclei -tl` run AS hunter (su hunter -c) resolves >100 templates and
+    the exact Check 2 selector (`-tags sqli`) matches >0.
   Fix 4 (EOL NVIDIA NIM model): qwen/qwen2.5-coder-32b-instruct returned
     HTTP 410 Gone (retired 2026-05-12) — removed from every catalog /
     default / doc; the active nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
@@ -44,6 +48,7 @@ Four fixes, one regression area each:
 from __future__ import annotations
 
 import json
+import re
 import socket
 import struct
 import subprocess
@@ -273,14 +278,62 @@ class TestFix3RunnerNucleiTemplates:
         # world-readable for UID 10002, root-owned (read-only for hunter)
         assert "chmod -R a+rX /opt/nuclei-templates" in runner
         assert "chown -R root:root /opt/nuclei-templates" in runner
-        # offline resolution: nuclei config points the hunter user at the
-        # corpus (bare `nuclei` calls in vuln_scanner.sh / recon_engine.sh)
-        assert "templates-directory: /opt/nuclei-templates" in runner
+        # nuclei v3 resolution wiring (live-Docker follow-up): nuclei v3
+        # IGNORES a bare `templates-directory:` config.yaml key — the real
+        # wiring is .templates-config.json (JSON key nuclei-templates-
+        # directory, what `nuclei -ut` persists) PLUS the default path
+        # $HOME/nuclei-templates (symlinked to /opt)
+        assert ("ln -sfn /opt/nuclei-templates "
+                "/home/hunter/nuclei-templates") in runner
+        assert ("/home/hunter/.config/nuclei/.templates-config.json"
+                in runner)
+        assert ('{"nuclei-templates-directory": "/opt/nuclei-templates"}'
+                in runner)
+        assert "nuclei-templates-directory: /opt/nuclei-templates" in runner
         assert "/home/hunter/.config/nuclei/config.yaml" in runner
+        # the ignored key from the first wiring attempt must be gone (the
+        # corrected key starts with `nuclei-`, so anchor on the line start)
+        assert "\ntemplates-directory: /opt/nuclei-templates" not in runner
+        # /opt stays root-owned: the symlink is never chown'ed -R (that
+        # would dereference and hand /opt to hunter)
+        assert "chown -R hunter:hunter /home/hunter/nuclei-templates" \
+            not in runner
+        assert "chown -R hunter:hunter /home/hunter/.config" in runner
         # fail-closed build verification: corpus present AND world-readable
         assert "-perm -004" in runner
         assert "not world-readable (UID ${HUNTER_UID})" in runner
         assert "shipped only $T nuclei templates" in runner
+
+    def test_build_time_nuclei_tl_check_runs_as_hunter(self):
+        """The build must verify template resolution the way the live defect
+        manifested: AS UID 10002, `nuclei -tl` resolves >100 templates AND
+        the SQLi selector vuln_scanner.sh Check 2 uses (`-tags sqli`)
+        matches >0 — /opt existing but nuclei-as-hunter seeing 0 templates
+        is exactly the bug this check turns into a build failure."""
+        runner = "FROM python:3.12-slim" + \
+            RUNNER_DF.split("FROM python:3.12-slim", 1)[1]
+        assert "su hunter -c 'nuclei -tl 2>/dev/null'" in runner
+        assert "${NUCLEI_TOTAL:-0}" in runner and "-le 100" in runner
+        assert "nuclei -tl as UID ${HUNTER_UID} resolves only" in runner
+        # Check 2's selector is exercised at build time, not just the total
+        assert "su hunter -c 'nuclei -tl -tags sqli 2>/dev/null'" in runner
+        assert "${NUCLEI_SQLI:-0}" in runner and "-le 0" in runner
+        # the verification runs as root-side build steps, before USER hunter
+        assert runner.index("su hunter -c 'nuclei -tl") < \
+            runner.index("\nUSER hunter")
+
+    def test_build_check_selector_matches_vuln_scanner_check2(self):
+        """The Dockerfile's `-tags sqli` build check must use the EXACT
+        selector vuln_scanner.sh Check 2 invokes nuclei with — a divergent
+        selector would green-light a build whose Check 2 still dies with
+        'no templates provided for scan'."""
+        vuln = (PKG_ROOT / "tools" / "vuln_scanner.sh").read_text(
+            encoding="utf-8")
+        m = re.search(r"nuclei -l [^\n]*-tags (\S+)", vuln)
+        assert m, "vuln_scanner.sh Check 2 nuclei selector not found"
+        check2_selector = m.group(1)
+        assert check2_selector == "sqli"
+        assert f"nuclei -tl -tags {check2_selector} 2>/dev/null" in RUNNER_DF
 
     def test_provision_happens_before_user_switch_and_home_is_pinned(self):
         runner = "FROM python:3.12-slim" + \

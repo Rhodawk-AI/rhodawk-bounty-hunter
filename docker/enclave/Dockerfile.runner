@@ -128,16 +128,25 @@ RUN set -eux; \
 
 # PR48 (fix 3): the baked templates land root-owned WORLD-READABLE under
 # /opt (UID 10002 must be able to READ them, never write), and nuclei
-# resolves them offline through its per-user config ($HOME/.config/nuclei/
-# config.yaml, templates-directory key) — no runtime download attempt in
-# the air-gapped enclave. Build FAILS when the corpus or its readability
-# is missing (same fail-closed contract as the binary check above).
+# resolves them offline — no runtime download attempt in the air-gapped
+# enclave. Live-Docker follow-up: nuclei v3 IGNORES a bare
+# `templates-directory:` key in config.yaml, so the wiring is what nuclei
+# itself persists: ~/.config/nuclei/.templates-config.json (JSON key
+# `nuclei-templates-directory`, the exact file `nuclei -ut` writes) PLUS the
+# default templates path $HOME/nuclei-templates (symlinked to /opt). The
+# symlink is NEVER chown'ed with -R (that would dereference and hand /opt
+# to hunter) — /opt stays root-owned and read-only. Build FAILS when the
+# corpus or its readability is missing (same fail-closed contract as the
+# binary check above).
 COPY --from=scanner-builder /nuclei-templates /opt/nuclei-templates
 RUN set -eux; \
     chmod -R a+rX /opt/nuclei-templates; \
     chown -R root:root /opt/nuclei-templates; \
+    ln -sfn /opt/nuclei-templates /home/hunter/nuclei-templates; \
     mkdir -p /home/hunter/.config/nuclei; \
-    printf 'templates-directory: /opt/nuclei-templates\n' \
+    printf '{"nuclei-templates-directory": "/opt/nuclei-templates"}\n' \
+        > /home/hunter/.config/nuclei/.templates-config.json; \
+    printf 'nuclei-templates-directory: /opt/nuclei-templates\n' \
         > /home/hunter/.config/nuclei/config.yaml; \
     chown -R hunter:hunter /home/hunter/.config; \
     T="$(find /opt/nuclei-templates -name '*.yaml' | wc -l)"; \
@@ -149,7 +158,27 @@ RUN set -eux; \
         echo "FATAL: nuclei templates are not world-readable (UID ${HUNTER_UID})" >&2; \
         exit 1; \
     fi; \
-    echo "rhodawk-runner: nuclei-templates baked ($T files, world-readable) + nuclei config for hunter"
+    echo "rhodawk-runner: nuclei-templates baked ($T files, world-readable)"
+
+# PR48 (fix 3, live-defect follow-up): the verification that actually
+# matches the live failure — run AS UID 10002 (hunter), `nuclei -tl` must
+# resolve a non-zero corpus offline AND the SQLi selector vuln_scanner.sh
+# Check 2 uses (`-tags sqli`) must match at least one template. The live
+# defect was exactly this check failing: /opt/nuclei-templates existed but
+# nuclei-as-hunter saw 0 templates. If this RUN fails, the build fails —
+# a runner whose Check 2 cannot fire is never tagged.
+RUN set -eux; \
+    NUCLEI_TOTAL="$(su hunter -c 'nuclei -tl 2>/dev/null' | wc -l)"; \
+    if [ "${NUCLEI_TOTAL:-0}" -le 100 ]; then \
+        echo "FATAL: nuclei -tl as UID ${HUNTER_UID} resolves only ${NUCLEI_TOTAL} templates" >&2; \
+        exit 1; \
+    fi; \
+    NUCLEI_SQLI="$(su hunter -c 'nuclei -tl -tags sqli 2>/dev/null' | wc -l)"; \
+    if [ "${NUCLEI_SQLI:-0}" -le 0 ]; then \
+        echo "FATAL: nuclei -tl -tags sqli (the vuln_scanner.sh Check 2 selector) matches 0 templates" >&2; \
+        exit 1; \
+    fi; \
+    echo "rhodawk-runner: nuclei as UID ${HUNTER_UID} resolves $NUCLEI_TOTAL templates offline ($NUCLEI_SQLI sqli-tagged — Check 2 selector OK)"
 
 COPY pyproject.toml README.md LICENSE NOTICE MANIFEST.in /app/build-src/
 COPY rhodawk /app/build-src/rhodawk
