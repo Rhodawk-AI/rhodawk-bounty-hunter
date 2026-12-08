@@ -3,6 +3,45 @@
 All notable changes to RhodawkAI Bounty Hunter are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [2.3.4] — 2026-12-08
+
+Highlights: **release-prepare bump** consolidating PR #46 (packaging),
+PR #47 (enclave & reconFTW) and PR #48 (security & live QA). Zero security
+regressions: the `CompiledScopeManifest` / `ScopeChecker` / `safe_http.py` /
+3-plane PEP gates are untouched; `tests/check_wheel_clean.py` stays CLEAN
+and the core wheel keeps zero mandatory proxy deps.
+
+### Packaging
+
+- **`mcp` SDK moved to the optional `[mcp]` extra** so `[proxy]` resolves
+  cleanly on Python 3.10–3.11 (the core install no longer drags the SDK in).
+- Added `cerebras` and `mistral` provider wiring.
+
+### Enclave & reconFTW
+
+- Bundled the PD Go scanners **and** `nuclei-templates` into
+  `Dockerfile.runner` for the non-root UID 10002 (`hunter`): root-owned
+  world-readable `/opt/nuclei-templates`, offline resolution through
+  `.templates-config.json` (`nuclei-templates-directory`) plus the
+  `$HOME/nuclei-templates` symlink, and a fail-closed build gate that runs
+  `nuclei -tl` AS `hunter` (>100 templates; the `-tags sqli` selector of
+  `vuln_scanner.sh` Check 2 must match >0 templates).
+- Fixed `urless` in `Dockerfile.reconftw`.
+- LLM calls moved host-side (`--scan-only`) for both `rhodawk` and
+  `rhodawk-agent` — the enclave stays air-gapped.
+- Fixed `recon_fusion.py fuse --scope-manifest`, origin-IP quarantine, and
+  the `rtw_adapter.py` compiled-manifest authority.
+
+### Security & live QA
+
+- Fixed `pi-test --mode live` timeout / `BrokenPipeError` (containment
+  proven live: 8/8 controls, Gates A/B/C PASS, 0 leaked packets).
+- Quiet explicit-manifest scope discovery and explicit `host:port` nmap
+  scoping.
+- Replaced the EOL NVIDIA NIM model `qwen/qwen2.5-coder-32b-instruct`
+  (HTTP 410 Gone, retired 2026-05-12) with the active
+  `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`.
+
 ## [2.3.3] — 2026-12-04
 
 Highlights: **eight live-verified VPS end-to-end defects fixed** (second

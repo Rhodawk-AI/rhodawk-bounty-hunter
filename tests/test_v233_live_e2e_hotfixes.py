@@ -947,7 +947,7 @@ class TestIssue8InstallToolsVenv:
 
 class TestV233VersionParity:
     def test_all_four_manifests_and_changelog_bumped(self):
-        expected = "2.3.3"
+        expected = "2.3.4"
         assert f'version = "{expected}"' in \
             (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         init_src = (RHODAWK_DIR / "__init__.py").read_text(encoding="utf-8")
@@ -958,8 +958,10 @@ class TestV233VersionParity:
             (REPO_ROOT / ".claude-plugin" / "plugin.json").read_text())
         assert plugin["version"] == expected
         changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        assert "## [2.3.4]" in changelog
+        # the historical [2.3.3] entry (the 8 live fixes summarized
+        # below) stays untouched
         assert "## [2.3.3]" in changelog
-        # the 8 live fixes are all summarized
         for marker in ("repr(EnclaveSession)", "[Errno 36]",
                        "sub_brute", "EMPTY_SURFACE", "--domain A --domain B",
                        "mitmdump not found", "_is_behind_nat",
