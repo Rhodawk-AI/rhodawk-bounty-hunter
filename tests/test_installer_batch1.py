@@ -177,10 +177,15 @@ class TestB102Sisakulint:
 
 class TestB104DefaultRunGating:
     def test_default_run_never_attempts_or_counts_sisakulint(self, tmp_path):
+        # B-4 (v2.3.3 QA): a default run with ZERO core tools present now
+        # fails closed (exit 1 + explicit failure status) instead of the old
+        # false-green exit 0 — the sisakulint gating assertions are unchanged.
         proc = _run_tools([], tmp_path,
                           extra_stubs=[("sisakulint", '#!/bin/sh\necho ok\n')])
-        assert proc.returncode == 0, proc.stdout[-800:] + proc.stderr[-300:]
         out = proc.stdout + proc.stderr
+        assert proc.returncode == 1, out[-800:]
+        assert "0 / 12 default core tools installed" in out
+        assert "the install FAILED" in out
         assert "cicd_scanner skipped (use --with-cicd-scanner to install)" in out
         assert "Installing sisakulint" not in out
         assert "sisakulint: NOT FOUND" not in out, (

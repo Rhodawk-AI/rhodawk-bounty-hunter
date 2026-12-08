@@ -2675,7 +2675,7 @@ def _print_report(report: dict) -> None:
 def main(argv: list | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="rhodawk proxy chaos-test",
-        description="100-vector hostile breakout harness for the air-gapped "
+        description="120-vector hostile breakout harness for the air-gapped "
                     "scope-enforcement proxy")
     parser.add_argument("--mode", choices=["hermetic", "enclave"],
                         default="hermetic")

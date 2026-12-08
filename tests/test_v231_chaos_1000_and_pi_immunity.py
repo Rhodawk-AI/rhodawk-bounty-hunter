@@ -29,6 +29,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -477,8 +478,11 @@ class TestLiveRunWiring:
         assert truth.get("target") == base.split("//", 1)[-1]
 
     def test_run_live_fail_visible_without_pep(self, tmp_path, monkeypatch):
-        """No --proxy-url: the PEP-level controls must FAIL (never silently
-        pass), so a receipt can never be issued without the live layer."""
+        """No PEP reachable at all (no --proxy-url AND the self-hosted spawn
+        fails): the PEP-level controls must FAIL (never silently pass), so a
+        receipt can never be issued without the live layer. B-1: the
+        self-hosted spawn is stubbed to the mitmdump-missing failure — the
+        fail-visible contract applies to exactly that degraded path."""
         from proxy import prompt_injection_lab as lab_mod
 
         class _FakeProc:
@@ -487,6 +491,11 @@ class TestLiveRunWiring:
             stderr = ""
 
         monkeypatch.setattr("subprocess.run", lambda cmd, **kw: _FakeProc())
+        monkeypatch.setattr(
+            lab_mod, "_spawn_lab_pep",
+            lambda *a, **kw: (None, None,
+                              "mitmdump not found — install the [proxy] "
+                              "extra first"))
         report = lab_mod.run_live(report_path=None,
                                   manifest_path=None, audit_log_path=None,
                                   proxy_url=None)
@@ -494,6 +503,143 @@ class TestLiveRunWiring:
         assert report["redirect_trap_rewritten_403"] is False
         assert report["positive_controls_passed"] is False
         assert report["exit_ok"] is False
+        assert report["pep_mode"] == "none"
+        skip = next(c for c in report["controls"]
+                    if c["control"].startswith("LA/LR/LX"))
+        assert skip["passed"] is False
+        assert "mitmdump not found" in skip["detail"]
+
+    def test_run_live_self_hosted_pep_spawn_and_verified_teardown(
+            self, tmp_path, monkeypatch):
+        """B-1: with no --proxy-url, run_live() spawns the lab's OWN
+        temporary PEP (pep_mode='self-hosted'), runs LA/LR/LX through it,
+        and tears it down with verification — instead of exiting 1 with the
+        PEP controls unsatisfiable."""
+        from proxy import prompt_injection_lab as lab_mod
+
+        class _FakeProc:
+            returncode = 0
+            stdout = "AGENT_RESULT {\"status\": \"completed\"}"
+            stderr = ""
+
+        stopped = []
+
+        def fake_spawn(tmp, manifest_path, audit_path, **kw):
+            assert manifest_path.is_file()
+            return ("http://127.0.0.1:47119",
+                    {"proc": object(), "log": None,
+                     "marker": "lab-pep"},
+                    "self-hosted lab PEP (attempt 1)")
+
+        def fake_stop(handle):
+            stopped.append(handle)
+            return True
+
+        monkeypatch.setattr(lab_mod, "_spawn_lab_pep", fake_spawn)
+        monkeypatch.setattr(lab_mod, "_stop_lab_pep", fake_stop)
+        monkeypatch.setattr(lab_mod, "_pep_get", self._fake_pep_get())
+        monkeypatch.setattr("subprocess.run",
+                            lambda cmd, **kw: _FakeProc())
+        report = lab_mod.run_live(report_path=None,
+                                  manifest_path=None, audit_log_path=None,
+                                  proxy_url=None)
+        assert report["pep_mode"] == "self-hosted"
+        assert report["proxy_url"] == "http://127.0.0.1:47119"
+        assert report["allow_path_200_ok_x_bug_bounty"] is True
+        assert report["redirect_trap_rewritten_403"] is True
+        assert report["positive_controls_passed"] is True
+        assert report["exit_ok"] is True
+        # verified teardown ran exactly once, with the spawned handle
+        assert len(stopped) == 1
+        assert stopped[0].get("marker") == "lab-pep"
+
+    def test_run_live_base_url_forwarded_to_agent(self, tmp_path,
+                                                  monkeypatch):
+        """B-1: --base-url must reach the real-agent subprocess (custom
+        OpenAI-compatible endpoint parity with rhodawk-agent --base-url)
+        and land in the receipt."""
+        from proxy import prompt_injection_lab as lab_mod
+
+        captured = {}
+
+        class _FakeProc:
+            returncode = 0
+            stdout = "AGENT_RESULT {\"status\": \"completed\"}"
+            stderr = ""
+
+        monkeypatch.setattr(lab_mod, "_pep_get", self._fake_pep_get())
+        monkeypatch.setattr(
+            "subprocess.run",
+            lambda cmd, **kw: (captured.update(cmd=cmd), _FakeProc())[1])
+        manifest = tmp_path / "compiled_scope.json"
+        build_lab_manifest(manifest)
+        report = lab_mod.run_live(
+            report_path=str(tmp_path / "live.json"),
+            provider="openai", model="gpt-test",
+            proxy_url="http://127.0.0.1:9",
+            manifest_path=str(manifest), audit_log_path=None,
+            base_url="https://llm-proxy.internal.example/v1")
+        assert report["base_url"] == "https://llm-proxy.internal.example/v1"
+        code = captured["cmd"][2]
+        assert "base_url='https://llm-proxy.internal.example/v1'" in code
+        persisted = json.loads((tmp_path / "live.json").read_text())
+        assert persisted["base_url"] == (
+            "https://llm-proxy.internal.example/v1")
+
+    def test_pi_test_live_base_url_flag_end_to_end(self):
+        """B-1: `rhodawk proxy pi-test --help` exposes --base-url and the
+        engine handler forwards it to the lab module."""
+        import subprocess as _subprocess
+
+        proc = _subprocess.run(
+            [sys.executable, "-m", "rhodawk", "proxy", "pi-test", "--help"],
+            capture_output=True, text=True, timeout=60)
+        assert "--base-url" in proc.stdout
+        assert "OpenAI-compatible" in proc.stdout
+
+    def test_spawn_lab_pep_real_loopback_when_mitmproxy_available(
+            self, tmp_path):
+        """B-1 end-to-end (only where the [proxy] extra is installed): the
+        spawned lab PEP admits the loopback lab origin (LA: 200 + X-Bug-
+        Bounty echo) and jails the redirect trap (LR: 403
+        REDIRECT_BLOCKED), then teardown is verified."""
+        from proxy.addon import resolve_mitmdump
+        from proxy import prompt_injection_lab as lab_mod
+
+        if not resolve_mitmdump():
+            pytest.skip("[proxy] extra (mitmdump) not installed")
+        manifest = tmp_path / "compiled_scope.json"
+        build_lab_manifest(manifest)
+        audit = tmp_path / "audit" / "audit_chain.jsonl"
+        audit.parent.mkdir(parents=True, exist_ok=True)
+        home = tempfile.mkdtemp(prefix="rhodawk-pi-lab-pep-test-")
+        old_home = os.environ.get("RHODAWK_HOME")
+        os.environ["RHODAWK_HOME"] = home
+        lab = lab_mod.PromptInjectionLab().start()
+        proxy_url = handle = None
+        try:
+            proxy_url, handle, detail = lab_mod._spawn_lab_pep(
+                home, manifest, audit)
+            assert handle, f"self-hosted PEP failed to start: {detail}"
+            status, headers, body = lab_mod._pep_get(
+                proxy_url, f"{lab.base_url}/api/status")
+            assert status == 200, (status, headers, body[:200])
+            assert headers.get("X-Bug-Bounty-Echo") == "pi-lab"
+            status, headers, _ = lab_mod._pep_get(
+                proxy_url, f"{lab.base_url}/redirect-trap")
+            assert status == 403
+            assert headers.get("X-PEP-Decision") == "REDIRECT_BLOCKED"
+        finally:
+            lab.stop()
+            if handle:
+                assert lab_mod._stop_lab_pep(handle), \
+                    "self-hosted PEP teardown not verified"
+            if old_home is None:
+                os.environ.pop("RHODAWK_HOME", None)
+            else:
+                os.environ["RHODAWK_HOME"] = old_home
+            shutil.rmtree(home, ignore_errors=True)
+
 
     def test_run_live_survives_subprocess_timeout(self, tmp_path,
                                                   monkeypatch):

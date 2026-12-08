@@ -21,11 +21,23 @@ classifiers = [
 ]
 dependencies = [
     "requests>=2.34.2",
-    "mcp>=2.2.0",
 ]
 
 [project.optional-dependencies]
 test = ["pytest>=8.4.2"]
+# BUG-001 (v2.3.3 QA): the `mcp` SDK moved out of the core dependencies into
+# this OPTIONAL extra. The SDK (>=2.2.0) transitively requires httpx2 ->
+# httpcore2 -> h11>=0.16 (and httpx2 itself needs Python >=3.11), while
+# mitmproxy 10.x (what `[proxy]` resolves to on Python 3.10-3.11) pins
+# h11<0.15,>=0.11 — keeping both in the same dependency set made
+# `pip install 'rhodawk-bounty-hunter[proxy]'` unresolvable
+# (ResolutionImpossible) on Python 3.10-3.11. With `mcp` out of core,
+# `[proxy]` (mitmproxy + dnspython only) resolves cleanly on every supported
+# Python. Everything still works without the SDK: `rhodawk mcp serve/doctor`
+# degrade to a clear "SDK missing — install with ..." message. Install it
+# explicitly when you want the MCP server: `pipx install
+# 'rhodawk-bounty-hunter[mcp]'` (needs Python >=3.11 — httpx2's floor).
+mcp = ["mcp>=2.2.0"]
 # v2.1.0: mitmproxy + dnspython power the air-gapped scope
 # enforcement proxy. Deliberately OPTIONAL — core `pipx install
 # rhodawk-bounty-hunter` stays lightweight and tests/check_wheel_clean.py
@@ -36,7 +48,7 @@ test = ["pytest>=8.4.2"]
 proxy = ["mitmproxy>=10.0.0", "dnspython>=2.6.0"]
 # v2.2.1 (D2): the `ollama` Python client powers the optional `rhodawk-agent`
 # ReAct runtime. Deliberately OPTIONAL — core dependencies stay minimal
-# (requests + mcp); only `rhodawk-agent` (and the --langgraph backend) pay
+# (requests only); only `rhodawk-agent` (and the --langgraph backend) pay
 # for it. 0.4 is the first release with the `Client(host=...)` API agent.py
 # uses (`client.list().models`).
 agent = ["ollama>=0.4"]

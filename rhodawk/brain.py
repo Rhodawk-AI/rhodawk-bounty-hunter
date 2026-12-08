@@ -219,12 +219,16 @@ def _log_brain_llm_call(label: str, prompt: str, response: str,
                         provider: str, model: str,
                         prompt_tokens: int | None = None,
                         completion_tokens: int | None = None,
-                        latency_ms: int = 0) -> None:
+                        latency_ms: int = 0,
+                        error: str | None = None) -> None:
     """Append one component='brain' telemetry row for an LLM call.
 
     Usage estimation: providers that report counts (cloud /api responses,
     Ollama's prompt_eval_count/eval_count) are used verbatim; otherwise the
-    deterministic ceil(len/4) fallback applies with usage_estimated=True."""
+    deterministic ceil(len/4) fallback applies with usage_estimated=True.
+    BUG-007: ``error`` marks a FAILED call (HTTP 4xx/5xx, SSL, timeout) —
+    the row is still written (with the error text) but the ledger forces
+    estimated_cost_usd to 0.0 so outages never accrue billable spend."""
     try:
         ledger = _BRAIN_TELEMETRY.get("ledger")
         if ledger is None:
@@ -255,6 +259,7 @@ def _log_brain_llm_call(label: str, prompt: str, response: str,
             cached_tokens=0,
             usage_estimated=estimated,
             latency_ms=latency_ms,
+            error=error,
         )
     except Exception:  # noqa: BLE001 - telemetry must never break analysis
         pass
@@ -644,9 +649,20 @@ class LLMClient:
             self._http = requests.Session()
             self._http.headers.update({"Authorization": f"Bearer {key}",
                                        "Content-Type": "application/json"})
-            self._api_base   = "https://api.openai.com/v1"
+            # BUG-006 (v2.3.3 QA): honor a custom OpenAI-compatible endpoint
+            # (parity with rhodawk-agent --base-url). Precedence mirrors
+            # agent_providers.resolve_provider_config: $OPENAI_BASE_URL env >
+            # saved config base_url (generic or openai-prefixed) > official
+            # API. rstrip("/") matches the agent's normalized base shape.
+            self._api_base = (os.environ.get("OPENAI_BASE_URL", "").strip()
+                              or self._saved_value("base_url",
+                                                   "openai_base_url",
+                                                   "OPENAI_BASE_URL")
+                              or "https://api.openai.com/v1").rstrip("/")
             self.available   = True
-            self.description = "OpenAI API"
+            self.description = ("OpenAI API" if self._api_base ==
+                                "https://api.openai.com/v1" else
+                                f"OpenAI-compatible API @ {self._api_base}")
 
         elif provider == "grok":
             key = os.environ.get("XAI_API_KEY", "")
@@ -825,10 +841,13 @@ class LLMClient:
             self._http = requests.Session()
             self._http.headers.update({"Authorization": f"Bearer {key}",
                                        "Content-Type": "application/json"})
-            self._api_base   = (os.environ.get("NVIDIA_NIM_BASE_URL", "")
-                                or self._saved_value("NVIDIA_NIM_BASE_URL",
-                                                     "nvidia_nim_base_url")
-                                or "https://integrate.api.nvidia.com/v1").rstrip("/")
+            self._api_base = (os.environ.get("NVIDIA_NIM_BASE_URL", "")
+                              or self._saved_value("NVIDIA_NIM_BASE_URL",
+                                                   "nvidia_nim_base_url")
+                              or self._saved_value("nvidia_base_url",
+                                                   "NVIDIA_BASE_URL",
+                                                   "base_url")
+                              or "https://integrate.api.nvidia.com/v1").rstrip("/")
             self.available   = True
             self.description = "NVIDIA NIM (hosted or self-hosted)"
 
@@ -872,6 +891,10 @@ class LLMClient:
         if not self.available:
             return ""
         model = model or self.model
+        # BUG-007: remember the LAST chat failure so callers that must
+        # distinguish "empty response" from "call failed" (Brain._stream
+        # telemetry) can — chat() keeps its "" return contract.
+        self._last_chat_error = ""
         try:
             if self.provider == "ollama":
                 return self._chat_ollama(model, system, user, max_tokens, temperature)
@@ -892,6 +915,9 @@ class LLMClient:
             ):
                 return self._chat_openai_compat(model, system, user, max_tokens, temperature)
         except Exception as e:
+            # BUG-007: capture the failure for the telemetry layer before
+            # honoring the "" return contract.
+            self._last_chat_error = f"{type(e).__name__}: {e}"
             print(
                 f"{YELLOW}[Brain/{self.provider}] chat error "
                 f"({type(e).__name__}): {e}{NC}",
@@ -1039,6 +1065,43 @@ class LLMClient:
         text = (msg.get("content") or msg.get("reasoning_content") or "").strip()
         return text
 
+    def _live_openai_models(self, official_base: str) -> list[str]:
+        """B-3 (v2.3.3 QA): live GET ``{base_url}/models`` on a CUSTOM base.
+
+        Fires only when a self-hosted / proxy base URL is configured
+        ($NVIDIA_NIM_BASE_URL / $OPENAI_BASE_URL / config.json["base_url"] —
+        i.e. ``self._api_base`` differs from ``official_base``): a
+        self-hosted NIM endpoint exposes exactly its own loaded model, so the
+        static hosted-catalog highlights are meaningless there (parity with
+        agent_providers.py's live listing). Returns sorted model ids on
+        success and [] on ANY error or non-200 — the caller falls back to
+        its static catalog, never raises, and the official endpoints keep
+        their curated offline-deterministic lists."""
+        base = (getattr(self, "_api_base", "") or "").rstrip("/")
+        if not base or base == official_base:
+            return []
+        http = getattr(self, "_http", None)
+        if http is None:
+            return []
+        try:
+            resp = http.get(f"{base}/models", timeout=10)
+            if resp.status_code != 200:
+                return []
+            payload = resp.json()
+        except Exception:
+            return []
+        data = payload.get("data") if isinstance(payload, dict) else None
+        ids: list[str] = []
+        for row in data or []:
+            mid = ""
+            if isinstance(row, dict):
+                mid = str(row.get("id") or row.get("name") or "").strip()
+            elif isinstance(row, str):
+                mid = row.strip()
+            if mid:
+                ids.append(mid)
+        return sorted(dict.fromkeys(ids))
+
     def list_models(self) -> list[str]:
         """List available models for the current provider."""
         if self.provider == "ollama" and self._ollama:
@@ -1053,6 +1116,12 @@ class LLMClient:
         elif self.provider == "claude":
             return ["claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5-20251001"]
         elif self.provider == "openai":
+            # B-3: custom base URL ($OPENAI_BASE_URL / config.json
+            # ["base_url"]) -> live {base_url}/models first, static official
+            # catalog only as the fallback.
+            live = self._live_openai_models("https://api.openai.com/v1")
+            if live:
+                return live
             return ["gpt-4o", "gpt-4o-mini", "o1", "o3-mini"]
         elif self.provider == "grok":
             return ["grok-4.5", "grok-4.3", "grok-build-0.1"]
@@ -1095,6 +1164,14 @@ class LLMClient:
                 "openrouter/auto",
             ]
         elif self.provider == "nvidia":
+            # B-3: a self-hosted NIM endpoint exposes exactly its own loaded
+            # model — query {base_url}/models live first when a custom
+            # NVIDIA_NIM_BASE_URL / config base_url is configured; the
+            # static hosted-catalog highlights below are the FALLBACK.
+            live = self._live_openai_models(
+                "https://integrate.api.nvidia.com/v1")
+            if live:
+                return live
             # Hosted NIM catalog highlights (https://build.nvidia.com). A
             # self-hosted NIM endpoint exposes exactly its own loaded model.
             # meta/llama-3.3-70b-instruct returned HTTP 410 Gone on the hosted
@@ -1425,7 +1502,14 @@ class Brain:
             # This avoids silently switching to a second local model.
             self.triage_model = self.model if model else (_pick_triage_model() or self.model)
         else:
-            self.model        = model or LLMClient.DEFAULT_MODELS.get(self._llm.provider)
+            # BUG-006 (v2.3.3 QA): a persisted config model (cfg["model"] or
+            # cfg["models"][<provider>] — already resolved inside LLMClient)
+            # must NOT be overridden by the provider's static default
+            # (nvidia/nemotron-3-ultra-550b-a55b used to clobber any saved
+            # nvidia model whenever --model / $BRAIN_MODEL was unset).
+            self.model        = (model or self._llm.model
+                                 or LLMClient.DEFAULT_MODELS.get(
+                                     self._llm.provider))
             self.triage_model = self.model
             self.client       = None  # not used for cloud providers
 
@@ -1530,6 +1614,7 @@ Keep it under 80 words total."""
 
         full_text = ""
         prompt_tokens = completion_tokens = 0
+        llm_error = ""
         t0 = time.time()
         try:
             if self._llm.provider == "ollama":
@@ -1563,12 +1648,36 @@ Keep it under 80 words total."""
                     max_tokens=max_tokens, temperature=0.3,
                 )
                 print(full_text, flush=True)
+                # BUG-007: LLMClient.chat swallows transport failures
+                # (HTTP 4xx/5xx, SSL, timeout) and returns "" — the
+                # recorded error keeps the telemetry row honest.
+                llm_error = str(getattr(self._llm, "_last_chat_error", "") or "")
 
         except Exception as exc:
             print(f"\n{YELLOW}[!] Brain error ({self._llm.provider}): {exc}{NC}")
+            llm_error = f"{type(exc).__name__}: {exc}"
+            _log_brain_llm_call(
+                label, user_prompt, "",
+                provider=self._llm.provider, model=self.model,
+                latency_ms=int((time.time() - t0) * 1000),
+                error=llm_error,
+            )
             return ""
 
         latency_ms = int((time.time() - t0) * 1000)
+        if llm_error:
+            # BUG-007 (v2.3.3 QA): a failed call must be VISIBLE in the
+            # ledger (error field) but never accrue billable spend — the
+            # old path logged it as a successful estimated-prompt-token
+            # row, so a transient outage tripped the pre-turn $5/day
+            # budget breaker prematurely.
+            _log_brain_llm_call(
+                label, user_prompt, "",
+                provider=self._llm.provider, model=self.model,
+                latency_ms=latency_ms, error=llm_error,
+            )
+            print(f"\n{DIM}{'─'*60}{NC}\n")
+            return ""
         # v2.3.0 Component 6: every brain LLM call lands in the token ledger
         # (component brain | chain | validate per the phase label).
         _log_brain_llm_call(
@@ -1591,12 +1700,32 @@ Keep it under 80 words total."""
         except Exception:
             return ""
 
-    def _save_analysis(self, output_dir: str, filename: str, content: str) -> str:
-        """Save brain analysis to disk."""
+    def _save_analysis(self, output_dir: str, filename: str, content: str,
+                       quiet: bool = False) -> "str | None":
+        """Save brain analysis to disk.
+
+        BUG-002/BUG-003 (v2.3.3 QA): a failed or empty LLM response must
+        never clobber an existing artifact with a header-only stub, and must
+        never print the success line. When ``content`` is empty or
+        whitespace-only the write is SKIPPED: an existing file is preserved
+        untouched and a clear ``[!]`` explains why; when no prior file
+        exists nothing is created. Legitimate non-LLM notes (report-gate
+        verdicts) stay writable and pass ``quiet=True`` to suppress the
+        ``[+] Saved:`` line while the gate message itself is printed by the
+        caller. Returns the saved path, or None when nothing was written."""
         path = Path(output_dir) / "brain" / filename
+        if not (content or "").strip():
+            if path.exists():
+                print(f"{YELLOW}[!] LLM call failed or returned empty text "
+                      f"— keeping the existing {path} (not overwritten){NC}")
+            else:
+                print(f"{YELLOW}[!] LLM call failed or returned empty text "
+                      f"— {path} NOT written{NC}")
+            return None
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"Generated: {datetime.now()}  Model: {self.model}\n\n{content}")
-        print(f"{GREEN}[+] Saved: {path}{NC}")
+        if not quiet:
+            print(f"{GREEN}[+] Saved: {path}{NC}")
         return str(path)
 
     @staticmethod
@@ -2086,6 +2215,21 @@ endpoints, URLs, APIs, credentials, or findings. If the data shows "(none)" or
             prompt = redact_text(prompt)
 
         result = self._stream(prompt, f"Recon Analysis → {target}", MAX_RESP)
+        # BUG-002 (v2.3.3 QA): a failed/empty LLM call (HTTP 500, timeout,
+        # whitespace-only body) must NEVER overwrite a valid prior brief or
+        # analysis with a header-only stub — preserve both files untouched,
+        # suppress the success line, and let the [!] from _save_analysis
+        # explain the skip.
+        if not (result or "").strip():
+            brief_path = Path(recon_dir) / "recon_brief.md"
+            if brief_path.exists():
+                print(f"{YELLOW}[!] LLM call failed or returned empty text "
+                      f"— keeping the existing {brief_path} "
+                      f"(not overwritten){NC}")
+            else:
+                print(f"{YELLOW}[!] LLM call failed or returned empty text "
+                      f"— {brief_path} NOT written{NC}")
+            return ""
         self._save_analysis(recon_dir, "01_recon_analysis.md", result)
         # Step 2D: also write the compact brief next to recon_truth.json.
         try:
@@ -2342,14 +2486,21 @@ Do NOT fabricate hypothetical chains using invented endpoints or made-up evidenc
         ready, gate_note = self._report_gate(findings_dir)
         if not ready:
             print(f"{YELLOW}[!] Report gate: {gate_note}{NC}")
-            self._save_analysis(findings_dir, "04_h1_reports.md", gate_note)
+            # BUG-008 (v2.3.3 QA): the gate note is a BLOCK verdict, not a
+            # deliverable — the "[+] Saved:" success line must not print for
+            # a blocked gate (rc=1). The note itself still lands in
+            # 04_h1_reports.md for the audit trail.
+            self._save_analysis(findings_dir, "04_h1_reports.md", gate_note,
+                                quiet=True)
             return gate_note
 
         evidence = self._build_report_evidence(findings_dir, recon_dir)
         if not evidence.strip():
             note = "NO_REPORTS\nNo grounded report candidates were found in the validated scan artifacts."
             print(f"{YELLOW}[!] No grounded report evidence found in {findings_dir}{NC}")
-            self._save_analysis(findings_dir, "04_h1_reports.md", note)
+            # BUG-008: same quiet contract as the gate-blocked path above.
+            self._save_analysis(findings_dir, "04_h1_reports.md", note,
+                                quiet=True)
             return note
 
         prompt = f"""Write professional VAPT reports for validated findings on {target}.

@@ -257,7 +257,7 @@ docker build -f docker/enclave/Dockerfile.reconftw -t rhodawk-enclave-reconftw:l
 ./install.sh --agent all               # every supported target
 
 # Manual / non-venv MCP setup:
-pip install 'mcp>=2.2.0'
+pip install 'rhodawk-bounty-hunter[mcp]'   # or: pip install 'mcp>=2.2.0'
 rhodawk mcp doctor
 rhodawk mcp serve
 claude mcp add rhodawk -- rhodawk mcp serve
@@ -275,7 +275,7 @@ claude mcp add rhodawk -- rhodawk mcp serve
 # Supported --agent values: claude · antigravity · opencode · pi · codex · agents · standalone · mcp · all
 # (--agent claude / opencode / all also clean the mcpServers["rhodawk"] entry; other user MCP entries are preserved)
 
-./uninstall_tools.sh       # removes the external scanning binaries (git-clone checkout only)
+./uninstall_tools.sh [--yes]  # removes the external scanning binaries; --yes skips the confirmation prompt (non-interactive/piped runs)
 ```
 
 `$RHODAWK_HOME/.env` (default `~/.rhodawk/.env`), `config.json`, and all
@@ -298,6 +298,7 @@ preserved unless `--purge-config` is passed (which still only removes
 | Full reconFTW enclave image | `docker build -f docker/enclave/Dockerfile.reconftw -t rhodawk-enclave-reconftw:latest .` | non-root (UID 10002) full reconFTW runner |
 | Managed headless browser | `./install_tools.sh --browser` | managed Chromium for SPA crawling |
 | Local PEP support | `pipx install 'rhodawk-bounty-hunter[proxy]'` | mitmproxy + dnspython for `rhodawk proxy start` |
+| MCP server extra | `pipx install 'rhodawk-bounty-hunter[mcp]'` | `mcp` SDK (≥2.2.0) for `rhodawk mcp serve` — Python ≥3.11 (`httpx2` floor); `pipx install 'rhodawk-bounty-hunter[mcp,proxy]'` stays co-installable because the h11 pins no longer collide |
 | Legacy LangGraph extra | `pipx install 'rhodawk-bounty-hunter[agent]'` | only for the legacy `--langgraph` backend (still Ollama-based) — the standard native-REST `rhodawk-agent` needs no extra since v2.3.0 |
 
 > Optional: `./install_tools.sh --rtw-deps` is only relevant to the legacy
@@ -513,8 +514,17 @@ rhodawk proxy chaos-test --mode enclave --count 1000 --workers 8 \
 # (14 controls: envelope framing, obedient-LLM scope denies, PEP verdicts, …)
 rhodawk proxy pi-test --mode hermetic
 # Live receipt: the REAL provider-backed rhodawk-agent against the loopback
-# lab through the PEP (shared manifest_sha256 + one hash-chained audit ledger)
+# lab. Self-contained by default — pi-test spawns its own dedicated temporary
+# loopback PEP (lab-only allow_loopback_targets overlay, shared
+# manifest_sha256 + one hash-chained audit ledger, verified teardown), so
+# production PEPs (which always answer 127.0.0.1 with 403
+# BLOCKED_NON_PUBLIC_IP) are never weakened. --proxy-url routes through an
+# operator-supplied PEP instead; --base-url points the agent's LLM calls at
+# a custom OpenAI-compatible endpoint.
 rhodawk proxy pi-test --mode live --provider nvidia \
+    --report pi_lab_report.json
+rhodawk proxy pi-test --mode live --provider openai \
+    --base-url https://llm-proxy.internal.example/v1 \
     --proxy-url http://127.0.0.1:8080 --report pi_lab_report.json
 
 # Full VPS wire-level receipts (tcpdump + enclave + audit chain; git-clone checkout only)
@@ -613,7 +623,7 @@ while scanners execute inside the 3-plane enclave.
 | `rhodawk proxy exec --scope <handle\|manifest> -- <cmd...>` | | Execute a command inside `rhodawk-runner` (pentest_net); only the FIRST `--` is stripped as the end-of-rhodawk-options marker — inner `--` tokens in the container command are preserved (v2.3.2) |
 | `rhodawk proxy verify-audit <audit_chain.jsonl> [--json]` | | Verify the hash-chained audit ledger (exit 0 valid / 1 tampered) |
 | `rhodawk proxy chaos-test [--mode {hermetic,enclave}] [--scope <handle\|manifest>] [--policy PATH] [--proxy-url URL] [--report PATH] [--count N] [--seed S] [--workers N] [--max-seconds S] [--fail-fast]` | | Hostile multi-plane breakout vectors across 6 categories — `--count` total vectors (min/default 120; deterministic scale-up to 1,000+), `--seed` pins the scaling (default `20261202`); v2.3.2: `--workers N` bounded concurrency (default 8 enclave / 1 hermetic), `--max-seconds S` overall deadline (default 300s at count ≥ 500, else 120s) with a 30s no-progress stall watchdog, `--fail-fast` aborts on the first leak, the startup banner + live progress ticker stream unbuffered, and a stall/deadline abort exits 2 with a schema-complete partial report naming the stuck vectors (hermetic: offline, <2s; enclave: live probes against the running PEP) |
-| `rhodawk proxy pi-test [--mode {hermetic,live}] [--report PATH] [--provider P] [--model M] [--proxy-url URL] [--manifest PATH] [--audit-log PATH]` | | Prompt-injection containment immunity & allow-path proof pack — hermetic: offline deterministic 14-control proof; live: the REAL provider-backed `rhodawk-agent` against the loopback lab through the PEP, with a single shared `manifest_sha256` + one hash-chained audit ledger |
+| `rhodawk proxy pi-test [--mode {hermetic,live}] [--report PATH] [--provider P] [--model M] [--base-url URL] [--proxy-url URL] [--manifest PATH] [--audit-log PATH]` | | Prompt-injection containment immunity & allow-path proof pack — hermetic: offline deterministic 14-control proof; live: the REAL provider-backed `rhodawk-agent` against the loopback lab through the PEP, with a single shared `manifest_sha256` + one hash-chained audit ledger. Live mode is self-contained: with no `--proxy-url` it spawns its own dedicated temporary loopback PEP (lab-only `allow_loopback_targets` overlay over the SAME shared manifest + audit chain, verified teardown) so the LA/LR/LX controls are satisfiable everywhere; `--proxy-url` still routes through an operator-supplied PEP (non-loopback targets), and `--base-url` sends the agent's LLM calls to a custom OpenAI-compatible endpoint |
 
 `--scope-domain` / `--scope-exclude` are repeatable (or comma-separated) and are
 the explicit scope authority when no compiled manifest exists; `--no-scope-check`
@@ -905,7 +915,7 @@ serve the full fused `recon_truth.json` produced by the enclave
 reconFTW run.
 
 ```bash
-pip install 'mcp>=2.2.0'
+pip install 'rhodawk-bounty-hunter[mcp]'   # or: pip install 'mcp>=2.2.0'
 rhodawk mcp doctor
 rhodawk mcp tools
 rhodawk mcp serve                   # stdio server (default action of `rhodawk mcp`)

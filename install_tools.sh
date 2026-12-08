@@ -415,7 +415,13 @@ else
         GO_FALLBACK_NAMES=(subfinder httpx nuclei katana ffuf amass)
         for i in "${!GO_FALLBACK_TOOLS[@]}"; do
             tool_name="${GO_FALLBACK_NAMES[$i]}"
-            if command -v "$tool_name" &>/dev/null; then
+            # B-4: httpx is identity-checked like the verification loop —
+            # a pip-installed Python `httpx` on PATH is NOT the Go tool and
+            # must not make the go fallback print "already installed".
+            if [ "$tool_name" = "httpx" ] && [ "$(command -v httpx 2>/dev/null)" != "" ] \
+               && ! "$(command -v httpx)" -version 2>&1 | grep -qi "projectdiscovery"; then
+                :  # shadowed by the Python httpx CLI — fall through to go install
+            elif command -v "$tool_name" &>/dev/null; then
                 log_ok "$tool_name already installed ($(command -v "$tool_name"))"
             else
                 echo "    Installing $tool_name via go..."
@@ -968,8 +974,56 @@ fi
 INSTALLED=0
 MISSING=0
 
+# B-5 (v2.3.3 QA): pipx / uv tool installs land in the user bin dir
+# (~/.local/bin), which is NOT on PATH in non-interactive/piped shells —
+# trevorspray and friends were verified with `command -v` against a PATH
+# that could never contain them and got counted as NOT FOUND (false red)
+# while the credential-attack gate ALSO flagged them. Put the pipx/uv bin
+# dir on PATH for the verification pass (and the group gates below).
+for _user_bin in "$HOME/.local/bin" "$HOME/bin"; do
+    if [ -d "$_user_bin" ] && ! printf '%s' ":$PATH:" | \
+            grep -q ":$_user_bin:"; then
+        PATH="$_user_bin:$PATH"
+    fi
+done
+unset _user_bin
+
+# B-4 (v2.3.3 QA): the ProjectDiscovery identity check, mirrored from
+# recon_engine.sh `_resolve_pd_httpx`. The PD Go binary's `-version` output
+# contains the literal substring "projectdiscovery"; the PYTHON httpx CLI
+# (pip-installed) does not — without this check the pip shadow binary was
+# "verified" as Go httpx (false green: live-host probing silently broken).
+_pd_httpx_ok() {
+    local cand
+    for cand in \
+        "${RHODAWK_HTTPX_BIN:-}" \
+        "$HOME/go/bin/httpx" \
+        "/opt/homebrew/bin/httpx" \
+        "/usr/local/bin/httpx" \
+        "$(command -v httpx 2>/dev/null)"; do
+        [ -z "$cand" ] && continue
+        [ -x "$cand" ] || continue
+        if "$cand" -version 2>&1 | grep -qi "projectdiscovery"; then
+            echo "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
 for tool in "${ALL_TOOLS[@]}"; do
-    if command -v "$tool" &>/dev/null; then
+    if [ "$tool" = "httpx" ]; then
+        # B-4: identity-checked (Go ProjectDiscovery httpx ONLY)
+        _httpx_bin="$(_pd_httpx_ok)" || true  # set -e: absence is a verdict, not a crash
+        if [ -n "$_httpx_bin" ]; then
+            log_ok "httpx: $_httpx_bin (ProjectDiscovery Go binary verified)"
+            ((++INSTALLED))
+        else
+            log_err "httpx: NOT FOUND (a non-ProjectDiscovery 'httpx' on PATH is NOT the Go tool — install: go install github.com/projectdiscovery/httpx/cmd/httpx@latest)"
+            ((++MISSING))
+        fi
+        unset _httpx_bin
+    elif command -v "$tool" &>/dev/null; then
         log_ok "$tool: $(which "$tool")"
         ((++INSTALLED))
     else
@@ -1013,6 +1067,19 @@ if [ "$REQUEST_FAILED" -eq 1 ]; then
     echo ""
     log_err "One or more explicitly requested tool groups failed to install — exit 1."
     log_err "Fix the reported dependency, then re-run with the same --with-* flag(s)."
+    exit 1
+fi
+# B-4 (v2.3.3 QA): a TOTAL install failure on a DEFAULT run (no --with-*
+# group requested, so B1-02/B1-03 above do not apply) — 0 of the default
+# core tools present used to end with the green "Installed: 0 / 12" banner
+# AND exit 0, the exact false-green an operator cannot distinguish from
+# success in a piped log. Fail closed on it; partial gaps stay non-fatal
+# (warnings only).
+if [ "$INSTALLED" -eq 0 ] && [ "$INSTALL_CICD_SCANNER" != true ] \
+   && [ "$INSTALL_CREDENTIAL_ATTACK" != true ]; then
+    echo ""
+    log_err "0 / ${#ALL_TOOLS[@]} default core tools installed — the install FAILED (see errors above)."
+    log_err "Fix the failing installs (package manager / go / network), then re-run ./install_tools.sh."
     exit 1
 fi
 exit 0

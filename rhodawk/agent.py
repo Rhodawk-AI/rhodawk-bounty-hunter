@@ -51,7 +51,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from tools.prompt_safety import delimit_untrusted
+try:  # package-qualified first — `from rhodawk import agent` (B-9)
+    from rhodawk.tools.prompt_safety import delimit_untrusted
+except ImportError:
+    from tools.prompt_safety import delimit_untrusted
 
 # ── LangGraph optional import ──────────────────────────────────────────────────
 try:
@@ -187,7 +190,12 @@ except ImportError:
 # ── Scope enforcement for autonomous tool dispatch ──────────────────────────────
 # _here is the repo root (inserted onto sys.path above), so tools.* / memory.*
 # import as regular packages here.
-from tools.scope_checker import ScopeChecker, ScopeError, _split_patterns  # noqa: E402
+try:  # package-qualified first — `from rhodawk import agent` (B-9)
+    from rhodawk.tools.scope_checker import (ScopeChecker, ScopeError,
+                                             _split_patterns)  # noqa: E402
+except ImportError:
+    from tools.scope_checker import (ScopeChecker, ScopeError,
+                                     _split_patterns)  # noqa: E402
 from memory.audit_log import AutopilotGuard  # noqa: E402
 from memory.redaction import redact_obj as _redact_obj  # noqa: E402
 from memory.evidence import EvidenceStore, new_finding_id  # noqa: E402
@@ -1970,7 +1978,8 @@ class ReActAgent:
                  reasoning_model: str | None = None,
                  telemetry_ledger=None,
                  max_cost_usd: float = DEFAULT_MAX_DAILY_COST_USD,
-                 provider_client=None):
+                 provider_client=None,
+                 run_id: str | None = None):
         self.domain     = domain
         self.memory     = memory
         self.dispatcher = dispatcher
@@ -2010,6 +2019,14 @@ class ReActAgent:
         # Telemetry is best-effort: a ledger failure must never break a hunt.
         self.telemetry_ledger = telemetry_ledger
         self.max_cost_usd = float(max_cost_usd)
+        # BUG-007 (v2.3.3 QA): telemetry rows carry the REAL agent session
+        # id (run_agent_hunt passes run_id=session_id). The old fallback
+        # slugified the session-file PATH — target_slug() splits at "/", so
+        # every absolute path collapsed to run_id "unknown", breaking
+        # run-spend accounting. The fallback now uses the session DIRECTORY
+        # name (the actual session id) and only degrades to "unknown" when
+        # there is no session file at all.
+        self.run_id = run_id or self._derive_run_id()
         self.reasoning_model = reasoning_model or ""
         self.reasoning_client = None
         if self.reasoning_model and _PROVIDERS_OK:
@@ -2029,6 +2046,19 @@ class ReActAgent:
               f"tool_calling=native  max_cost_usd={self.max_cost_usd:.2f}"
               f"{reasoning_note}{NC}", flush=True)
 
+    def _derive_run_id(self) -> str:
+        """BUG-007 fallback run id: the session DIRECTORY name (the real
+        session id in the recon/<target>/sessions/<id>/ layout)."""
+        try:
+            sf = str(self.memory.session_file or "").strip()
+            if sf:
+                parent = Path(sf).expanduser().resolve().parent.name
+                if parent:
+                    return re.sub(r"[^A-Za-z0-9._-]+", "_", parent)[:120]
+        except Exception:  # noqa: BLE001 - telemetry is best-effort
+            pass
+        return "unknown"
+
     def _log_turn_telemetry(self, response, tier: str = "workhorse") -> None:
         """Append one ledger row for an LLM turn (best-effort, never raises)."""
         if self.telemetry_ledger is None or not _TELEMETRY_OK:
@@ -2036,7 +2066,7 @@ class ReActAgent:
         try:
             usage = response.usage
             row = self.telemetry_ledger.append(
-                run_id=_ledger_target_slug(self.memory.session_file),
+                run_id=self.run_id,
                 target=self.domain,
                 component="agent",
                 provider=response.provider or self.provider,
@@ -2048,6 +2078,34 @@ class ReActAgent:
                 cached_tokens=usage.cached_tokens,
                 usage_estimated=usage.usage_estimated,
                 latency_ms=response.latency_ms,
+            )
+            self._run_cost = float(row.get("cumulative_run_cost_usd", self._run_cost))
+        except Exception:  # noqa: BLE001 - telemetry must never break hunting
+            pass
+
+    def _log_failed_call(self, error: str, tier: str = "workhorse") -> None:
+        """BUG-007: record a FAILED LLM call (HTTP 4xx/5xx, SSL/connection
+        error, timeout) as one telemetry row with estimated_cost_usd=0.0 and
+        an error field. Failed calls become visible in the ledger but never
+        accrue billable spend, so a transient provider outage can no longer
+        trip the pre-turn $5/day budget breaker prematurely (best-effort,
+        never raises)."""
+        if self.telemetry_ledger is None or not _TELEMETRY_OK:
+            return
+        try:
+            row = self.telemetry_ledger.append(
+                run_id=self.run_id,
+                target=self.domain,
+                component="agent",
+                provider=self.provider or "unknown",
+                model=self.model or "unknown",
+                tier=tier,
+                turn=self.memory.step_count,
+                prompt_tokens=0,
+                completion_tokens=0,
+                cached_tokens=0,
+                latency_ms=0,
+                error=str(error or "unknown LLM failure"),
             )
             self._run_cost = float(row.get("cumulative_run_cost_usd", self._run_cost))
         except Exception:  # noqa: BLE001 - telemetry must never break hunting
@@ -2080,6 +2138,8 @@ class ReActAgent:
         except BudgetExceededError:
             raise
         except Exception as exc:  # noqa: BLE001
+            # BUG-007: the failed reasoning call is recorded at $0.0 too.
+            self._log_failed_call(str(exc), tier=tier)
             return f"(reasoning synthesis unavailable: {exc})"
         self._log_turn_telemetry(resp, tier=tier)
         return resp.text
@@ -2171,6 +2231,9 @@ class ReActAgent:
             raise
         except Exception as e:
             print(f"{RED}[Agent] LLM call failed: {e}{NC}", flush=True)
+            # BUG-007: the failed call lands in the ledger at $0.0 (visible,
+            # never billable) before any recovery path runs.
+            self._log_failed_call(str(e), tier="workhorse")
             # Fix 2 (v2.3.0): a provider failure on the FIRST turn (zero
             # completed tools, zero telemetry turns) is FATAL. Swallowing it
             # as an observation used to burn the remaining steps, print
@@ -2542,6 +2605,8 @@ class EphemeralEndpointWorker:
                 except Exception as exc:  # noqa: BLE001 - one endpoint must not kill the sweep
                     print(f"{YELLOW}[Worker {ep.get('route', '?')}] LLM error: {exc}{NC}",
                           flush=True)
+                    # BUG-007: failed worker turns are recorded at $0.0.
+                    self.agent._log_failed_call(str(exc), tier="workhorse")
                     break
                 self.agent._log_turn_telemetry(resp, tier="workhorse")
                 total_turns += 1
@@ -2827,6 +2892,7 @@ def run_agent_hunt(
             telemetry_ledger = telemetry_ledger,
             max_cost_usd = max_cost_usd,
             provider_client = provider_client,
+            run_id      = session_id,  # BUG-007: real session id in rows
         )
         agent.bump_file = bump_path
 
@@ -3212,8 +3278,39 @@ class EnclaveToolRunner:
                 f"completed with rc={rc}")
 
 
+def _load_credential_vault() -> None:
+    """BUG-004 (v2.3.3 QA): load the shared managed credential vault.
+
+    rhodawk-agent used to read os.environ / config.json only — API keys
+    saved in the managed credential vault ($RHODAWK_HOME/.env) were
+    invisible to the agent while every `rhodawk` subcommand loads them via
+    engine.py's 4-tier loader (env -> $RHODAWK_CREDENTIALS_FILE ->
+    $RHODAWK_HOME/.env). This calls the SAME shared loader
+    (tools.credentials.load_credentials), non-interactive, honoring
+    $RHODAWK_HOME isolation (the loader reads ONLY the vault under
+    $RHODAWK_HOME — never a path outside it). Explicit env vars keep
+    priority (tier 1), blank KEY="" entries are ignored, permissions are
+    auto-tightened (dir 0700 / file 0600), and a vault failure must never
+    kill the agent."""
+    try:
+        from rhodawk.tools.credentials import load_credentials  # noqa: PLC0415
+    except ImportError:
+        try:
+            from tools.credentials import load_credentials  # noqa: PLC0415
+        except ImportError:
+            load_credentials = None
+    if load_credentials is None:
+        return
+    try:
+        load_credentials(interactive=False)
+    except Exception as exc:  # noqa: BLE001 — vault must never kill the CLI
+        print(f"{YELLOW}[Agent] credential vault load failed: {exc}{NC}",
+              flush=True)
+
+
 def main() -> None:
     ensure_home_migrated()
+    _load_credential_vault()
     parser = argparse.ArgumentParser(
         prog="rhodawk-agent",
         description=("ReAct hunting agent — autonomous bug bounty with native "
@@ -3381,6 +3478,15 @@ Token budget:
         # B6-01: a typo'd/nonexistent session dir used to crash with a raw
         # FileNotFoundError traceback at write_text(). Validate first —
         # clean exit 2, zero traceback.
+        # B-7 (v2.3.3 QA): an EMPTY session_dir used to slip past the is_dir
+        # check (Path("") == "." — the CWD) and silently drop agent_bump.txt
+        # into whatever directory the operator happened to be in.
+        if not str(session_dir).strip():
+            print(f"{RED}[Agent] Empty session directory argument.{NC}")
+            print(f"{YELLOW}[Agent] Pass the run's session directory (printed "
+                  f"at agent startup, e.g. "
+                  f"$RHODAWK_HOME/recon/<target>/sessions/<session-id>).{NC}")
+            sys.exit(2)
         sdir = Path(session_dir).expanduser()
         if not sdir.is_dir():
             print(f"{RED}[Agent] Session directory not found: {session_dir}{NC}")

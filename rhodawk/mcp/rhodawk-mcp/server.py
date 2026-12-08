@@ -135,7 +135,11 @@ def _audit_caller_scope(tool: str, capability_id: str, target: str,
 
 
 def _resolve_scope(scope_domains: list[str] | None,
-                   manifest_path: str | None = None):
+                   manifest_path: str | None = None,
+                   tool: str = "",
+                   capability_id: str = "",
+                   target: str = "",
+                   audit_caller_scope: bool = False):
     """Resolve the ONE scope authority for a tool call (Commit 3, fail-closed).
 
     Resolution order:
@@ -149,6 +153,16 @@ def _resolve_scope(scope_domains: list[str] | None,
     call that names a target without any scope source can no longer invent
     its own allowlist from the very string it was asked to attack.
 
+    B-2 (v2.3.3 QA): the caller-supplied-scope transparency audit moved INTO
+    this shared path. Every ACTIVE tool (rhodawk_recon, rhodawk_hunt,
+    rhodawk_hunt_class, rhodawk_research, rhodawk_run_rtw_capability) passes
+    ``audit_caller_scope=True`` with its identity, so a caller-supplied
+    ``scope_domains`` declaration ALWAYS lands in hunt-memory/audit.jsonl —
+    previously only rhodawk_run_rtw_capability audited it and the other four
+    ran self-authorized with zero audit trail. Manifest/session flows
+    authorize from the verified artifact and are never audited as
+    caller-supplied.
+
     Returns (domains, source, denied_payload); domains/source are None when
     denied_payload is set.
     """
@@ -156,6 +170,13 @@ def _resolve_scope(scope_domains: list[str] | None,
         domains = [str(d) for d in scope_domains if str(d).strip()]
         if domains:
             POLICY.set_scope(domains)
+            if audit_caller_scope and target:
+                # Self-authorization transparency (docs/mcp.md): the CALLER
+                # supplied the scope_domains this tool runs under — record
+                # the declaration in the audit log (best effort).
+                _audit_caller_scope(tool or "rhodawk_mcp_tool",
+                                    capability_id or tool or "",
+                                    target, domains)
             return domains, "domains", None
     if manifest_path:
         try:
@@ -253,7 +274,10 @@ def rhodawk_research(
     manifest from rhodawk_compile_scope) and approve=true for active modes.
     Does not submit reports.
     """
-    scope, source, denied = _resolve_scope(scope_domains, manifest_path)
+    # B-2: caller-supplied scope is audited in the shared resolution path.
+    scope, source, denied = _resolve_scope(
+        scope_domains, manifest_path, tool="rhodawk_research", target=target,
+        audit_caller_scope=True)
     if denied:
         return denied
     args = {
@@ -326,7 +350,10 @@ def rhodawk_recon(
     manifest_path, or session manifest) + approve=true. Without one the call
     is denied with SCOPE_REQUIRED — the target is never its own scope.
     """
-    scope, source, denied = _resolve_scope(scope_domains, manifest_path)
+    # B-2: caller-supplied scope is audited in the shared resolution path.
+    scope, source, denied = _resolve_scope(
+        scope_domains, manifest_path, tool="rhodawk_recon", target=target,
+        audit_caller_scope=True)
     if denied:
         return denied
     args = {"target": target, "approve": approve}
@@ -363,7 +390,12 @@ def rhodawk_run_rtw_capability(
     post-call, and results land in the shared rtw_manifest.json schema the
     CLI/agent/harness runtimes also write. Requires scope + approve=true.
     """
-    scope, source, denied = _resolve_scope(scope_domains, manifest_path)
+    # B-2: caller-supplied scope is audited in the shared resolution path
+    # (with the typed capability_id) — this tool was the ONLY one of the 5
+    # active tools that wrote the row.
+    scope, source, denied = _resolve_scope(
+        scope_domains, manifest_path, tool="rhodawk_run_rtw_capability",
+        capability_id=capability_id, target=target, audit_caller_scope=True)
     if denied:
         return denied
     args = {"target": target, "approve": approve}
@@ -374,13 +406,6 @@ def rhodawk_run_rtw_capability(
     denied = _gate("rhodawk_run_rtw_capability", args)
     if denied:
         return denied
-    # Self-authorization transparency (docs/mcp.md): when the CALLER supplies
-    # the scope_domains this tool runs under, the declaration is recorded in
-    # the audit log. Manifest/session flows authorize from the verified
-    # artifact instead and are not caller self-authorization.
-    if source == "domains":
-        _audit_caller_scope("rhodawk_run_rtw_capability", capability_id,
-                            target, scope)
     denied = _target_precheck(target, source)
     if denied:
         return denied
@@ -428,7 +453,10 @@ def rhodawk_hunt(
     Active testing. Requires a scope source (scope_domains, manifest_path, or
     session manifest) + approve=true. Does not auto-submit findings.
     """
-    scope, source, denied = _resolve_scope(scope_domains, manifest_path)
+    # B-2: caller-supplied scope is audited in the shared resolution path.
+    scope, source, denied = _resolve_scope(
+        scope_domains, manifest_path, tool="rhodawk_hunt", target=target,
+        audit_caller_scope=True)
     if denied:
         return denied
     args = {"target": target, "approve": approve}
@@ -459,7 +487,10 @@ def rhodawk_hunt_class(
     remain in slash skills. Classes excluded by the loaded manifest's
     excluded_classes are refused up front.
     """
-    scope, source, denied = _resolve_scope(scope_domains, manifest_path)
+    # B-2: caller-supplied scope is audited in the shared resolution path.
+    scope, source, denied = _resolve_scope(
+        scope_domains, manifest_path, tool="rhodawk_hunt_class",
+        target=target, audit_caller_scope=True)
     if denied:
         return denied
     if not POLICY._checker.is_vuln_class_allowed(vuln_class):

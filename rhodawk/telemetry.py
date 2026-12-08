@@ -246,12 +246,22 @@ class TokenLedger:
         usage_estimated: bool = False,
         latency_ms: int = 0,
         ts_utc: str | None = None,
+        error: str | None = None,
     ) -> dict:
         """Compute cost, serialize with flock, append one JSON row, and
-        return the row as written (with cumulative fields)."""
+        return the row as written (with cumulative fields).
+
+        BUG-007 (v2.3.3 QA): ``error`` marks a FAILED LLM call (HTTP 4xx/5xx,
+        SSL/connection error, timeout, empty error payload). Failed calls are
+        still recorded (observability) but with ``estimated_cost_usd: 0.0``
+        — an outage must never accrue billable spend, so a transient provider
+        failure can no longer trip the pre-turn $5/day budget breaker
+        prematurely. Failed rows carry an ``error`` field; successful rows
+        keep the exact previous schema (no ``error`` key)."""
         self._ensure_file()
-        cost = compute_cost_usd(provider, model, prompt_tokens, completion_tokens,
-                                cached_tokens, home=self.home)
+        cost = 0.0 if error else compute_cost_usd(
+            provider, model, prompt_tokens, completion_tokens,
+            cached_tokens, home=self.home)
         ts = ts_utc or now_utc().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
         with open(self.path, "a", encoding="utf-8") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
@@ -276,6 +286,8 @@ class TokenLedger:
                     "cumulative_24h_target_cost_usd": round(day_cost + cost, 6),
                     "latency_ms": int(latency_ms),
                 }
+                if error:
+                    row["error"] = str(error)
                 fh.write(json.dumps(row, sort_keys=True) + "\n")
                 fh.flush()
                 os.fsync(fh.fileno())

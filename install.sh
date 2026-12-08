@@ -90,7 +90,7 @@ MCP_SRC="$(resolve_src "mcp" "mcp" "rhodawk/mcp")" || true
 
 usage() {
     cat <<'EOF'
-Usage: ./install.sh [--agent claude|antigravity|gemini|opencode|pi|codex|agents|standalone|mcp|all] [--global|--project]
+Usage: ./install.sh [--agent claude|antigravity|agy|gemini|opencode|pi|codex|agents|generic|standalone|mcp|all] [--global|--project]
 
 Defaults:
   ./install.sh                    Install for Claude Code globally
@@ -884,18 +884,24 @@ install_mcp() {
     # when ~/.rhodawk/venv already had mcp. Reuse the SAME PEP 668-safe
     # managed venv as --agent standalone (ensure_managed_venv) and verify the
     # SDK import inside it. Bare system pip3 is never invoked.
+    # BUG-001 (v2.3.3 QA): the `mcp` SDK moved out of the package's core
+    # dependencies into the optional [mcp] extra (the unconditional core pin
+    # made `pip install '.[proxy]'` unresolvable on Python 3.10-3.11 via the
+    # httpx2 -> h11 >= 0.16 vs mitmproxy 10.x h11 < 0.15 clash). The managed
+    # venv therefore no longer receives the SDK transitively — install the
+    # [mcp] extra explicitly here, then re-verify the import.
     ensure_managed_venv "$SCRIPT_DIR"
     if [ "$venv_ok" = "1" ] && [ -x "$venv_dir/bin/python" ]; then
         if "$venv_dir/bin/python" -c "import mcp.server" >/dev/null 2>&1; then
             echo "[+] mcp SDK verified in the managed venv (import mcp.server OK)"
-        elif [ -x "$venv_dir/bin/pip" ]; then
-            echo "[*] Installing mcp SDK into the managed venv (PEP 668-safe)..."
-            if "$venv_dir/bin/pip" install --quiet 'mcp>=2.2.0'; then
-                echo "[+] mcp SDK installed into the managed venv"
-            else
-                echo "[!] mcp SDK install failed — install manually:"
-                echo "    \"$venv_dir/bin/pip\" install 'mcp>=2.2.0'"
-            fi
+        elif [ -x "$venv_dir/bin/pip" ] \
+             && "$venv_dir/bin/pip" install --quiet -e "$SCRIPT_DIR[mcp]" \
+             && "$venv_dir/bin/python" -c "import mcp.server" >/dev/null 2>&1; then
+            echo "[+] mcp SDK verified in the managed venv (import mcp.server OK)"
+        else
+            echo "[!] mcp SDK install failed — install manually:"
+            echo "    \"$venv_dir/bin/pip\" install -e \"$SCRIPT_DIR[mcp]\""
+            echo "    # or: pip install 'rhodawk-bounty-hunter[mcp]' (Python >= 3.11)"
         fi
     else
         echo "[i] No managed venv — create it for full MCP support (PEP 668-safe):"

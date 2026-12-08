@@ -325,7 +325,8 @@ fi
 # C10: host:port targets key their own recon dir (127.0.0.1:8082 ->
 # 127.0.0.1_8082) so two ports on one host never overwrite each other's
 # artifacts. RECON_OUT_DIR is pinned by engine.py (which keys it the same
-# way via target_normalize.recon_dirname); the standalone-shell default keys
+# way via target_normalize.target_slug — the ONE canonical helper the
+# CLI and the MCP server share, BUG-008); the standalone-shell default keys
 # host_port here. Portless targets keep today's bare-host path.
 if [ -n "${RECON_OUT_DIR:-}" ]; then
     RECON_DIR="$RECON_OUT_DIR"
