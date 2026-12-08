@@ -207,6 +207,37 @@ def param_signature(url: str) -> Tuple[str, str, str, Tuple[str, ...]]:
     return (parts.scheme.lower(), parts.netloc.lower(), parts.path or "/", keys)
 
 
+# PR47 (fix 2c): URL-corpus hygiene. Crawled corpus files (gau/wayback/katana
+# dumps, urls/all.txt, reconFTW url_extract.txt) regularly contain HTML
+# FRAGMENTS scraped from error pages ("</div>", "<body class=...>",
+# "</html>") — not URLs. They must never reach the fused URL records or
+# recon_truth.json: ffuf/nuclei and the candidate classifiers consume the
+# corpus verbatim and would fuzz garbage paths.
+_URL_JUNK_CHARS = re.compile(r"[<>\"'`\\{}]")
+
+
+def is_plausible_url(raw: str) -> bool:
+    """True when a corpus line is an absolute http(s):// URL whose host looks
+    plausible (a name with a dot, an IPv4/IPv6 literal, or localhost).
+
+    Everything else — HTML fragments (``</div>``, ``<body ...>``), relative
+    paths, scheme-less junk, malformed/ambiguous URL syntax — is corpus
+    noise and must be rejected BEFORE canonicalization/dedup."""
+    s = str(raw or "").strip()
+    if not s or len(s.split()) != 1 or _URL_JUNK_CHARS.search(s):
+        return False
+    try:
+        parts = urlsplit(s)
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        return False
+    host = parts.hostname or ""
+    if not host:
+        return False
+    return ("." in host or host == "localhost" or _is_ip_literal(host))
+
+
 def classify_host(host: str, cname: str = "", tech: str = "") -> Tuple[str, str]:
     """Asset classification (Step 2A). Returns (asset_class, cdn_provider).
     cname is a CNAME target; tech is the httpx tech-detect column (any text).
@@ -700,9 +731,14 @@ def build_truth(recon_dir: Path, target: str,
     urls: Dict[Tuple, dict] = {}
     for label, path in url_sources:
         for line in _read_lines(path):
-            canon = canonical_url(line.split()[0] if line.split() else "")
-            if "://" not in canon:
+            raw = line.split()[0] if line.split() else ""
+            # PR47 (fix 2c): reject HTML fragments and other non-URL junk
+            # BEFORE canonicalization — canonical_url() passes anything
+            # with a scheme through, and junk must never land in urls[] /
+            # recon_truth.json.
+            if not is_plausible_url(raw):
                 continue
+            canon = canonical_url(raw)
             sig = param_signature(canon)
             row = urls.setdefault(sig, {"url": canon, "discovered_by": set()})
             row["discovered_by"].add(label)
@@ -1181,11 +1217,21 @@ def resolve_rtw_output_root(rtw_out_dir, target: Optional[str] = None) -> Path:
     return out
 
 
-def _check_scope_line(value: str, checker) -> tuple:
+def _check_scope_line(value: str, checker, first_party_ips=None) -> tuple:
     """(in_scope, host) for a raw line. ``checker=None`` trusts the
-    engine-side enforcement (legacy native path)."""
+    engine-side enforcement (legacy native path).
+
+    PR47 (fix 2b): ``first_party_ips`` is the set of origin IPs resolved for
+    IN-SCOPE hosts during THIS run (hosts/ips.txt evidence). An IP literal
+    can never match a domain-only allowlist, so web/URL/port records living
+    on the target's own origin IP were previously QUARANTINED as
+    out-of-scope — dropping crawled URLs and live probes of the program's
+    own servers. Membership in that set (only — never unrelated IPs)
+    authorizes the record."""
     host = _strip_host(value.split()[0] if value.split() else "")
     if checker is None:
+        return (True, host)
+    if first_party_ips and host in first_party_ips:
         return (True, host)
     try:
         probe = value if "://" in value else f"https://{host}/"
@@ -1217,7 +1263,29 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
     host_evidence: Dict[str, dict] = {}
     stats = {"files_seen": 0, "lines_in": 0, "lines_kept": 0,
              "lines_quarantined": 0, "lines_wildcard_echo": 0,
+             "lines_origin_ip_allowlisted": 0,
              "scope_checker": bool(scope_checker)}
+
+    # PR47 (fix 2b): first-party origin-IP allowlist — pre-pass over the
+    # resolution evidence BEFORE any record is scope-gated. hosts/ips.txt
+    # lines bind an IP to a HOST ("host ip"); when the HOST side is in
+    # scope, that IP is the program's own origin. Bare-IP lines (no host
+    # side) stay unattributed artifacts — they never widen the allowlist.
+    first_party_ips: Set[str] = set()
+    for path in _rtw_glob(rtw_out_dir, "hosts/ips.txt"):
+        for line in _read_lines(path):
+            parts = line.split()
+            if not parts:
+                continue
+            host = _strip_host(parts[0])
+            ip = parts[1] if len(parts) > 1 else parts[0]
+            if not _is_ip_literal(ip):
+                continue
+            if not host or _is_ip_literal(host):
+                continue
+            ok, _ = _check_scope_line(host, scope_checker)
+            if ok:
+                first_party_ips.add(ip)
 
     def _host_row(host: str) -> dict:
         host = _strip_host(host)
@@ -1240,13 +1308,19 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
             # quarantined as out-of-scope).
             stats["lines_wildcard_echo"] += 1
             return (False, "")
-        ok, host = _check_scope_line(value, scope_checker)
+        ok, host = _check_scope_line(value, scope_checker, first_party_ips)
         if not ok:
             stats["lines_quarantined"] += 1
             out["quarantined"].append(
                 {"source": rel, "value": redact_osint_text(value[:200])})
             return (False, host)
         stats["lines_kept"] += 1
+        # PR47 (fix 2b): observability — how many records were admitted via
+        # the first-party origin-IP allowlist (a domain-only checker can
+        # never match an IP literal on its own).
+        if host and first_party_ips and host in first_party_ips \
+                and _is_ip_literal(host):
+            stats["lines_origin_ip_allowlisted"] += 1
         if host:
             _host_row(host)["sources"].add(rel)
         return (True, host)
@@ -1371,7 +1445,13 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
                 elif group in ("urls", "fuzzing", "gf"):
                     for line in _read_lines(path):
                         url = line.split()[0] if line.split() else ""
-                        if "://" not in url or url.startswith("#"):
+                        if url.startswith("#"):
+                            continue
+                        # PR47 (fix 2c): HTML fragments scraped from error
+                        # pages are never URLs — reject before the scope
+                        # gate so junk can neither reach the truth nor the
+                        # quarantine receipt.
+                        if not is_plausible_url(url):
                             continue
                         ok, _ = _record(rel_label, url)
                         if ok:

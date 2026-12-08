@@ -275,6 +275,30 @@ def build_scope_checker(domains: List[str], excluded: List[str]):
         return None
 
 
+def build_scope_checker_from_manifest(manifest_path: str):
+    """PR47 (fix 3): build a fail-closed checker from a COMPILED manifest.
+
+    A SHA-256-verified compiled manifest (--scope-manifest /
+    RHODAWK_SCOPE_MANIFEST, forwarded by recon_engine.sh) is a FIRST-CLASS
+    scope authority for the delegated gap-fill phases — equal to explicit
+    --scope-domain patterns. Returns ``(checker, "")`` on success or
+    ``(None, reason)`` when the manifest is missing/tampered/unusable; the
+    caller must BLOCK in that case, never fall back to a weaker source.
+    ScopeChecker.from_manifest loads with require_valid_hash=True, so a
+    tampered file raises before any pattern is parsed."""
+    path = str(manifest_path or "").strip()
+    if not path:
+        return None, "scope manifest authority empty"
+    if ScopeChecker is None:
+        return None, ("scope checker unavailable — cannot verify the "
+                      "manifest authority")
+    try:
+        return ScopeChecker.from_manifest(path), ""
+    except Exception as exc:  # noqa: BLE001 — any unusable authority blocks
+        return (None, f"scope manifest authority unusable ({path}): {exc} "
+                      "(fail-closed, never falls back)")
+
+
 def load_scope_from_config() -> Tuple[List[str], List[str]]:
     """Load scope patterns from <data_home>/config.json (keys:
     scope_domains / scope_excluded_domains), so harness and ReAct runtimes
@@ -883,6 +907,7 @@ def run_capability(capability_id: str, target: str,
                    recon_dir: Optional[Path] = None,
                    scope_domains: Optional[List[str]] = None,
                    scope_excluded: Optional[List[str]] = None,
+                   scope_manifest: Optional[str] = None,
                    checker=None,
                    allow_unscoped: bool = False,
                    force: bool = False,
@@ -929,18 +954,30 @@ def run_capability(capability_id: str, target: str,
 
     # Step 5 (pre-call) — scope gate, FAIL CLOSED. reconFTW delegation is a
     # bigger hammer than Rhodawk's native pipeline, so it is gated harder than
-    # upstream: without explicit scope patterns (caller-provided checker,
-    # --scope-domain args, or config.json scope_domains) the delegation is
-    # refused — no reconFTW subprocess, block logged to audit.jsonl. The only
-    # opt-out is --no-scope-check (allow_unscoped), for local demo testing.
+    # upstream: without an explicit scope authority (caller-provided checker,
+    # a verified compiled manifest, --scope-domain args, or config.json
+    # scope_domains) the delegation is refused — no reconFTW subprocess, block
+    # logged to audit.jsonl. The only opt-out is --no-scope-check
+    # (allow_unscoped), for local demo testing.
+    # PR47 (fix 3): a verified compiled manifest is checked FIRST — it is the
+    # single scope authority (mirroring the engine's B3 filter); a tampered
+    # manifest BLOCKS here and never falls back to config.json patterns.
+    if checker is None and not allow_unscoped and scope_manifest:
+        checker, manifest_err = build_scope_checker_from_manifest(scope_manifest)
+        if checker is None:
+            audit_scope_block(target, manifest_err)
+            return _result(RESULT_SKIPPED, capability_id, target, digest=digest,
+                           reason=manifest_err, blocked=True)
     if checker is None and not allow_unscoped:
         cfg_domains, cfg_excluded = load_scope_from_config()
         merged_domains = list(scope_domains or []) + cfg_domains
         merged_excluded = list(scope_excluded or []) + cfg_excluded
         checker = build_scope_checker(merged_domains, merged_excluded)
     if checker is None and not allow_unscoped:
-        reason = ("fail-closed: no scope patterns configured — pass --scope-domain "
-                  "(repeatable) or --no-scope-check to opt out for local demo testing")
+        reason = ("fail-closed: no scope authority configured — pass "
+                  "--scope-manifest <compiled_scope.json> or --scope-domain "
+                  "(repeatable), or --no-scope-check to opt out for local "
+                  "demo testing")
         audit_scope_block(target, reason)
         return _result(RESULT_SKIPPED, capability_id, target, digest=digest,
                        reason=reason, blocked=True)
@@ -1281,6 +1318,12 @@ def _add_target_args(parser: argparse.ArgumentParser) -> None:
                         help="In-scope pattern (repeat or comma-separate). Fail-closed gate.")
     parser.add_argument("--scope-exclude", action="append", default=[],
                         help="Out-of-scope pattern (repeat or comma-separate).")
+    parser.add_argument("--scope-manifest", default="",
+                        help="Compiled scope manifest (SHA-256 verified) as a "
+                             "first-class authority for the fail-closed gate "
+                             "(forwarded by recon_engine.sh when a verified "
+                             "manifest is active). A tampered manifest blocks; "
+                             "it never falls back to a weaker source.")
     parser.add_argument("--no-scope-check", action="store_true",
                         help="opt out of the fail-closed scope gate (local demo testing only)")
     parser.add_argument("--force", action="store_true",
@@ -1346,6 +1389,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     scope_domains = _flatten(args.scope_domain if hasattr(args, "scope_domain") else [])
     scope_excluded = _flatten(args.scope_exclude if hasattr(args, "scope_exclude") else [])
+    scope_manifest = (getattr(args, "scope_manifest", "") or "").strip() or None
     recon_dir = Path(args.recon_dir) if getattr(args, "recon_dir", None) else None
     timeout = getattr(args, "timeout", None)
 
@@ -1391,6 +1435,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "run":
         res = run_capability(args.capability_id, args.target, recon_dir=recon_dir,
                              scope_domains=scope_domains, scope_excluded=scope_excluded,
+                             scope_manifest=scope_manifest,
                              allow_unscoped=args.no_scope_check,
                              force=args.force, timeout_secs=timeout)
         if args.quiet:
@@ -1406,6 +1451,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "phase":
         results = run_phase(args.phase, args.target, recon_dir=recon_dir,
                             scope_domains=scope_domains, scope_excluded=scope_excluded,
+                            scope_manifest=scope_manifest,
                             allow_unscoped=args.no_scope_check,
                             force=args.force, timeout_secs=timeout)
         if args.quiet:
@@ -1417,7 +1463,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # run-all
     results = run_all(args.target, recon_dir=recon_dir, scope_domains=scope_domains,
-                      scope_excluded=scope_excluded, allow_unscoped=args.no_scope_check,
+                      scope_excluded=scope_excluded, scope_manifest=scope_manifest,
+                      allow_unscoped=args.no_scope_check,
                       force=args.force, timeout_secs=timeout)
     if args.quiet:
         for res in results:

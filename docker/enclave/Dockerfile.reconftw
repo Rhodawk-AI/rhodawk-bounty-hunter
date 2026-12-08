@@ -144,7 +144,8 @@ RUN set -eux; \
         GOPATH_BIN="$(go env GOPATH 2>/dev/null)/bin"; \
     fi; \
     for bindir in /root/go/bin "${GOPATH_BIN}" \
-                  /root/.cargo/bin /usr/local/go/bin; do \
+                  /root/.cargo/bin /usr/local/go/bin \
+                  /root/.local/bin; do \
         if [ -d "${bindir}" ]; then \
             find "${bindir}" -maxdepth 1 -type f -executable \
                  -exec cp -a {} /usr/local/bin/ \; 2>/dev/null || true; \
@@ -171,6 +172,53 @@ RUN set -eux; \
     install -d -m 0755 -o "${RECONFTW_UID}" -g "${RECONFTW_UID}" \
         "${RTW_REAL}/Recon" 2>/dev/null || true; \
     chmod g+x,o+x /root 2>/dev/null || true
+
+# ── 2b. Python-stage web tools (urless & friends) for the non-root runner ────
+# ROOT CAUSE (PR47, fix 2a): upstream reconFTW installs its PYTHON tools
+# (urless, sway, ...) with `uv tool install git+https://github.com/<repo>`
+# into /root/.local/bin — NOT into /root/go/bin. The Go-binary mirror above
+# never saw that dir, so the non-root runner died with "urless: command not
+# found" in web.sh and every crawled URL was dropped (unique_urls: 0).
+# Self-heal: when the base image lacks uv/urless, install urless the SAME
+# way upstream does (build-time network IS available; the air-gap applies
+# at RUNTIME only), then re-mirror.
+RUN set -eux; \
+    if [ -d /root/.local/bin ]; then \
+        find /root/.local/bin -maxdepth 1 -type f -executable \
+             -exec cp -a {} /usr/local/bin/ \; 2>/dev/null || true; \
+    fi; \
+    UV_BIN=""; \
+    if command -v uv >/dev/null 2>&1; then \
+        UV_BIN="$(command -v uv)"; \
+    elif [ -x /root/.local/bin/uv ]; then \
+        UV_BIN="/root/.local/bin/uv"; \
+    fi; \
+    if ! command -v urless >/dev/null 2>&1 && [ -n "$UV_BIN" ]; then \
+        "$UV_BIN" tool install --force \
+            git+https://github.com/xnl-h4ck3r/urless || true; \
+        if [ -d /root/.local/bin ]; then \
+            find /root/.local/bin -maxdepth 1 -type f -executable \
+                 -exec cp -a {} /usr/local/bin/ \; 2>/dev/null || true; \
+        fi; \
+    fi
+
+# ── 2c. Build-time critical-binary verification (fail-closed) ────────────────
+# The web/crawl stage silently produces EMPTY results when a critical
+# binary is missing (live evidence: missing urless → "urless: command not
+# found" → crawled URLs dropped → unique_urls: 0). Refuse to tag a
+# half-provisioned image: the build FAILS naming every missing binary.
+RUN set -eux; \
+    MISSING=""; \
+    for b in reconftw.sh subfinder httpx katana urless nuclei dnsx anew; do \
+        command -v "$b" >/dev/null 2>&1 || MISSING="$MISSING $b"; \
+    done; \
+    if [ -n "$MISSING" ]; then \
+        echo "FATAL: reconftw runner image missing critical binaries:${MISSING}" >&2; \
+        echo "       the web/crawl stages would silently produce empty results" >&2; \
+        echo "       (fix the base image RECONFTW_IMAGE or install the tools above)" >&2; \
+        exit 1; \
+    fi; \
+    echo "reconftw runner image: all critical binaries verified on PATH"
 
 # ── 3. Non-root runner identity (matches the rhodawk-runner UID contract) ──
 RUN (getent group "${RECONFTW_GROUP}" >/dev/null 2>&1 \
