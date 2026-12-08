@@ -514,6 +514,68 @@ def _build_scope_checker(domains, excluded):
                                           if str(e).strip()])
 
 
+def _manifest_scope_overlay(scope_manifest, domains, excluded):
+    """PR47 follow-up (live CLI Bug 4): verify the compiled scope manifest
+    and merge its patterns with the CLI scope flags.
+
+    recon_engine.sh forwards RTW_SCOPE_ARGS to Canonical Fusion as
+    ``fuse --recon-dir ... --target ... --scope-manifest
+    /etc/rhodawk/compiled_scope.json --scope-domain ... --scope-exclude ...``
+    (the exact RTW_SCOPE_ARGS order built at recon_engine.sh:552-557). The
+    fuse subparser had no --scope-manifest, so every manifest-authority run
+    died with "unrecognized arguments: --scope-manifest ..." (exit 2) and
+    recon_truth.json was never regenerated (raw artifacts remained the
+    fallback).
+
+    The manifest is a FIRST-CLASS scope authority (same contract as
+    rtw_adapter.build_scope_checker_from_manifest): ScopeChecker.from_manifest
+    loads with require_valid_hash=True, so a missing/tampered file FAILS
+    CLOSED — the caller must abort, never fall back to the CLI flags alone.
+    On success the manifest's allow/exclude patterns are merged (manifest
+    first, CLI flags appended, order-preserving dedup) so the scope recorded
+    in the truth document — and, on the fuse-rtw path, the ScopeChecker that
+    drives the origin-IP allowlist (_resolved_origin_ip_seeds +
+    first_party_ips) — honors the manifest consistently with fuse-rtw.
+
+    Returns ``(merged_domains, merged_excluded, manifest_info, err)``:
+    err is "" on success; ``manifest_info`` (path / program_handle / sha256)
+    is None when no manifest was requested and is recorded in the truth as
+    ``scope_manifest`` for the audit trail."""
+    manifest_path = str(scope_manifest or "").strip()
+    merged_domains = [str(d) for d in (domains or []) if str(d).strip()]
+    merged_excluded = [str(e) for e in (excluded or []) if str(e).strip()]
+    if not manifest_path:
+        return merged_domains, merged_excluded, None, ""
+    try:
+        from tools.scope_checker import ScopeChecker
+    except ImportError:
+        try:
+            from scope_checker import ScopeChecker
+        except ImportError:
+            return (merged_domains, merged_excluded, None,
+                    "scope checker unavailable — cannot verify the manifest "
+                    "authority (fail-closed)")
+    try:
+        checker = ScopeChecker.from_manifest(manifest_path)
+    except Exception as exc:  # noqa: BLE001 — any unusable authority blocks
+        return (merged_domains, merged_excluded, None,
+                f"scope manifest authority unusable ({manifest_path}): {exc} "
+                "(fail-closed, never falls back)")
+    # order-preserving union: manifest patterns first, CLI flags appended
+    merged_domains = list(dict.fromkeys(
+        [str(d) for d in (checker.domains or [])] + merged_domains))
+    merged_excluded = list(dict.fromkeys(
+        [str(e) for e in (checker.excluded_domains or [])] + merged_excluded))
+    info = {"path": manifest_path}
+    manifest_obj = getattr(checker, "manifest", None)
+    if manifest_obj is not None:
+        if getattr(manifest_obj, "program_handle", None):
+            info["program_handle"] = manifest_obj.program_handle
+        if getattr(manifest_obj, "manifest_sha256", None):
+            info["sha256"] = manifest_obj.manifest_sha256
+    return merged_domains, merged_excluded, info, ""
+
+
 def record_fusion_status(target: str, status: str, reason: str = "") -> None:
     """Write (or clear) the FUSION row of rtw_manifest.json — the same manifest
     the rtw_adapter uses, so tool_health in recon_truth.json and the
@@ -978,12 +1040,19 @@ def compute_delta(previous: dict, current: dict) -> dict:
 def fuse(recon_dir: Path, target: str,
          scope_domains: Optional[List[str]] = None,
          scope_excluded: Optional[List[str]] = None,
-         scope_enforced: bool = True) -> Tuple[dict, Optional[dict]]:
+         scope_enforced: bool = True,
+         scope_manifest_info: Optional[dict] = None) -> Tuple[dict, Optional[dict]]:
     """Build the new truth, diff against the previous run, archive the old
     truth, write recon_truth.json + delta.json + the mirror copy.
 
     scope_enforced=False records an explicit --no-scope-check run so the
-    truth document states its own enforcement status (B1)."""
+    truth document states its own enforcement status (B1).
+    scope_manifest_info (PR47 follow-up, live CLI Bug 4) records the verified
+    compiled-scope-manifest authority (path / program_handle / sha256) as
+    truth["scope_manifest"] — the CLI caller passes it only after
+    _manifest_scope_overlay verified the manifest fail-closed and merged its
+    patterns into scope_domains/scope_excluded (origin-IP preservation
+    consistent with the fuse-rtw path)."""
     recon_dir = Path(recon_dir)
     truth_path = recon_dir / "recon_truth.json"
     delta_path = recon_dir / "delta.json"
@@ -1033,6 +1102,8 @@ def fuse(recon_dir: Path, target: str,
 
     truth = build_truth(recon_dir, target, scope_domains, scope_excluded)
     truth["scope_enforced"] = bool(scope_enforced)
+    if scope_manifest_info:
+        truth["scope_manifest"] = dict(scope_manifest_info)
     truth["previous_run_incomplete"] = bool(previous_run_incomplete)
     if truth.get("status") == STATUS_DEGRADED:
         bad = [rel for rel, state in truth["input_integrity"].items()
@@ -1861,6 +1932,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_fuse.add_argument("--target", required=True)
     p_fuse.add_argument("--scope-domain", action="append", default=[])
     p_fuse.add_argument("--scope-exclude", action="append", default=[])
+    p_fuse.add_argument("--scope-manifest", default="",
+                        help="path to the SHA-256-verified compiled scope "
+                             "manifest (recon_engine.sh forwards "
+                             "/etc/rhodawk/compiled_scope.json via "
+                             "RTW_SCOPE_ARGS; verified fail-closed and merged "
+                             "with --scope-domain/--scope-exclude)")
     p_fuse.add_argument("--no-scope-check", action="store_true",
                         help="record scope_enforced=false (recon_engine.sh forwards "
                              "this when the run used the demo opt-out; fusion still runs)")
@@ -1893,6 +1970,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_rtw.add_argument("--target", required=True)
     p_rtw.add_argument("--scope-domain", action="append", default=[])
     p_rtw.add_argument("--scope-exclude", action="append", default=[])
+    p_rtw.add_argument("--scope-manifest", default="",
+                       help="path to the SHA-256-verified compiled scope "
+                            "manifest (first-class authority; verified "
+                            "fail-closed and merged with the CLI patterns — "
+                            "drives the origin-IP allowlist checker)")
     p_rtw.add_argument("--home", default="",
                        help="RHODAWK_HOME override (default $RHODAWK_HOME)")
     p_rtw.add_argument("--no-scope-check", action="store_true",
@@ -1924,22 +2006,39 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.cmd == "fuse-rtw":
+        merged_domains, merged_excluded = args.scope_domain, args.scope_exclude
+        manifest_info = None
         checker = None
         if not args.no_scope_check:
-            checker = _build_scope_checker(args.scope_domain,
-                                           args.scope_exclude)
+            merged_domains, merged_excluded, manifest_info, err = \
+                _manifest_scope_overlay(args.scope_manifest, args.scope_domain,
+                                        args.scope_exclude)
+            if err:
+                print(f"[!] fuse-rtw: {err}", file=sys.stderr)
+                return 2
+            checker = _build_scope_checker(merged_domains, merged_excluded)
         fuse_reconftw_outputs(
             Path(args.rtw_out_dir), args.target, scope_checker=checker,
-            scope_domains=args.scope_domain,
-            scope_excluded=args.scope_exclude,
+            scope_domains=merged_domains,
+            scope_excluded=merged_excluded,
             home=Path(args.home) if args.home else None,
             quiet=args.quiet)
         return 0
 
+    merged_domains, merged_excluded = args.scope_domain, args.scope_exclude
+    manifest_info = None
+    if not args.no_scope_check:
+        merged_domains, merged_excluded, manifest_info, err = \
+            _manifest_scope_overlay(args.scope_manifest, args.scope_domain,
+                                    args.scope_exclude)
+        if err:
+            print(f"[!] fuse: {err}", file=sys.stderr)
+            return 2
     truth, delta = fuse(Path(args.recon_dir), args.target,
-                        scope_domains=args.scope_domain,
-                        scope_excluded=args.scope_exclude,
-                        scope_enforced=not args.no_scope_check)
+                        scope_domains=merged_domains,
+                        scope_excluded=merged_excluded,
+                        scope_enforced=not args.no_scope_check,
+                        scope_manifest_info=manifest_info)
     if not args.quiet:
         c = truth["counts"]
         print(f"[+] recon_truth.json: {Path(args.recon_dir) / 'recon_truth.json'} "

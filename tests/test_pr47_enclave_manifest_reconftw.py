@@ -847,3 +847,130 @@ class TestFix6aEngineResolverPin:
             proc = subprocess.run(["bash", "-n", str(script)],
                                   capture_output=True, text=True)
             assert proc.returncode == 0, proc.stderr
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Live CLI Bug 4 (post-Docker-verification): recon_fusion.py fuse rejects
+# --scope-manifest — recon_engine.sh forwards RTW_SCOPE_ARGS to Canonical
+# Fusion as `fuse --recon-dir ... --target ... --scope-manifest <path>
+# --scope-domain ... --scope-exclude ...`, the fuse subparser lacked the
+# flag, so fusion died with "unrecognized arguments" (exit 2) and
+# recon_truth.json was never regenerated (raw artifacts remained fallback).
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def _compiled_manifest(path: Path, handle: str = "acme") -> Path:
+    from contracts.scope import CompiledScopeManifest
+    manifest = CompiledScopeManifest(
+        program_handle=handle, program_name=f"Program {handle}",
+        auth_mode="keyless_public", sources=["test"],
+        allow_patterns=["rest.vulnweb.com", "*.vulnweb.com"])
+    return manifest.save(path)
+
+
+def _fusion_cli(*argv, home: Path) -> subprocess.CompletedProcess:
+    """Invoke the fusion CLI exactly like recon_engine.sh does (file entry
+    via -m; RHODAWK_HOME isolated; PYTHONPATH=rhodawk for the lazy
+    tools.* imports)."""
+    env = {**os.environ,
+           "RHODAWK_HOME": str(home),
+           "PYTHONPATH": str(REPO_ROOT / "rhodawk")}
+    return subprocess.run(
+        [sys.executable, "-m", "rhodawk.tools.recon_fusion", *argv],
+        capture_output=True, text=True, env=env, cwd=str(REPO_ROOT))
+
+
+class TestFix4FusionCliScopeManifest:
+    def test_fuse_engine_arg_order_exits_zero(self, tmp_path):
+        """The exact recon_engine.sh RTW_SCOPE_ARGS order:
+        fuse --recon-dir ... --target ... --scope-manifest <path>
+        --scope-domain ... --scope-exclude ...  →  exit 0 with a valid,
+        freshly regenerated recon_truth.json recording the manifest
+        authority + merged patterns."""
+        mpath = _compiled_manifest(tmp_path / "compiled_scope.json")
+        recon = tmp_path / "recon"
+        (recon / "live").mkdir(parents=True)
+        (recon / "live" / "urls.txt").write_text(
+            "http://rest.vulnweb.com/ [200] [Welcome] [nginx] [1024]\n")
+        proc = _fusion_cli(
+            "fuse", "--recon-dir", str(recon), "--target", TARGET,
+            "--scope-manifest", str(mpath),
+            "--scope-domain", "rest.vulnweb.com",
+            "--scope-exclude", "excluded.vulnweb.com",
+            home=tmp_path / "home")
+        assert proc.returncode == 0, proc.stderr
+        truth = json.loads((recon / "recon_truth.json").read_text())
+        assert truth["schema_version"] and truth["target"] == TARGET
+        assert truth["counts"]["live_hosts"] >= 1
+        assert truth["scope_enforced"] is True
+        # the manifest authority is recorded for the audit trail
+        assert truth["scope_manifest"]["path"] == str(mpath)
+        assert truth["scope_manifest"]["program_handle"] == "acme"
+        assert truth["scope_manifest"].get("sha256")
+        # manifest patterns merged (order-preserving, deduped) with CLI flags
+        assert truth["scope_patterns"]["domains"] == \
+            ["*.vulnweb.com", "rest.vulnweb.com"]
+        assert truth["scope_patterns"]["excluded"] == ["excluded.vulnweb.com"]
+
+    def test_fuse_tampered_manifest_fails_closed(self, tmp_path):
+        """A SHA-256-tampered manifest must abort fusion (exit 2, no truth
+        regenerated) — never fall back to the CLI flags alone."""
+        mpath = _compiled_manifest(tmp_path / "compiled_scope.json")
+        tampered = json.loads(mpath.read_text())
+        tampered["allow_patterns"] = ["*.evil.example"]
+        bad = tmp_path / "tampered.json"
+        bad.write_text(json.dumps(tampered))
+        recon = tmp_path / "recon"
+        recon.mkdir()
+        proc = _fusion_cli(
+            "fuse", "--recon-dir", str(recon), "--target", TARGET,
+            "--scope-manifest", str(bad),
+            home=tmp_path / "home")
+        assert proc.returncode == 2, proc.stdout
+        assert "fail-closed" in proc.stderr
+        assert not (recon / "recon_truth.json").exists(), \
+            "a tampered authority must never produce a truth document"
+
+    def test_fuse_subparser_matches_engine_scope_flags(self, tmp_path):
+        """Flag-parity guard: every scope flag recon_engine.sh can append to
+        the fuse invocation (RTW_SCOPE_ARGS) is accepted by the subparser."""
+        proc = _fusion_cli("fuse", "--help", home=tmp_path)
+        assert proc.returncode == 0
+        for flag in ("--scope-manifest", "--scope-domain",
+                     "--scope-exclude", "--no-scope-check"):
+            assert flag in proc.stdout, \
+                f"recon_engine.sh forwards {flag} — the fuse subparser " \
+                "must accept it"
+
+    def test_fuse_rtw_scope_manifest_origin_ip_preserved(self, tmp_path):
+        """fuse-rtw flag parity + origin-IP preservation consistency: the
+        manifest-verified checker drives the origin-IP allowlist, so the
+        in-scope target's RESOLVED origin IP in hosts/cdn_providers.txt is
+        NOT quarantined while the out-of-scope IP IS. The resolution
+        evidence (hosts/resolution.txt in the RHODAWK_HOME recon dir — the
+        engine's own Phase 2.5 artifact) is the seed source, exactly like
+        the live rest.vulnweb.com run."""
+        mpath = _compiled_manifest(tmp_path / "compiled_scope.json")
+        tree = tmp_path / "out"
+        (tree / "hosts").mkdir(parents=True)
+        (tree / "hosts" / "cdn_providers.txt").write_text(
+            "18.215.71.186\tcloudflare\n9.9.9.9\tcloudflare\n")
+        # engine-written resolution evidence binding the in-scope host to
+        # its origin IP (seed source for the origin-IP allowlist)
+        live_target = "rest.vulnweb.com"
+        base = tmp_path / "home" / "recon" / live_target
+        (base / "hosts").mkdir(parents=True)
+        (base / "hosts" / "resolution.txt").write_text(
+            "rest.vulnweb.com\t18.215.71.186\t\n")
+        proc = _fusion_cli(
+            "fuse-rtw", "--rtw-out-dir", str(tree), "--target", live_target,
+            "--scope-manifest", str(mpath),
+            "--scope-domain", "rest.vulnweb.com",
+            home=tmp_path / "home")
+        assert proc.returncode == 0, proc.stderr
+        truth = json.loads((base / "recon_truth.json").read_text())
+        dropped = "\n".join(truth["scope_dropped"])
+        assert "18.215.71.186" not in dropped, \
+            "the manifest-authorized origin IP was quarantined"
+        assert "9.9.9.9" in dropped, \
+            "the out-of-scope IP must still be quarantined (fail-closed)"
