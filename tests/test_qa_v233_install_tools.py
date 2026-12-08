@@ -44,9 +44,25 @@ def _make_stub(bin_dir: Path, name: str, version_line: str,
 
 
 class TestB4HttpxIdentityCheck:
+    # Test isolation (v2.3.3 QA follow-up): the candidate walk in
+    # _pd_httpx_ok also probes $HOME/go/bin/httpx and `command -v httpx`.
+    # On a real dev VPS (/root/go/bin/httpx present) the un-isolated
+    # subprocess fell through the rejected Python stub to the HOST's real
+    # PD binary and returned PD. Both tests run with HOME pointing at the
+    # tmp_path (no $HOME/go/bin) and a minimal PATH (no host httpx) so the
+    # verdict depends ONLY on RHODAWK_HTTPX_BIN.
+    ISOLATED_ENV = {"HOME": None, "PATH": "/usr/bin:/bin"}  # filled per-test
+
+    @staticmethod
+    def _isolated_env(tmp_path) -> dict:
+        env = dict(TestB4HttpxIdentityCheck.ISOLATED_ENV)
+        env["HOME"] = str(tmp_path)
+        return env
+
     def test_python_httpx_stub_is_rejected(self, tmp_path):
         """A non-ProjectDiscovery httpx (the Python CLI's -version output)
-        must NOT verify as the Go tool."""
+        must NOT verify as the Go tool — even on hosts that HAVE a real PD
+        httpx under $HOME/go/bin (isolated HOME + PATH)."""
         stub = _make_stub(tmp_path, "httpx",
                           "2.3.2 — python httpx CLI (encode/httpx)")
         fn = _extract_pd_httpx_fn()
@@ -55,7 +71,8 @@ class TestB4HttpxIdentityCheck:
              f"{fn}\n"
              f"RHODAWK_HTTPX_BIN={stub}\n"
              f"if _pd_httpx_ok >/dev/null 2>&1; then echo PD; else echo NOTPD; fi"],
-            capture_output=True, text=True, timeout=60)
+            capture_output=True, text=True, timeout=60,
+            env=self._isolated_env(tmp_path))
         assert proc.returncode == 0, proc.stderr
         assert "NOTPD" in proc.stdout
 
@@ -68,7 +85,8 @@ class TestB4HttpxIdentityCheck:
              f"{fn}\n"
              f"RHODAWK_HTTPX_BIN={stub}\n"
              f"_pd_httpx_ok"],
-            capture_output=True, text=True, timeout=60)
+            capture_output=True, text=True, timeout=60,
+            env=self._isolated_env(tmp_path))
         assert proc.returncode == 0, proc.stderr
         assert proc.stdout.strip() == str(stub)
 

@@ -170,7 +170,15 @@ class TestBug003ChainFailClosed:
         """A DISABLED brain (no provider configured) keeps the legacy
         behavior: fall through to the standalone prompt mode, which exits 1
         with the setup hint when no client is available — NOT the new
-        fail-closed LLM-failure path."""
+        fail-closed LLM-failure path.
+
+        Test isolation (v2.3.3 QA follow-up): on a real dev VPS the test
+        only unset three API keys, so `_get_client()` picked up the host's
+        real /root/.rhodawk config (nvidia + NVIDIA_API_KEY) or a RUNNING
+        local Ollama and made a live LLM call instead of exiting. Isolate
+        $RHODAWK_HOME / $RHODAWK_CONFIG_FILE to tmp_path, scrub the known
+        provider keys, and stub engine._get_client to an unavailable client
+        — 100% offline and deterministic, no Ollama probe, no host config."""
         fdir = self._findings(tmp_path)
 
         class _DisabledBrain:
@@ -184,11 +192,30 @@ class TestBug003ChainFailClosed:
                             lambda *a, **k: None)
         monkeypatch.setattr(engine, "_read_stdin_or_prompt",
                             lambda *a, **k: "a described bug")
-        # a stale exported provider key (e.g. from an earlier vault test)
-        # would make the standalone fallback "available" and hit the network
-        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-        monkeypatch.delenv("GROQ_API_KEY", raising=False)
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        # host-state isolation: no saved config, no running Ollama
+        monkeypatch.setenv("RHODAWK_HOME", str(tmp_path / "rhodawk-home"))
+        monkeypatch.setenv("RHODAWK_CONFIG_FILE",
+                           str(tmp_path / "rhodawk-home" / "config.json"))
+        # scrub every provider key the auto-detect walk honors (the host VPS
+        # carries NVIDIA_API_KEY etc. in its environment)
+        for key in ("OPENAI_API_KEY", "GROQ_API_KEY", "ANTHROPIC_API_KEY",
+                    "DEEPSEEK_API_KEY", "XAI_API_KEY", "GEMINI_API_KEY",
+                    "NVIDIA_API_KEY", "CEREBRAS_API_KEY", "MISTRAL_API_KEY",
+                    "OPENROUTER_API_KEY", "ORCAROUTER_API_KEY",
+                    "REQUESTY_API_KEY", "LITELLM_API_KEY",
+                    "TOGETHER_API_KEY", "PERPLEXITY_API_KEY",
+                    "KIMI_DEFAULT_MODEL", "MOONSHOT_API_KEY"):
+            monkeypatch.delenv(key, raising=False)
+        # deterministic fallback: the standalone prompt mode must see an
+        # unavailable client regardless of what the host has installed
+        # (running Ollama, saved config, pip packages)
+        class _UnavailableClient:
+            available = False
+            provider = "none"
+            description = "unavailable (test stub)"
+
+        monkeypatch.setattr(engine, "_get_client",
+                            lambda *a, **k: _UnavailableClient())
         with pytest.raises(SystemExit) as ei:
             engine.cmd_chain(argparse.Namespace(findings_dir=str(fdir),
                                                 finding=""))
