@@ -349,16 +349,16 @@ class TestEnclaveMissingHint:
 
 class TestVersionMetadata:
     """Every release lands consistently across the four release files
-    (2.3.2 → 2.3.3 in v2.3.3)."""
+    (2.3.3 → 2.3.4 in v2.3.4)."""
 
     def test_all_release_files_carry_214(self):
         import rhodawk
-        assert rhodawk.__version__ == "2.3.3"
+        assert rhodawk.__version__ == "2.3.4"
         pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        assert 'version = "2.3.3"' in pyproject
+        assert 'version = "2.3.4"' in pyproject
         npm = json.loads(
             (REPO_ROOT / "npm" / "package.json").read_text(encoding="utf-8"))
-        assert npm["version"] == "2.3.3"
+        assert npm["version"] == "2.3.4"
         plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json")
                             .read_text(encoding="utf-8"))
-        assert plugin["version"] == "2.3.3"
+        assert plugin["version"] == "2.3.4"
