@@ -1488,7 +1488,17 @@ fi
 # ============================================================
 echo ""
 log_info "Phase 5.5: reconFTW Web/JS/TLS Gap-Fill"
-if _rtw_ready; then
+# PR48 (fix 1c, mirroring the Phase 1.5 v2.3.2 fix-12 guard): virtualhost
+# discovery fuzzes Host permutations derived from the target's DOMAIN —
+# meaningless on an IP, loopback or CIDR target, and on the pi-lab L1 live
+# receipt run Phase 5.5 virtualhosts (rtw/.work/virtualhosts) ate the whole
+# 120s budget against the 5-route 127.0.0.1:<port> lab. Skip the whole
+# block for non-domain targets (the adapter enforces the same guard —
+# defense in depth).
+if [ "$TARGET_TYPE" = "ip" ] || [ "$TARGET_TYPE" = "local" ] \
+        || [ "$TARGET_TYPE" = "cidr" ]; then
+    log_step "Phase 5.5 skipped: virtualhosts/JS/TLS gap-fill is domain-only (target type: $TARGET_TYPE)"
+elif _rtw_ready; then
     _rtw_run_phase "5.5" || log_step "reconFTW Phase 5.5 reported failures — continuing native pipeline"
     mkdir -p "$RECON_DIR/urls"
     touch "$RECON_DIR/urls/all.txt"

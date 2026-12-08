@@ -38,7 +38,7 @@ API keys (env vars):
   REQUESTY_BASE_URL   - Requesty base URL (default: https://router.requesty.ai/v1,
                         EU: https://router.eu.requesty.ai/v1)
   NVIDIA_API_KEY      — NVIDIA NIM (nvidia/nemotron-3-ultra-550b-a55b,
-                        qwen/qwen2.5-coder-32b-instruct, etc.)
+                        nvidia/nemotron-3-nano-omni-30b-a3b-reasoning, etc.)
   NVIDIA_NIM_BASE_URL - NVIDIA NIM base URL (default:
                         https://integrate.api.nvidia.com/v1; point it at a
                         self-hosted NIM endpoint to override)
@@ -1174,11 +1174,13 @@ class LLMClient:
                 return live
             # Hosted NIM catalog highlights (https://build.nvidia.com). A
             # self-hosted NIM endpoint exposes exactly its own loaded model.
-            # meta/llama-3.3-70b-instruct returned HTTP 410 Gone on the hosted
-            # endpoint — retired ids stay out of the catalog.
+            # meta/llama-3.3-70b-instruct and qwen/qwen2.5-coder-32b-instruct
+            # returned HTTP 410 Gone on the hosted endpoint (qwen retired
+            # 2026-05-12) — retired ids stay out of the catalog; the active
+            # nemotron-3-nano-omni reasoning model replaces the qwen coder.
             return [
                 "nvidia/nemotron-3-ultra-550b-a55b",
-                "qwen/qwen2.5-coder-32b-instruct",
+                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
                 "nvidia/llama-3.1-nemotron-70b-instruct",
                 "deepseek-ai/deepseek-r1",
             ]

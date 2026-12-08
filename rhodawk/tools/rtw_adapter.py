@@ -1216,13 +1216,16 @@ def run_phase(phase: str, target: str, **kwargs) -> List[dict]:
                "5.5": PHASE_5_5_CAPABILITIES}.get(str(phase))
     if cap_ids is None:
         raise ValueError(f"unknown phase: {phase} (expected '1.5' or '5.5')")
-    # v2.3.2 (fix 12, defense in depth beside recon_engine.sh's TARGET_TYPE
-    # guard): Phase 1.5's DNS permutation / ASN / CDN delegation is
-    # meaningless on an IP, loopback or CIDR target — upstream's sub_permut
+    # v2.3.2 (fix 12) + PR48 (fix 1c, defense in depth beside recon_engine.sh's
+    # TARGET_TYPE guards): Phase 1.5's DNS permutation / ASN / CDN delegation
+    # is meaningless on an IP, loopback or CIDR target — upstream's sub_permut
     # treats the ADDRESS as a domain name and the engine merge then floods
-    # the probe list with bogus hosts. Skip the whole group without
+    # the probe list with bogus hosts — and Phase 5.5's virtualhosts fuzzing
+    # derives Host permutations from the target's DOMAIN (the live pi-lab L1
+    # receipt run had Phase 5.5 virtualhosts eat the whole 120s budget
+    # against the 5-route 127.0.0.1:<port> lab). Skip the whole group without
     # spawning reconftw.sh.
-    if str(phase) == "1.5":
+    if str(phase) in ("1.5", "5.5"):
         try:
             from target_normalize import detect_target_type
         except ImportError:
@@ -1233,7 +1236,7 @@ def run_phase(phase: str, target: str, **kwargs) -> List[dict]:
         if detect_target_type is not None and \
                 detect_target_type(target) in ("ip", "local", "cidr"):
             return [_result(RESULT_SKIPPED, cap_id, target,
-                            reason=f"Phase 1.5 DNS/ASN/CDN gap-fill is "
+                            reason=f"Phase {phase} reconFTW gap-fill is "
                             f"domain-only (target type: "
                             f"{detect_target_type(target)})")
                     for cap_id in cap_ids]

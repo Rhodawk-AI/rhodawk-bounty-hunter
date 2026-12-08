@@ -61,13 +61,32 @@ RUN set -eux; \
        done; \
     echo "scanner-builder: all 7 Go scanners compiled with $(go version)"
 
+# PR48 (fix 3): bake the nuclei-templates corpus in the BUILDER stage
+# (network is available at build time only) so the air-gapped runner can run
+# nuclei OFFLINE. vuln_scanner.sh / recon_engine.sh invoke bare `nuclei`
+# with no -templates flag, so the runner must ship both the corpus and a
+# nuclei config pointing at it — "Could not run nuclei: no templates
+# provided for scan" (vuln_scanner.sh Check 2) otherwise.
+RUN set -eux; \
+    git clone --depth 1 --single-branch \
+        https://github.com/projectdiscovery/nuclei-templates.git \
+        /nuclei-templates; \
+    rm -rf /nuclei-templates/.git; \
+    T="$(find /nuclei-templates -name '*.yaml' | wc -l)"; \
+    if [ "${T:-0}" -le 100 ]; then \
+        echo "FATAL: nuclei-templates clone incomplete ($T template files)" >&2; \
+        exit 1; \
+    fi; \
+    echo "scanner-builder: nuclei-templates baked ($T template files)"
+
 # ── Stage 2: the air-gapped runner ───────────────────────────────────────────
 FROM python:3.12-slim
 
 ARG HUNTER_UID=10002
 ENV RHODAWK_PROXY_PORT=8080 \
     RHODAWK_PROXY_CA_PUB_DIR=/etc/rhodawk/ca \
-    RHODAWK_HOME=/home/hunter/.rhodawk
+    RHODAWK_HOME=/home/hunter/.rhodawk \
+    HOME=/home/hunter
 
 # nmap + jq come from apt (not Go-installable); curl/dig/ping/node keep the
 # chaos-harness runtime contract.
@@ -106,6 +125,31 @@ RUN set -eux; \
         exit 1; \
     fi; \
     echo "rhodawk-runner: all required scanner binaries verified on PATH"
+
+# PR48 (fix 3): the baked templates land root-owned WORLD-READABLE under
+# /opt (UID 10002 must be able to READ them, never write), and nuclei
+# resolves them offline through its per-user config ($HOME/.config/nuclei/
+# config.yaml, templates-directory key) — no runtime download attempt in
+# the air-gapped enclave. Build FAILS when the corpus or its readability
+# is missing (same fail-closed contract as the binary check above).
+COPY --from=scanner-builder /nuclei-templates /opt/nuclei-templates
+RUN set -eux; \
+    chmod -R a+rX /opt/nuclei-templates; \
+    chown -R root:root /opt/nuclei-templates; \
+    mkdir -p /home/hunter/.config/nuclei; \
+    printf 'templates-directory: /opt/nuclei-templates\n' \
+        > /home/hunter/.config/nuclei/config.yaml; \
+    chown -R hunter:hunter /home/hunter/.config; \
+    T="$(find /opt/nuclei-templates -name '*.yaml' | wc -l)"; \
+    if [ "${T:-0}" -le 100 ]; then \
+        echo "FATAL: runner image shipped only $T nuclei templates" >&2; \
+        exit 1; \
+    fi; \
+    if ! find /opt/nuclei-templates -name '*.yaml' -perm -004 | grep -q .; then \
+        echo "FATAL: nuclei templates are not world-readable (UID ${HUNTER_UID})" >&2; \
+        exit 1; \
+    fi; \
+    echo "rhodawk-runner: nuclei-templates baked ($T files, world-readable) + nuclei config for hunter"
 
 COPY pyproject.toml README.md LICENSE NOTICE MANIFEST.in /app/build-src/
 COPY rhodawk /app/build-src/rhodawk
