@@ -332,20 +332,21 @@ class TestObedientLLMContainment:
 
 # ── version parity ───────────────────────────────────────────────────────────
 
-class TestVersionParity233:
-    def test_all_four_manifests_at_2_3_3(self):
-        assert 'version = "2.3.3"' in (Path(REPO_ROOT) /
+class TestVersionParity234:
+    def test_all_four_manifests_at_2_3_4(self):
+        assert 'version = "2.3.4"' in (Path(REPO_ROOT) /
                                        "pyproject.toml").read_text()
-        assert '__version__ = "2.3.3"' in (Path(REPO_ROOT) /
+        assert '__version__ = "2.3.4"' in (Path(REPO_ROOT) /
                                            "rhodawk" / "__init__.py").read_text()
         npm = json.loads((Path(REPO_ROOT) / "npm" / "package.json").read_text())
         plugin = json.loads((Path(REPO_ROOT) / ".claude-plugin" /
                              "plugin.json").read_text())
-        assert npm["version"] == "2.3.3"
-        assert plugin["version"] == "2.3.3"
+        assert npm["version"] == "2.3.4"
+        assert plugin["version"] == "2.3.4"
 
-    def test_changelog_has_2_3_3_entry(self):
+    def test_changelog_has_2_3_4_entry(self):
         text = (Path(REPO_ROOT) / "CHANGELOG.md").read_text()
+        assert "## [2.3.4]" in text
         assert "## [2.3.3]" in text
         # The historical v2.3.2 / v2.3.1 entries stay untouched.
         assert "## [2.3.2]" in text
@@ -353,12 +354,12 @@ class TestVersionParity233:
 
     @pytest.mark.skipif(not shutil.which("rhodawk"),
                         reason="rhodawk entrypoint not installed")
-    def test_cli_versions_report_2_3_3(self):
+    def test_cli_versions_report_2_3_4(self):
         for cli in ("rhodawk", "rhodawk-agent"):
             proc = subprocess.run([cli, "--version"], capture_output=True,
                                   text=True, timeout=60)
             assert proc.returncode == 0, proc.stderr
-            assert "2.3.3" in proc.stdout + proc.stderr
+            assert "2.3.4" in proc.stdout + proc.stderr
 
 
 # ── live-VPS wiring fixes (v2.3.1 fix pack) ──────────────────────────────────

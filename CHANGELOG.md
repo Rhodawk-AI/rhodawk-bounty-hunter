@@ -3,6 +3,15 @@
 All notable changes to RhodawkAI Bounty Hunter are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [2.3.4] — 2026-12-08
+
+Highlights: **pre-release QA & live enclave hardening** (PRs #46, #47, #48 — verified with signed 1,000-vector `tcpdump` zero-leakage and live prompt-injection immunity receipts on Ubuntu 24.04).
+
+### Fixed
+- **Packaging & providers (PR #46):** Moved `mcp` SDK to optional `[mcp]` extra so `[proxy]` resolves cleanly on Python 3.10–3.11 without `h11` conflicts; wired `cerebras` and `mistral` end-to-end; preserved prior recon/chain briefs on LLM failures; fixed `rhodawk-agent` vault loading, `--bump ''` validation, bare IPv6 hop-0 blocking, and zero-cost error telemetry.
+- **Enclave, reconFTW & scope hygiene (PR #47):** Bundled Go scanners into `Dockerfile.runner` and kept LLM calls host-side (`--scan-only`); fixed `urless` provisioning in `Dockerfile.reconftw`; fixed `recon_fusion.py fuse --scope-manifest`, origin-IP preservation, HTML-fragment URL filtering, `rtw_adapter.py` compiled-manifest authority, quiet explicit-scope discovery, and explicit `host:port` nmap scoping.
+- **Live execution polish (PR #48):** Fixed `pi-test --mode live` 120s timeout and `BrokenPipeError` resilience; passed `--scan-only` from `rhodawk-agent --sandbox`; baked and wired `nuclei-templates` for UID `10002` in `Dockerfile.runner`; replaced EOL NVIDIA NIM model `qwen/qwen2.5-coder-32b-instruct` with active models.
+
 ## [2.3.3] — 2026-12-04
 
 Highlights: **eight live-verified VPS end-to-end defects fixed** (second
