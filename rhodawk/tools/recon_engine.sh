@@ -153,23 +153,23 @@ for _p in ${SCOPE_EXCLUDE_ARGS[@]+"${SCOPE_EXCLUDE_ARGS[@]}"}; do
     done
 done
 
-# ── reconFTW gap-fill plumbing (RhodawkAI Edition, Fixes 1+2) ─────────────────
+# ── reconFTW gap-fill plumbing (RhodawkAI Edition, Fixes 1+2; PR47 fix 3) ─────
 # Deterministic delegation to reconFTW's equivalent functions via
 # tools/rtw_adapter.py — never an LLM judgment call. Two split phases:
 #   Phase 1.5 — subdomain/infra gap-fill BEFORE Phase 2 (httpx), so newly
 #               discovered subdomains are probed in the same run.
 #   Phase 5.5 — web/JS/TLS gap-fill after Phase 5, BEFORE Phase 6 (ffuf), so
 #               the URL corpus feeds downstream phases and the Summary.
-# Scope patterns are forwarded verbatim; the adapter refuses to spawn any
-# reconFTW subprocess without them (fail closed) unless --no-scope-check.
+# PR47 (fix 3): RTW_SCOPE_ARGS is built AFTER the scope-authority resolution
+# below (SCOPE_MANIFEST), so a SHA-256-verified compiled manifest is
+# forwarded to the adapter as a FIRST-CLASS authority (--scope-manifest) —
+# previously only --scope-domain CLI patterns were forwarded and a
+# manifest-authorized run (no CLI patterns) left the adapter with an empty
+# pattern set: the delegation was refused fail-closed and the gap-fill
+# silently never ran. The adapter re-verifies the manifest (SHA-256) and
+# re-checks the target before spawning anything.
 RTW_ADAPTER="$BASE_DIR/tools/rtw_adapter.py"
 RTW_SCOPE_ARGS=()
-if [ "$SCOPE_OPT_OUT" = "1" ]; then
-    RTW_SCOPE_ARGS+=(--no-scope-check)
-else
-    for _p in "${SCOPE_DOMAIN_ARGS[@]}"; do RTW_SCOPE_ARGS+=(--scope-domain "$_p"); done
-    for _p in "${SCOPE_EXCLUDE_ARGS[@]}"; do RTW_SCOPE_ARGS+=(--scope-exclude "$_p"); done
-fi
 
 _rtw_ready() {
     [ -n "${RTW_HOME:-}" ] || return 1
@@ -494,7 +494,14 @@ fi
 # covers this target. Exit 0 = resolved (path on stdout); 2 = none (gate
 # falls through to its usual fail-closed logic); 3 = ambiguous or only
 # tampered candidates — fail closed right here with the actionable message.
+# PR47 (fix 4): explicit --scope-domain patterns ARE an explicit authority —
+# never auto-discover in that mode. Auto-match loads EVERY manifest under
+# $RHODAWK_HOME; unrelated programs' manifests (cloudflare,
+# 127.0.0.1:3030, ...) are then neither globbed nor parsed, so a scoped run
+# on an unrelated target stays quiet on stderr. The Python engine applies
+# the same rule (_resolve_scope_manifest_for).
 if [ -z "$SCOPE_MANIFEST" ] && [ "$TARGET_TYPE" = "domain" ] \
+    && [ ${#SCOPE_DOMAIN_ARGS[@]} -eq 0 ] \
     && command -v python3 >/dev/null 2>&1; then
     _resolve_err="$(mktemp "${TMPDIR:-/tmp}/rtw_resolve_err.XXXXXX")"
     _resolve_out="$("$RHODAWK_PY" "$BASE_DIR/tools/scope_checker.py" \
@@ -535,6 +542,19 @@ if isinstance(v, str):
     print(v)
 PYEOF_D6
 )" || MF_AUTH_MODE=""
+fi
+
+# ── Build the adapter scope argv (PR47 fix 3) — AFTER SCOPE_MANIFEST is known ─
+# Single-authority semantics mirror the B3 filter: a verified manifest wins;
+# explicit CLI patterns are forwarded only when NO manifest is active. The
+# opt-out keeps its explicit --no-scope-check passthrough.
+if [ "$SCOPE_OPT_OUT" = "1" ]; then
+    RTW_SCOPE_ARGS+=(--no-scope-check)
+elif [ -n "${SCOPE_MANIFEST:-}" ]; then
+    RTW_SCOPE_ARGS+=(--scope-manifest "$SCOPE_MANIFEST")
+else
+    for _p in "${SCOPE_DOMAIN_ARGS[@]}"; do RTW_SCOPE_ARGS+=(--scope-domain "$_p"); done
+    for _p in "${SCOPE_EXCLUDE_ARGS[@]}"; do RTW_SCOPE_ARGS+=(--scope-exclude "$_p"); done
 fi
 
 SCOPE_GATE_BLOCK=""
@@ -660,19 +680,37 @@ fi
 # "projectdiscovery"; the Python httpx CLI doesn't. Fall back to the bare
 # `httpx` token when no PD binary is found anywhere so the existing
 # command-not-found error path still fires with a clear message.
+_pd_httpx_bin_is_pd() {
+    # PR47 (fix 6a): shared identity probe — exit 0 = ProjectDiscovery Go
+    # httpx, 1 = anything else (missing, non-executable, python httpx CLI).
+    [ -n "${1:-}" ] || return 1
+    [ -x "$1" ] || return 1
+    "$1" -version 2>&1 | grep -qi "projectdiscovery"
+}
+
 _resolve_pd_httpx() {
     local cand
-    # RHODAWK_HTTPX_BIN wins first: it lets tests/CI pin the stubbed httpx
-    # even when the host has a real PD httpx at one of the fixed paths below.
+    # RHODAWK_HTTPX_BIN wins FIRST — and per PR47 (fix 6a) it is now
+    # AUTHORITATIVE: when the operator/tests pin a binary, ONLY that path is
+    # validated. A non-PD pin fails closed here instead of silently falling
+    # through to the host's /usr/local/bin or $HOME/go/bin httpx (a root VPS
+    # with a real PD httpx used to make a pinned-and-rejected python stub
+    # "resolve" to the host binary behind the test's back).
+    if [ -n "${RHODAWK_HTTPX_BIN:-}" ]; then
+        if _pd_httpx_bin_is_pd "$RHODAWK_HTTPX_BIN"; then
+            printf '%s\n' "$RHODAWK_HTTPX_BIN"
+            return 0
+        fi
+        echo "httpx"
+        return 1
+    fi
     for cand in \
-        "${RHODAWK_HTTPX_BIN:-}" \
         "$HOME/go/bin/httpx" \
         "/opt/homebrew/bin/httpx" \
         "/usr/local/bin/httpx" \
         "$(command -v httpx 2>/dev/null)"; do
         [ -z "$cand" ] && continue
-        [ -x "$cand" ] || continue
-        if "$cand" -version 2>&1 | grep -qi "projectdiscovery"; then
+        if _pd_httpx_bin_is_pd "$cand"; then
             echo "$cand"; return 0
         fi
     done
@@ -1250,9 +1288,25 @@ if command -v nmap &>/dev/null; then
             printf "[i] Skipping nmap on %s host/IP %s (%s)\n", $3, ip, provider
         }' "$HOST_CLASSES"
     fi
+    # PR47 (fix 5): an EXPLICIT host:port target scopes Phase 3 to THAT port.
+    # `_normalize_target` split "127.0.0.1:8080" into TARGET=127.0.0.1 +
+    # TARGET_PORT=8080; without this, Phase 3 swept --top-ports 1000 across
+    # ALL ports on the host (live evidence: a :8080 recon probed the local
+    # LLM proxy on :4000 eight times). Bare host/domain targets keep the
+    # unchanged origin-only top-1000 scan.
+    NMAP_SCAN_ARGS=(--top-ports 1000)
+    if [ -n "$TARGET_PORT" ]; then
+        NMAP_SCAN_ARGS=(-p "$TARGET_PORT")
+        log_info "Phase 3: explicit target port pinned — nmap scoped to -p $TARGET_PORT (no unrelated-port sweep)"
+    fi
     if [ -s "$ORIGIN_TARGETS" ]; then
-        log_step "Running nmap (top 1000 ports) on FIRST_PARTY_ORIGIN target(s) only: $(wc -l < "$ORIGIN_TARGETS" | tr -d ' ')"
-        nmap -sV --top-ports 1000 -T4 --open -iL "$ORIGIN_TARGETS" \
+        if [ -n "$TARGET_PORT" ]; then
+            log_step "Running nmap on FIRST_PARTY_ORIGIN target(s) — explicit port $TARGET_PORT ONLY: $(wc -l < "$ORIGIN_TARGETS" | tr -d ' ')"
+        else
+            log_step "Running nmap (top 1000 ports) on FIRST_PARTY_ORIGIN target(s) only: $(wc -l < "$ORIGIN_TARGETS" | tr -d ' ')"
+        fi
+        nmap -sV -T4 --open ${NMAP_SCAN_ARGS[@]+"${NMAP_SCAN_ARGS[@]}"} \
+            -iL "$ORIGIN_TARGETS" \
             -oN "$RECON_DIR/ports/nmap_results.txt" \
             -oG "$RECON_DIR/ports/nmap_greppable.txt" 2>/dev/null || true
         log_done "Nmap scan complete (origin IPs only)"
@@ -1260,8 +1314,13 @@ if command -v nmap &>/dev/null; then
         log_warn "No FIRST_PARTY_ORIGIN targets classified — skipping nmap entirely (0 origin IPs, 0 packets spent on edges)"
         : > "$RECON_DIR/ports/nmap_greppable.txt"
     else
-        log_step "Running nmap (top 1000 ports) on $TARGET..."
-        nmap -sV --top-ports 1000 -T4 --open "$TARGET" \
+        if [ -n "$TARGET_PORT" ]; then
+            log_step "Running nmap on $TARGET — explicit port $TARGET_PORT ONLY..."
+        else
+            log_step "Running nmap (top 1000 ports) on $TARGET..."
+        fi
+        nmap -sV -T4 --open ${NMAP_SCAN_ARGS[@]+"${NMAP_SCAN_ARGS[@]}"} \
+            "$TARGET" \
             -oN "$RECON_DIR/ports/nmap_results.txt" \
             -oG "$RECON_DIR/ports/nmap_greppable.txt" 2>/dev/null || true
         log_done "Nmap scan complete"
@@ -1352,7 +1411,13 @@ if command -v katana &>/dev/null && [ -s "$RECON_DIR/live/urls.txt" ]; then
 fi
 
 # Merge all collected URLs
-cat "$RECON_DIR/urls/"*.txt 2>/dev/null | sort -u > "$RECON_DIR/urls/all.txt" 2>/dev/null || true
+# PR47 (fix 2c): reject HTML-fragment junk scraped from error pages before
+# it lands in the merged corpus — a line containing < or > ("</div>",
+# "<body ...>", "</html>") is never a real URL, and ffuf/nuclei/downstream
+# phases consume urls/all.txt verbatim. Fusion applies the same rule in
+# Python (recon_fusion.is_plausible_url) for recon_truth.json.
+cat "$RECON_DIR/urls/"*.txt 2>/dev/null | grep -vE '[<>]' \
+    | sort -u > "$RECON_DIR/urls/all.txt" 2>/dev/null || true
 log_done "Total unique URLs: $(wc -l < "$RECON_DIR/urls/all.txt" 2>/dev/null || echo 0)"
 
 # B3 filter point 3/4: after the Phase 4 URL collection merge (gau/katana).
@@ -1430,7 +1495,10 @@ if _rtw_ready; then
     RTW_URL_FILES=0
     for _f in "$RECON_DIR"/rtw/*/rtw_urls.txt; do
         [ -s "$_f" ] || continue
-        cat "$_f" >> "$RECON_DIR/urls/all.txt"
+        # PR47 (fix 2c): the same HTML-fragment rejection as the Phase 4
+        # corpus build — gap-fill crawl output must not re-introduce junk
+        # ("<body ...>" scrape artifacts) into the corpus Phase 6 consumes.
+        grep -vE '[<>]' "$_f" >> "$RECON_DIR/urls/all.txt" 2>/dev/null || true
         RTW_URL_FILES=$((RTW_URL_FILES + 1))
     done
     if [ "$RTW_URL_FILES" -gt 0 ]; then

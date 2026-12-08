@@ -418,6 +418,28 @@ The enclave is **network-level containment** — even `curl --noproxy '*'` or
 `node -e "fetch(...)"` inside the enclave cannot leave it. This is different
 from the local PEP below, which only governs traffic that voluntarily uses it.
 
+**🔒 LLM/brain isolation (v2.3.3, PR47):** the air-gapped container has **no
+LLM route by design** — `localhost:11434` and every cloud provider are
+unreachable from inside `pentest_net`. A sandboxed run is therefore split:
+scanner stages execute inside the enclave (`rhodawk recon|hunt <target>
+--scan-only`, an internal flag), and **`brain.py` analysis always runs
+host-side** against the recon output dir the enclave mounted back into
+`$RHODAWK_HOME`. Provider API keys never enter the enclave (the compose
+child env is a strict allowlist), so no LLM call can ever be attempted —
+or leak — from inside the container. The native runner image
+(`Dockerfile.runner`) ships every scanner the native pipeline needs
+(`subfinder`, `httpx`, `katana`, `gau`, `ffuf`, `nuclei`, `dnsx`, `nmap`,
+`jq`, `curl`) and the build fails closed when one is missing; the reconFTW
+runner image likewise verifies its critical web-stage binaries — including
+`urless` (a Python tool installed into the isolated `/opt/urless-venv` venv
+and symlinked onto `PATH`, readable by the non-root runner; `uv`-installed
+tools under `/root/.local/bin` are mirrored too, symlinks included) — at
+build time, so a half-provisioned image can never produce a silently
+empty crawl (`unique_urls: 0`). Both images also verify the *installed
+CLI contract* (`rhodawk recon --help` must know `--scan-only`) so a stale
+repo copy can never rebuild a runner that runs `brain.py` inside the
+enclave.
+
 **🛰️ Workflow 2b — FULL reconFTW inside the 3-Plane Enclave (v2.2.0, Docker host):**
 
 ```bash
@@ -453,6 +475,29 @@ rhodawk recon target.com --fast
 # so the MCP tools serve the full fused data.
 rhodawk proxy verify-audit ~/.rhodawk/proxy/<program-handle>/audit/audit_chain.jsonl
 ```
+
+Two scope/port contracts added in v2.3.3 (PR47):
+
+- **A verified compiled manifest is first-class scope authority everywhere.**
+  `--scope-manifest <path>` (or `$RHODAWK_SCOPE_MANIFEST`) authorizes the
+  reconFTW gap-fill phases (1.5/5.5) exactly like explicit
+  `--scope-domain` patterns — the SHA-256-verified manifest is forwarded to
+  the gap-fill adapter and re-verified before any delegated run; a tampered
+  manifest still blocks. Explicit flags also mean quiet scope resolution:
+  with `--scope-manifest` or `--scope-domain` supplied, unrelated manifests
+  under `$RHODAWK_HOME` are neither globbed nor parsed (no warning flood on
+  unrelated targets). Auto-discovery (no explicit flag) still fails closed
+  with exit 3 when two distinct manifests cover the target.
+- **Explicit `host:port` targets pin the port scan.** `rhodawk recon
+  127.0.0.1:8080` scopes Phase 3 nmap to `-p 8080` on the resolved origin —
+  it never sweeps the other 999 top ports on that host (a `:8080` recon
+  used to probe a local LLM proxy on `:4000`). Bare host/domain targets
+  keep the unchanged origin-only top-1000 scan. First-party origin IPs
+  belonging to in-scope hosts are preserved by reconFTW fusion (a
+  domain-only scope checker can never match an IP literal — those records
+  were previously quarantined as out-of-scope), and HTML-fragment scrape
+  junk (`</div>`, `<body …>`) is rejected from the URL corpus and
+  `recon_truth.json`.
 
 🎛️ **`--mode` cheat-sheet** (`rhodawk recon|hunt --engine reconftw --mode …`):
 

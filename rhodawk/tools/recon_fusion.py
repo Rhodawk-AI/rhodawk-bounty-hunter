@@ -207,6 +207,37 @@ def param_signature(url: str) -> Tuple[str, str, str, Tuple[str, ...]]:
     return (parts.scheme.lower(), parts.netloc.lower(), parts.path or "/", keys)
 
 
+# PR47 (fix 2c): URL-corpus hygiene. Crawled corpus files (gau/wayback/katana
+# dumps, urls/all.txt, reconFTW url_extract.txt) regularly contain HTML
+# FRAGMENTS scraped from error pages ("</div>", "<body class=...>",
+# "</html>") — not URLs. They must never reach the fused URL records or
+# recon_truth.json: ffuf/nuclei and the candidate classifiers consume the
+# corpus verbatim and would fuzz garbage paths.
+_URL_JUNK_CHARS = re.compile(r"[<>\"'`\\{}]")
+
+
+def is_plausible_url(raw: str) -> bool:
+    """True when a corpus line is an absolute http(s):// URL whose host looks
+    plausible (a name with a dot, an IPv4/IPv6 literal, or localhost).
+
+    Everything else — HTML fragments (``</div>``, ``<body ...>``), relative
+    paths, scheme-less junk, malformed/ambiguous URL syntax — is corpus
+    noise and must be rejected BEFORE canonicalization/dedup."""
+    s = str(raw or "").strip()
+    if not s or len(s.split()) != 1 or _URL_JUNK_CHARS.search(s):
+        return False
+    try:
+        parts = urlsplit(s)
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        return False
+    host = parts.hostname or ""
+    if not host:
+        return False
+    return ("." in host or host == "localhost" or _is_ip_literal(host))
+
+
 def classify_host(host: str, cname: str = "", tech: str = "") -> Tuple[str, str]:
     """Asset classification (Step 2A). Returns (asset_class, cdn_provider).
     cname is a CNAME target; tech is the httpx tech-detect column (any text).
@@ -483,6 +514,68 @@ def _build_scope_checker(domains, excluded):
                                           if str(e).strip()])
 
 
+def _manifest_scope_overlay(scope_manifest, domains, excluded):
+    """PR47 follow-up (live CLI Bug 4): verify the compiled scope manifest
+    and merge its patterns with the CLI scope flags.
+
+    recon_engine.sh forwards RTW_SCOPE_ARGS to Canonical Fusion as
+    ``fuse --recon-dir ... --target ... --scope-manifest
+    /etc/rhodawk/compiled_scope.json --scope-domain ... --scope-exclude ...``
+    (the exact RTW_SCOPE_ARGS order built at recon_engine.sh:552-557). The
+    fuse subparser had no --scope-manifest, so every manifest-authority run
+    died with "unrecognized arguments: --scope-manifest ..." (exit 2) and
+    recon_truth.json was never regenerated (raw artifacts remained the
+    fallback).
+
+    The manifest is a FIRST-CLASS scope authority (same contract as
+    rtw_adapter.build_scope_checker_from_manifest): ScopeChecker.from_manifest
+    loads with require_valid_hash=True, so a missing/tampered file FAILS
+    CLOSED — the caller must abort, never fall back to the CLI flags alone.
+    On success the manifest's allow/exclude patterns are merged (manifest
+    first, CLI flags appended, order-preserving dedup) so the scope recorded
+    in the truth document — and, on the fuse-rtw path, the ScopeChecker that
+    drives the origin-IP allowlist (_resolved_origin_ip_seeds +
+    first_party_ips) — honors the manifest consistently with fuse-rtw.
+
+    Returns ``(merged_domains, merged_excluded, manifest_info, err)``:
+    err is "" on success; ``manifest_info`` (path / program_handle / sha256)
+    is None when no manifest was requested and is recorded in the truth as
+    ``scope_manifest`` for the audit trail."""
+    manifest_path = str(scope_manifest or "").strip()
+    merged_domains = [str(d) for d in (domains or []) if str(d).strip()]
+    merged_excluded = [str(e) for e in (excluded or []) if str(e).strip()]
+    if not manifest_path:
+        return merged_domains, merged_excluded, None, ""
+    try:
+        from tools.scope_checker import ScopeChecker
+    except ImportError:
+        try:
+            from scope_checker import ScopeChecker
+        except ImportError:
+            return (merged_domains, merged_excluded, None,
+                    "scope checker unavailable — cannot verify the manifest "
+                    "authority (fail-closed)")
+    try:
+        checker = ScopeChecker.from_manifest(manifest_path)
+    except Exception as exc:  # noqa: BLE001 — any unusable authority blocks
+        return (merged_domains, merged_excluded, None,
+                f"scope manifest authority unusable ({manifest_path}): {exc} "
+                "(fail-closed, never falls back)")
+    # order-preserving union: manifest patterns first, CLI flags appended
+    merged_domains = list(dict.fromkeys(
+        [str(d) for d in (checker.domains or [])] + merged_domains))
+    merged_excluded = list(dict.fromkeys(
+        [str(e) for e in (checker.excluded_domains or [])] + merged_excluded))
+    info = {"path": manifest_path}
+    manifest_obj = getattr(checker, "manifest", None)
+    if manifest_obj is not None:
+        if getattr(manifest_obj, "program_handle", None):
+            info["program_handle"] = manifest_obj.program_handle
+        if getattr(manifest_obj, "manifest_sha256", None):
+            info["sha256"] = manifest_obj.manifest_sha256
+    return merged_domains, merged_excluded, info, ""
+
+
 def record_fusion_status(target: str, status: str, reason: str = "") -> None:
     """Write (or clear) the FUSION row of rtw_manifest.json — the same manifest
     the rtw_adapter uses, so tool_health in recon_truth.json and the
@@ -700,9 +793,14 @@ def build_truth(recon_dir: Path, target: str,
     urls: Dict[Tuple, dict] = {}
     for label, path in url_sources:
         for line in _read_lines(path):
-            canon = canonical_url(line.split()[0] if line.split() else "")
-            if "://" not in canon:
+            raw = line.split()[0] if line.split() else ""
+            # PR47 (fix 2c): reject HTML fragments and other non-URL junk
+            # BEFORE canonicalization — canonical_url() passes anything
+            # with a scheme through, and junk must never land in urls[] /
+            # recon_truth.json.
+            if not is_plausible_url(raw):
                 continue
+            canon = canonical_url(raw)
             sig = param_signature(canon)
             row = urls.setdefault(sig, {"url": canon, "discovered_by": set()})
             row["discovered_by"].add(label)
@@ -942,12 +1040,19 @@ def compute_delta(previous: dict, current: dict) -> dict:
 def fuse(recon_dir: Path, target: str,
          scope_domains: Optional[List[str]] = None,
          scope_excluded: Optional[List[str]] = None,
-         scope_enforced: bool = True) -> Tuple[dict, Optional[dict]]:
+         scope_enforced: bool = True,
+         scope_manifest_info: Optional[dict] = None) -> Tuple[dict, Optional[dict]]:
     """Build the new truth, diff against the previous run, archive the old
     truth, write recon_truth.json + delta.json + the mirror copy.
 
     scope_enforced=False records an explicit --no-scope-check run so the
-    truth document states its own enforcement status (B1)."""
+    truth document states its own enforcement status (B1).
+    scope_manifest_info (PR47 follow-up, live CLI Bug 4) records the verified
+    compiled-scope-manifest authority (path / program_handle / sha256) as
+    truth["scope_manifest"] — the CLI caller passes it only after
+    _manifest_scope_overlay verified the manifest fail-closed and merged its
+    patterns into scope_domains/scope_excluded (origin-IP preservation
+    consistent with the fuse-rtw path)."""
     recon_dir = Path(recon_dir)
     truth_path = recon_dir / "recon_truth.json"
     delta_path = recon_dir / "delta.json"
@@ -997,6 +1102,8 @@ def fuse(recon_dir: Path, target: str,
 
     truth = build_truth(recon_dir, target, scope_domains, scope_excluded)
     truth["scope_enforced"] = bool(scope_enforced)
+    if scope_manifest_info:
+        truth["scope_manifest"] = dict(scope_manifest_info)
     truth["previous_run_incomplete"] = bool(previous_run_incomplete)
     if truth.get("status") == STATUS_DEGRADED:
         bad = [rel for rel, state in truth["input_integrity"].items()
@@ -1181,11 +1288,21 @@ def resolve_rtw_output_root(rtw_out_dir, target: Optional[str] = None) -> Path:
     return out
 
 
-def _check_scope_line(value: str, checker) -> tuple:
+def _check_scope_line(value: str, checker, first_party_ips=None) -> tuple:
     """(in_scope, host) for a raw line. ``checker=None`` trusts the
-    engine-side enforcement (legacy native path)."""
+    engine-side enforcement (legacy native path).
+
+    PR47 (fix 2b): ``first_party_ips`` is the set of origin IPs resolved for
+    IN-SCOPE hosts during THIS run (hosts/ips.txt evidence). An IP literal
+    can never match a domain-only allowlist, so web/URL/port records living
+    on the target's own origin IP were previously QUARANTINED as
+    out-of-scope — dropping crawled URLs and live probes of the program's
+    own servers. Membership in that set (only — never unrelated IPs)
+    authorizes the record."""
     host = _strip_host(value.split()[0] if value.split() else "")
     if checker is None:
+        return (True, host)
+    if first_party_ips and host in first_party_ips:
         return (True, host)
     try:
         probe = value if "://" in value else f"https://{host}/"
@@ -1195,7 +1312,8 @@ def _check_scope_line(value: str, checker) -> tuple:
 
 
 def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
-                        target: Optional[str] = None) -> dict:
+                        target: Optional[str] = None,
+                        origin_ip_seeds=None) -> dict:
     """Parse reconFTW's full output tree into fusion-ready records.
 
     Defense in depth: EVERY host/URL record is re-checked against
@@ -1204,6 +1322,14 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
     Osint/js-secret text is redacted before persistence. Returns a dict:
       subdomains, hosts, ports, urls, js_endpoints, js_secrets, vulns,
       osint, cdn_providers, waf, quarantined, stats.
+
+    PR47 follow-up (live-VPS Bug 3): ``origin_ip_seeds`` lets the caller
+    inject origin IPs ALREADY resolved for in-scope hosts (hosts/
+    resolution.txt / host_classes.txt evidence) so every ingestion stage —
+    hosts/cdn_providers.txt included — can never quarantine the target's
+    own origin IP when reconFTW's ips evidence is absent or in a format
+    the in-tree pre-pass cannot attribute. Every IP is validated as an IP
+    literal before it joins the allowlist.
 
     reconFTW v4.1 nests the tree at ``<out>/<domain>/`` (-o layout, see
     resolve_rtw_output_root) — the root is resolved transparently when
@@ -1217,7 +1343,52 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
     host_evidence: Dict[str, dict] = {}
     stats = {"files_seen": 0, "lines_in": 0, "lines_kept": 0,
              "lines_quarantined": 0, "lines_wildcard_echo": 0,
+             "lines_origin_ip_allowlisted": 0,
              "scope_checker": bool(scope_checker)}
+
+    # PR47 (fix 2b) + follow-up (live-VPS Bug 3): first-party origin-IP
+    # allowlist — pre-collected BEFORE any record is scope-gated, from
+    # every resolution evidence source available to fusion:
+    #   1. ``origin_ip_seeds`` (caller-provided: IPs the engine resolved
+    #      for in-scope hosts, e.g. hosts/resolution.txt evidence);
+    #   2. hosts/ips.txt — reconFTW's ips module enumerates the A records
+    #      of the TARGET'S OWN subdomains, so its lines are target-derived
+    #      origin evidence in all three formats seen in the wild:
+    #      "host ip" pairs, "host:ip" compact (dnsx), and BARE "ip" lines.
+    #      Live evidence (rest.vulnweb.com → 18.215.71.186): the bare line
+    #      made build_truth report origin_ips: 1 while a pair-only pre-pass
+    #      left the allowlist EMPTY — so hosts/cdn_providers.txt still
+    #      quarantined the target's own origin IP. Bare lines are admitted
+    #      as first-party (target-derived enumeration; the PEP still gates
+    #      every probe — the allowlist only fixes data hygiene, never
+    #      widens network scope).
+    first_party_ips: Set[str] = set()
+    for ip in (origin_ip_seeds or ()):
+        if _is_ip_literal(str(ip).strip()):
+            first_party_ips.add(str(ip).strip())
+    for path in _rtw_glob(rtw_out_dir, "hosts/ips.txt"):
+        for line in _read_lines(path):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if " " in line:                       # "host ip" pair
+                parts = line.split()
+                host, ip = _strip_host(parts[0]), parts[1]
+            elif ":" in line and not _is_ip_literal(line):   # "host:ip"
+                host, ip = _strip_host(line.rsplit(":", 1)[0]), \
+                    line.rsplit(":", 1)[1]
+            else:                                 # bare "ip"
+                host, ip = "", line
+            if not _is_ip_literal(ip):
+                continue
+            if host and not _is_ip_literal(host):
+                ok, _ = _check_scope_line(host, scope_checker)
+                if ok:
+                    first_party_ips.add(ip)
+            else:
+                # bare-IP line: target-derived enumeration evidence (see
+                # above) — first-party by provenance, not by host binding.
+                first_party_ips.add(ip)
 
     def _host_row(host: str) -> dict:
         host = _strip_host(host)
@@ -1240,13 +1411,19 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
             # quarantined as out-of-scope).
             stats["lines_wildcard_echo"] += 1
             return (False, "")
-        ok, host = _check_scope_line(value, scope_checker)
+        ok, host = _check_scope_line(value, scope_checker, first_party_ips)
         if not ok:
             stats["lines_quarantined"] += 1
             out["quarantined"].append(
                 {"source": rel, "value": redact_osint_text(value[:200])})
             return (False, host)
         stats["lines_kept"] += 1
+        # PR47 (fix 2b): observability — how many records were admitted via
+        # the first-party origin-IP allowlist (a domain-only checker can
+        # never match an IP literal on its own).
+        if host and first_party_ips and host in first_party_ips \
+                and _is_ip_literal(host):
+            stats["lines_origin_ip_allowlisted"] += 1
         if host:
             _host_row(host)["sources"].add(rel)
         return (True, host)
@@ -1371,7 +1548,13 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
                 elif group in ("urls", "fuzzing", "gf"):
                     for line in _read_lines(path):
                         url = line.split()[0] if line.split() else ""
-                        if "://" not in url or url.startswith("#"):
+                        if url.startswith("#"):
+                            continue
+                        # PR47 (fix 2c): HTML fragments scraped from error
+                        # pages are never URLs — reject before the scope
+                        # gate so junk can neither reach the truth nor the
+                        # quarantine receipt.
+                        if not is_plausible_url(url):
                             continue
                         ok, _ = _record(rel_label, url)
                         if ok:
@@ -1491,6 +1674,42 @@ def dedupe_ports(ports: List[dict]) -> List[dict]:
     return out
 
 
+def _resolved_origin_ip_seeds(recon_dir, scope_checker) -> Set[str]:
+    """PR47 follow-up (live-VPS Bug 3): origin IPs the engine ALREADY
+    resolved for IN-SCOPE hosts — seeds for the rtw origin-IP allowlist so
+    fusion never quarantines the target's own origin IP, even when
+    reconFTW's hosts/ips.txt is absent or carries a format the in-tree
+    pre-pass cannot attribute. Evidence sources (both written by the
+    recon engine's Phase 2/2.5):
+      - hosts/resolution.txt: "host  ip  cname" rows — the HOST side is
+        scope-checked exactly like any other record;
+      - hosts/host_classes.txt: FIRST_PARTY_ORIGIN rows already carry the
+        resolved origin IP in column 2 (live hosts were scope-filtered
+        upstream of classification)."""
+    seeds: Set[str] = set()
+    if scope_checker is None:
+        return seeds
+    for path in _rtw_glob(Path(recon_dir), "hosts/resolution.txt"):
+        for line in _read_lines(path):
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            host, ip = _strip_host(parts[0]), parts[1]
+            if not _is_ip_literal(ip) or not host or _is_ip_literal(host):
+                continue
+            ok, _ = _check_scope_line(host, scope_checker)
+            if ok:
+                seeds.add(ip)
+    for path in _rtw_glob(Path(recon_dir), "hosts/host_classes.txt"):
+        for line in _read_lines(path):
+            cols = line.split("\t")
+            if len(cols) >= 3 and cols[2].strip() == "FIRST_PARTY_ORIGIN":
+                ip = cols[1].strip()
+                if _is_ip_literal(ip):
+                    seeds.add(ip)
+    return seeds
+
+
 def fuse_reconftw_outputs(rtw_out_dir, target: str, scope_checker=None,
                           scope_domains=None, scope_excluded=None,
                           home=None, quiet: bool = False) -> Tuple[dict, dict]:
@@ -1505,11 +1724,18 @@ def fuse_reconftw_outputs(rtw_out_dir, target: str, scope_checker=None,
     ``<target>/scope/rtw_dropped_oos.txt`` next to the truth. Hosts with
     live-probe evidence cluster via the shared SimHash64 logic."""
     rtw_out_dir = resolve_rtw_output_root(Path(rtw_out_dir), target)
-    ingested = ingest_reconftw_dir(rtw_out_dir, scope_checker, target)
     target_key = _host_key(target)
     base = (Path(home).expanduser() if home is not None else data_home()) \
         / "recon" / target_key
     base.mkdir(parents=True, exist_ok=True)
+    # PR47 follow-up (live-VPS Bug 3): seed the origin-IP allowlist from
+    # the engine's own resolution evidence BEFORE ingesting, so EVERY
+    # fusion stage — hosts/cdn_providers.txt included — checks against the
+    # resolved origin-IP set and the target's own origin IP is never
+    # quarantined into scope_dropped.
+    origin_ip_seeds = _resolved_origin_ip_seeds(base, scope_checker)
+    ingested = ingest_reconftw_dir(rtw_out_dir, scope_checker, target,
+                                   origin_ip_seeds=origin_ip_seeds)
 
     # Quarantine receipt (the fused dir is the audit trail).
     quarantine_rows = [f"{q['source']}\t{q['value']}"
@@ -1706,6 +1932,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_fuse.add_argument("--target", required=True)
     p_fuse.add_argument("--scope-domain", action="append", default=[])
     p_fuse.add_argument("--scope-exclude", action="append", default=[])
+    p_fuse.add_argument("--scope-manifest", default="",
+                        help="path to the SHA-256-verified compiled scope "
+                             "manifest (recon_engine.sh forwards "
+                             "/etc/rhodawk/compiled_scope.json via "
+                             "RTW_SCOPE_ARGS; verified fail-closed and merged "
+                             "with --scope-domain/--scope-exclude)")
     p_fuse.add_argument("--no-scope-check", action="store_true",
                         help="record scope_enforced=false (recon_engine.sh forwards "
                              "this when the run used the demo opt-out; fusion still runs)")
@@ -1738,6 +1970,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_rtw.add_argument("--target", required=True)
     p_rtw.add_argument("--scope-domain", action="append", default=[])
     p_rtw.add_argument("--scope-exclude", action="append", default=[])
+    p_rtw.add_argument("--scope-manifest", default="",
+                       help="path to the SHA-256-verified compiled scope "
+                            "manifest (first-class authority; verified "
+                            "fail-closed and merged with the CLI patterns — "
+                            "drives the origin-IP allowlist checker)")
     p_rtw.add_argument("--home", default="",
                        help="RHODAWK_HOME override (default $RHODAWK_HOME)")
     p_rtw.add_argument("--no-scope-check", action="store_true",
@@ -1769,22 +2006,39 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.cmd == "fuse-rtw":
+        merged_domains, merged_excluded = args.scope_domain, args.scope_exclude
+        manifest_info = None
         checker = None
         if not args.no_scope_check:
-            checker = _build_scope_checker(args.scope_domain,
-                                           args.scope_exclude)
+            merged_domains, merged_excluded, manifest_info, err = \
+                _manifest_scope_overlay(args.scope_manifest, args.scope_domain,
+                                        args.scope_exclude)
+            if err:
+                print(f"[!] fuse-rtw: {err}", file=sys.stderr)
+                return 2
+            checker = _build_scope_checker(merged_domains, merged_excluded)
         fuse_reconftw_outputs(
             Path(args.rtw_out_dir), args.target, scope_checker=checker,
-            scope_domains=args.scope_domain,
-            scope_excluded=args.scope_exclude,
+            scope_domains=merged_domains,
+            scope_excluded=merged_excluded,
             home=Path(args.home) if args.home else None,
             quiet=args.quiet)
         return 0
 
+    merged_domains, merged_excluded = args.scope_domain, args.scope_exclude
+    manifest_info = None
+    if not args.no_scope_check:
+        merged_domains, merged_excluded, manifest_info, err = \
+            _manifest_scope_overlay(args.scope_manifest, args.scope_domain,
+                                    args.scope_exclude)
+        if err:
+            print(f"[!] fuse: {err}", file=sys.stderr)
+            return 2
     truth, delta = fuse(Path(args.recon_dir), args.target,
-                        scope_domains=args.scope_domain,
-                        scope_excluded=args.scope_exclude,
-                        scope_enforced=not args.no_scope_check)
+                        scope_domains=merged_domains,
+                        scope_excluded=merged_excluded,
+                        scope_enforced=not args.no_scope_check,
+                        scope_manifest_info=manifest_info)
     if not args.quiet:
         c = truth["counts"]
         print(f"[+] recon_truth.json: {Path(args.recon_dir) / 'recon_truth.json'} "

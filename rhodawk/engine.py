@@ -1125,6 +1125,19 @@ def _resolve_scope_manifest_for(args, target) -> "tuple[str, str]":
     the fail-closed contract, never a fallback trigger.
     """
     explicit = (getattr(args, "scope_manifest", "") or "").strip()
+    # PR47 (fix 4): explicit CLI --scope-domain/--scope-exclude patterns are
+    # THEMSELVES an explicit authority (cmd_recon/cmd_hunt compile them into
+    # a hash-verified ephemeral manifest). Auto-manifest discovery — which
+    # loads EVERY manifest under $RHODAWK_HOME (target-derived + program-
+    # handle auto-match) — must not run alongside it: unrelated programs'
+    # manifests are neither globbed nor parsed, so a scoped run no longer
+    # floods stderr with warnings from unrelated targets. An explicit
+    # --scope-manifest or $RHODAWK_SCOPE_MANIFEST keeps its strict
+    # precedence and fail-closed contract below.
+    if (not explicit
+            and not (os.environ.get("RHODAWK_SCOPE_MANIFEST") or "").strip()
+            and _cli_pattern_values(getattr(args, "scope_domain", []))):
+        return "", ""
     # v2.3.2 audit fix (Bug 2): --no-scope-check is the documented explicit
     # opt-out for local demo testing. Auto-manifest discovery — the
     # target-derived default location (c) and the program-handle auto-match
@@ -1494,6 +1507,17 @@ def cmd_recon(args):
         else:
             warn("recon_engine.sh not found — skipping to AI analysis")
 
+        # PR47 (fix 1b): --scan-only (the in-enclave stage of --sandbox
+        # runs) stops after the scanner pipeline — the air-gapped container
+        # has NO LLM route (localhost:11434 and cloud providers are
+        # unreachable by design), so brain.py must never run there. The
+        # host-side sandbox runner performs the AI surface analysis against
+        # the mounted recon output dir (see _run_pipeline_in_sandbox).
+        if getattr(args, "scan_only", False):
+            info("scan-only stage complete — AI surface analysis runs "
+                 "host-side (air-gapped enclave has no LLM route)")
+            return
+
         info("Running AI surface analysis...")
         brain = _get_brain()
         _configure_brain_telemetry(target)
@@ -1701,6 +1725,16 @@ def cmd_hunt(args):
                 # report success).
                 err("Hunt blocked by the vuln-scan scope gate — aborting")
                 sys.exit(3)
+
+        # PR47 (fix 1b): --scan-only (the in-enclave stage of --sandbox
+        # runs) stops after the scanner phases — the air-gapped container
+        # has no LLM route, so brain.py must never run there. The host-side
+        # sandbox runner performs the AI analysis against the synced
+        # recon/findings dirs (_run_pipeline_in_sandbox).
+        if getattr(args, "scan_only", False):
+            info("scan-only stage complete — AI analysis runs host-side "
+                 "(air-gapped enclave has no LLM route)")
+            return
 
         # AI analysis
         info("Phase 3: AI analysis...")
@@ -3431,7 +3465,13 @@ def _run_pipeline_in_sandbox(args, target: str, phase: str) -> None:
         sys.exit(1)
     orch = enclave_mod.EnclaveOrchestrator()
     command = ["rhodawk", phase, target,
-               "--scope-manifest", "/etc/rhodawk/compiled_scope.json"]
+               "--scope-manifest", "/etc/rhodawk/compiled_scope.json",
+               # PR47 (fix 1b): the container has NO LLM route (air-gapped
+               # pentest_net; localhost:11434 and cloud providers are
+               # unreachable by design). The in-enclave stage runs scanner
+               # phases only (--scan-only); the brain analysis runs HERE on
+               # the host against the synced recon output below.
+               "--scan-only"]
     if getattr(args, "quick", False):
         command.append("--quick")
     if getattr(args, "js_crawl", False):
@@ -3448,7 +3488,50 @@ def _run_pipeline_in_sandbox(args, target: str, phase: str) -> None:
         err("interrupted — sandboxed run aborted and the enclave was torn "
             "down (audit chain kept under $RHODAWK_HOME/proxy/<handle>/audit/)")
         sys.exit(130)
+    if rc == 0:
+        # PR47 (fix 1b): scanner stage succeeded and sync_runner_outputs()
+        # mapped the runner's recon/findings back into $RHODAWK_HOME — run
+        # the brain analysis HOST-side. Provider API keys and
+        # localhost:11434 exist only here, never inside the enclave; the
+        # analysis must never turn a successful scan into a failed run.
+        _sandbox_host_side_analysis(phase, target)
     sys.exit(rc)
+
+
+def _sandbox_host_side_analysis(phase: str, target: str) -> None:
+    """PR47 (fix 1b): the HOST-side half of a sandboxed native run.
+
+    The air-gapped container executes scanner stages only (--scan-only);
+    after sync_runner_outputs() mapped the runner's recon/findings back
+    into $RHODAWK_HOME, the brain analysis runs HERE against the mounted
+    recon output dir — provider API keys and localhost:11434 exist only on
+    the host, never inside pentest_net. Never raises: an analysis failure
+    must not turn a successful scan into a failed run."""
+    try:
+        from tools.target_normalize import recon_dirname
+    except ImportError:
+        from rhodawk.tools.target_normalize import recon_dirname
+    host = recon_dirname(target) or "unknown"
+    recon_dir = RECON / host
+    findings_dir = FINDINGS / host
+    info("Running AI surface analysis (host-side)...")
+    try:
+        brain = _get_brain()
+        _configure_brain_telemetry(target)
+        result = ""
+        if phase == "hunt" and findings_dir.exists():
+            result = brain.interpret_scan(str(findings_dir))
+        elif recon_dir.exists():
+            result = brain.analyze_recon(str(recon_dir))
+        else:
+            warn("no synced recon/findings output to analyze (the "
+                 "in-enclave scan stage produced none)")
+            return
+        if not result:
+            warn("AI analysis returned no output — check provider with: "
+                 "rhodawk providers")
+    except Exception as exc:  # noqa: BLE001 — analysis must never fail the run
+        warn(f"host-side AI analysis failed: {exc}")
 
 
 # ── Utility ────────────────────────────────────────────────────────────────────
@@ -3696,9 +3779,17 @@ def build_arg_parser():
                          choices=["r", "p", "s", "n", "w", "a", "z"],
                          default="",
                          help="reconFTW run mode (-r recon default, -p passive, "
-                              "-s subs, -n osint, -w webs, -a all, -z webscan); "
+                              "-s subs, -n osint, -w webs, -a all, "
+                              "-z zen — lightweight recon); "
                               "recon-side modes force every active-exploit "
                               "module off")
+    # PR47 (fix 1b): the in-enclave stage of --sandbox runs. Scanner phases
+    # execute inside the air-gapped container; brain.py + provider keys stay
+    # strictly host-side (the container has no LLM route by design).
+    p_recon.add_argument("--scan-only", action="store_true", dest="scan_only",
+                         help="Run scanner stages only and skip AI surface "
+                              "analysis (the in-enclave stage of --sandbox "
+                              "runs; brain.py always runs host-side)")
 
     p_hunt = sub.add_parser("hunt", aliases=["h"], help="Full hunt pipeline")
     p_hunt.add_argument("target", help="Target domain or IP")
@@ -3736,6 +3827,12 @@ def build_arg_parser():
                         help="reconFTW run mode (-a all default for hunt); "
                              "recon-side modes force active-exploit modules "
                              "off")
+    # PR47 (fix 1b): the in-enclave stage of --sandbox runs (same contract
+    # as recon --scan-only).
+    p_hunt.add_argument("--scan-only", action="store_true", dest="scan_only",
+                        help="Run scanner stages only and skip AI analysis "
+                             "(the in-enclave stage of --sandbox runs; "
+                             "brain.py always runs host-side)")
 
     p_val = sub.add_parser("validate", aliases=["v"], help="7-Question Gate on a finding")
     p_val.add_argument("finding", nargs="?", default="", help="Finding description (or pipe via stdin)")

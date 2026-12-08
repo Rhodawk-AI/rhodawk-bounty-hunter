@@ -7,8 +7,61 @@
 # prove even raw `node -e "fetch(...)"` / `curl --noproxy '*'` escapes are
 # trapped by the enclave (no route, no DNS outside the proxy).
 #
+# PR47 (fix 1a): the runner ALSO ships the native pipeline's scanner
+# binaries (subfinder, httpx, katana, gau, ffuf, nuclei, dnsx, nmap, jq,
+# curl). `rhodawk recon <target> --sandbox --fast` executes
+# recon_engine.sh INSIDE this container; without the scanners every
+# native phase silently produced empty output (vacuous recon_truth.json).
+# The Go tools are compiled in a dedicated builder stage and the build
+# FAILS when any required binary is missing (build-time verification
+# below) — a half-provisioned runner image can never be tagged.
+#
 # Build context MUST be the repository root:
 #   docker build -f docker/enclave/Dockerfile.runner .
+#
+# ── Stage 1: scanner builder (network available at BUILD time only) ──────
+# Versions are pinned to tags verified on proxy.golang.org at the time of
+# this change (2026-12-08); override via --build-arg to re-pin without
+# editing the file. Installing by version keeps builds reproducible and
+# avoids a silently-drifting @latest.
+#
+# PR47 follow-up (live build Bug 1): the toolchain MUST satisfy every
+# pinned module's go.mod directive — verified via proxy.golang.org
+# @v/<ver>.mod (2026-12-08):
+#   subfinder v2.17.0 → go 1.26.0      httpx v1.13.1 → go 1.27.4
+#   katana  v1.9.0   → go 1.27.4      nuclei v3.11.1 → go 1.26
+#   dnsx   v1.3.1    → go 1.25.0      ffuf v2.3.0 / gau v2.2.4 → go 1.20
+# The floor is go 1.27.4 (httpx/katana). The docker golang images default
+# to GOTOOLCHAIN=local, so golang:1.23 refused to compile subfinder
+# ("requires go >= 1.26.0 (running go 1.23.12; GOTOOLCHAIN=local)" — the
+# live build error). golang:1.27-bookworm ships the current 1.27.x release
+# (≥ 1.27.4, go1.27.4 being the latest Go release at authoring time), and
+# GOTOOLCHAIN=auto additionally lets `go install` fetch the exact required
+# toolchain should a future pin raise its directive again.
+FROM golang:1.27-bookworm AS scanner-builder
+ENV GOTOOLCHAIN=auto
+ARG SUBFINDER_VERSION=v2.17.0
+ARG HTTPX_VERSION=v1.13.1
+ARG KATANA_VERSION=v1.9.0
+ARG NUCLEI_VERSION=v3.11.1
+ARG DNSX_VERSION=v1.3.1
+ARG FFUF_VERSION=v2.3.0
+ARG GAU_VERSION=v2.2.4
+RUN set -eux; \
+    go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@${SUBFINDER_VERSION} \
+    && go install -v github.com/projectdiscovery/httpx/cmd/httpx@${HTTPX_VERSION} \
+    && go install -v github.com/projectdiscovery/katana/cmd/katana@${KATANA_VERSION} \
+    && go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@${NUCLEI_VERSION} \
+    && go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@${DNSX_VERSION} \
+    && go install -v github.com/ffuf/ffuf/v2@${FFUF_VERSION} \
+    && go install -v github.com/lc/gau/v2/cmd/gau@${GAU_VERSION} \
+    && for b in subfinder httpx katana nuclei dnsx ffuf gau; do \
+           test -x "/go/bin/$b" \
+               || { echo "FATAL: builder did not produce $b" >&2; exit 1; }; \
+       done; \
+    echo "scanner-builder: all 7 Go scanners compiled with $(go version)"
+
+# ── Stage 2: the air-gapped runner ───────────────────────────────────────────
 FROM python:3.12-slim
 
 ARG HUNTER_UID=10002
@@ -16,8 +69,10 @@ ENV RHODAWK_PROXY_PORT=8080 \
     RHODAWK_PROXY_CA_PUB_DIR=/etc/rhodawk/ca \
     RHODAWK_HOME=/home/hunter/.rhodawk
 
+# nmap + jq come from apt (not Go-installable); curl/dig/ping/node keep the
+# chaos-harness runtime contract.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        bash curl ca-certificates dnsutils iputils-ping nodejs \
+        bash curl ca-certificates dnsutils iputils-ping nodejs nmap jq \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g "${HUNTER_UID}" hunter \
     && useradd -m -u "${HUNTER_UID}" -g hunter -s /bin/bash hunter \
@@ -26,10 +81,47 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /home/hunter
 
+# PR47 (fix 1a): the compiled scanners land in /usr/local/bin — root-owned,
+# world-executable, on the default PATH long before the USER switch, so the
+# non-root hunter UID can execute every one of them.
+COPY --from=scanner-builder /go/bin/subfinder /usr/local/bin/subfinder
+COPY --from=scanner-builder /go/bin/httpx /usr/local/bin/httpx
+COPY --from=scanner-builder /go/bin/katana /usr/local/bin/katana
+COPY --from=scanner-builder /go/bin/nuclei /usr/local/bin/nuclei
+COPY --from=scanner-builder /go/bin/dnsx /usr/local/bin/dnsx
+COPY --from=scanner-builder /go/bin/ffuf /usr/local/bin/ffuf
+COPY --from=scanner-builder /go/bin/gau /usr/local/bin/gau
+
+# PR47 (fix 1a): build-time verification — the image is UNUSABLE for native
+# recon when a scanner is missing, so refuse to tag it (fail closed at
+# build time, exactly like Dockerfile.reconftw's critical-binary check).
+RUN set -eux; \
+    MISSING=""; \
+    for b in subfinder httpx katana gau ffuf nuclei dnsx nmap jq curl; do \
+        command -v "$b" >/dev/null 2>&1 || MISSING="$MISSING $b"; \
+    done; \
+    if [ -n "$MISSING" ]; then \
+        echo "FATAL: runner image missing required scanner binaries:${MISSING}" >&2; \
+        echo "       native recon phases would silently produce empty output" >&2; \
+        exit 1; \
+    fi; \
+    echo "rhodawk-runner: all required scanner binaries verified on PATH"
+
 COPY pyproject.toml README.md LICENSE NOTICE MANIFEST.in /app/build-src/
 COPY rhodawk /app/build-src/rhodawk
 RUN python -m pip install --no-cache-dir /app/build-src && \
     rm -rf /app/build-src
+
+# PR47 follow-up (live Bug 1 follow-up): the runner executes the CURRENT
+# repo's pipeline inside the container, so the installed CLI must know the
+# in-enclave scanner-stage contract (--scan-only). A stale/partial copy of
+# the repo would make the in-container stage run the FULL pipeline —
+# brain.py inside the air-gapped enclave — instead of the scanner-only
+# split. Verify at build time; a stale copy FAILS the build.
+RUN rhodawk recon --help 2>&1 | grep -q -- '--scan-only' \
+    || { echo "FATAL: the installed rhodawk CLI does not know --scan-only " \
+         "(stale repo copy? rebuild from the current checkout)" >&2; exit 1; } && \
+    echo "rhodawk-runner: installed CLI knows the --scan-only enclave contract"
 
 COPY docker/enclave/entrypoint-runner.sh /usr/local/bin/entrypoint-runner.sh
 RUN chmod 0755 /usr/local/bin/entrypoint-runner.sh

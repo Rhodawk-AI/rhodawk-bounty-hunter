@@ -872,8 +872,17 @@ def resolve_scope_manifest(target: str, explicit_manifest: str | None = None,
             tampered.append(str(cand))
             continue
         try:
-            if ScopeChecker.from_manifest(manifest).is_in_scope(target):
-                matches.append((cand, manifest))
+            # PR47 (fix 4): auto-discovery probes EVERY manifest under the
+            # data home. Pattern-construction warnings from UNRELATED
+            # manifests that do not cover this target are pure stderr noise
+            # on every run (a host with many program handles printed dozens
+            # of "WARNING: scope checker ..." lines on an unrelated target).
+            # Suppress the probe pass: fail-closed semantics are untouched
+            # (SHA-256 tamper handling and the ambiguity block below are
+            # unchanged) and explicit authorities never reach this loop.
+            with suppressed_pattern_warnings():
+                if ScopeChecker.from_manifest(manifest).is_in_scope(target):
+                    matches.append((cand, manifest))
         except (ValueError, ScopeError):
             # unusable/tampered-at-construction manifest: not a match
             tampered.append(str(cand))

@@ -988,23 +988,44 @@ for _user_bin in "$HOME/.local/bin" "$HOME/bin"; do
 done
 unset _user_bin
 
-# B-4 (v2.3.3 QA): the ProjectDiscovery identity check, mirrored from
-# recon_engine.sh `_resolve_pd_httpx`. The PD Go binary's `-version` output
-# contains the literal substring "projectdiscovery"; the PYTHON httpx CLI
-# (pip-installed) does not — without this check the pip shadow binary was
-# "verified" as Go httpx (false green: live-host probing silently broken).
+# B-4 (v2.3.3 QA) + PR47 (fix 6a): the ProjectDiscovery identity check,
+# mirrored from recon_engine.sh `_resolve_pd_httpx`. The PD Go binary's
+# `-version` output contains the literal substring "projectdiscovery"; the
+# PYTHON httpx CLI (pip-installed) does not — without this check the pip
+# shadow binary was "verified" as Go httpx (false green: live-host probing
+# silently broken).
+#
+# PR47 (fix 6a): an explicit RHODAWK_HTTPX_BIN pin is AUTHORITATIVE. When
+# set, ONLY that path is validated — a non-PD pin fails closed instead of
+# silently falling through to $HOME/go/bin/httpx or the hardcoded
+# /usr/local/bin / /opt/homebrew candidates (a root VPS with a real PD httpx
+# at /usr/local/bin made the isolated test subprocess "find" the HOST binary
+# even though the operator pinned a rejected stub).
+_pd_httpx_bin_is_pd() {
+    # $1 = candidate path; exit 0 = ProjectDiscovery Go httpx, 1 = anything
+    # else (missing, non-executable, python httpx CLI, ...).
+    [ -n "${1:-}" ] || return 1
+    [ -x "$1" ] || return 1
+    "$1" -version 2>&1 | grep -qi "projectdiscovery"
+}
+
 _pd_httpx_ok() {
+    if [ -n "${RHODAWK_HTTPX_BIN:-}" ]; then
+        if _pd_httpx_bin_is_pd "$RHODAWK_HTTPX_BIN"; then
+            printf '%s\n' "$RHODAWK_HTTPX_BIN"
+            return 0
+        fi
+        return 1
+    fi
     local cand
     for cand in \
-        "${RHODAWK_HTTPX_BIN:-}" \
         "$HOME/go/bin/httpx" \
         "/opt/homebrew/bin/httpx" \
         "/usr/local/bin/httpx" \
         "$(command -v httpx 2>/dev/null)"; do
         [ -z "$cand" ] && continue
-        [ -x "$cand" ] || continue
-        if "$cand" -version 2>&1 | grep -qi "projectdiscovery"; then
-            echo "$cand"
+        if _pd_httpx_bin_is_pd "$cand"; then
+            printf '%s\n' "$cand"
             return 0
         fi
     done
