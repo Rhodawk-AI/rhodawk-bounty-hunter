@@ -124,8 +124,11 @@ class TestFix1RunnerImageContract:
                 f"{tool} must be copied into the runner image"
 
     def test_build_time_verification_fails_closed(self):
-        m = re.search(r"for b in ([^)]*?)do\s*\\?\s*$", RUNNER_DF, re.M)
-        assert m and all(b in m.group(1) for b in _RUNNER_REQUIRED_BINS), \
+        # the file has TWO "for b in ..." loops (builder + final image);
+        # at least ONE must check ALL required scanner binaries
+        loops = re.findall(r"for b in ([^\n]*?)do", RUNNER_DF)
+        assert any(all(b in loop for b in _RUNNER_REQUIRED_BINS)
+                   for loop in loops), \
             "the verification loop must check ALL required scanner binaries"
         # a missing binary FAILS THE BUILD (exit 1), never a silent tag
         vseg = RUNNER_DF[RUNNER_DF.index("missing required scanner binaries"):]
@@ -135,6 +138,42 @@ class TestFix1RunnerImageContract:
         assert "ARG HUNTER_UID=10002" in RUNNER_DF
         assert "USER hunter" in RUNNER_DF
         assert "entrypoint-runner.sh" in RUNNER_DF
+
+    def test_builder_toolchain_satisfies_pinned_go_directives(self):
+        """PR47 follow-up (live build Bug 1): subfinder v2.17.0 requires
+        go >= 1.26.0 and httpx v1.13.1 / katana v1.9.0 require go >= 1.27.4
+        (verified via proxy.golang.org @v/<ver>.mod). The docker golang
+        images default to GOTOOLCHAIN=local, so the builder must ship a
+        CURRENT major toolchain AND allow the auto toolchain download —
+        golang:1.23 (or any 1.2x below the floor) failed the live build."""
+        m = re.search(r"^FROM golang:(\S+) AS scanner-builder", RUNNER_DF, re.M)
+        assert m, "scanner-builder stage not found"
+        ver = m.group(1).split("-")[0].split(".")   # e.g. ["1", "27"]
+        minor = int(ver[1]) if len(ver) > 1 else 0
+        assert (int(ver[0]), minor) >= (1, 27), \
+            f"builder golang:{m.group(1)} is below the go 1.27.4 directive " \
+            "floor of the pinned httpx/katana versions"
+        assert "GOTOOLCHAIN=auto" in RUNNER_DF, \
+            "the image default GOTOOLCHAIN=local refuses newer module " \
+            "directives — auto lets go fetch the required toolchain"
+        # the go-directive evidence is documented in the file
+        assert "1.27.4" in RUNNER_DF and "1.26.0" in RUNNER_DF
+
+    def test_builder_verifies_produced_binaries(self):
+        assert "builder did not produce" in RUNNER_DF, \
+            "the builder stage must fail closed when a scanner was not built"
+
+    def test_installed_cli_knows_scan_only_contract(self):
+        """PR47 follow-up (live Bug 1 follow-up): the runner image installs
+        the CURRENT repo code and must recognize the in-enclave
+        --scan-only contract at build time (a stale copy would run the
+        full pipeline — brain inside the enclave)."""
+        assert "COPY rhodawk /app/build-src/rhodawk" in RUNNER_DF
+        assert "rhodawk recon --help" in RUNNER_DF
+        assert "--scan-only" in RUNNER_DF
+        vseg = RUNNER_DF[RUNNER_DF.index("does not know --scan-only"):]
+        assert "exit 1" in vseg[:300], \
+            "a stale CLI copy must FAIL the build, not pass silently"
 
     def test_compose_keeps_pentest_net_internal(self):
         # fail-closed security guardrail: unchanged by this PR
@@ -163,10 +202,38 @@ class TestFix2ReconftwImageContract:
         assert "/root/.local/bin" in RECONFTW_DF, \
             "the Go-bin mirror must also mirror the uv/pipx bin dir"
 
-    def test_urless_self_heal_installs_upstream_style(self):
+    def test_mirror_copies_symlinks_not_only_files(self):
+        """PR47 follow-up (live build Bug 2, failure mode 1): uv tool
+        entries in /root/.local/bin are SYMLINKS into their venvs — a
+        `find -type f` mirror skipped urless entirely."""
+        assert "-type f -o -type l" in RECONFTW_DF, \
+            "the mirror must copy symlinks too (uv tool entries are links)"
+        assert "cp -aL" in RECONFTW_DF, \
+            "mirrored symlinks must be dereferenced onto PATH"
+        assert "chmod -R a+rX /root/.local" in RECONFTW_DF, \
+            "the venv tree behind the links must be traversable for 10002"
+
+    def test_urless_installed_into_isolated_venv(self):
+        """PR47 follow-up (live build Bug 2): urless must be installed into
+        a dedicated venv (/opt/urless-venv, a+rX for UID 10002) and
+        symlinked onto PATH — the old best-effort `uv tool install || true`
+        silently failed (no git in the image) and deferred the real error
+        to the Step 7 verification."""
+        assert "/opt/urless-venv" in RECONFTW_DF
         assert "xnl-h4ck3r/urless" in RECONFTW_DF, \
-            "urless must be installed the same way upstream does " \
-            "(uv tool install git+https://github.com/xnl-h4ck3r/urless)"
+            "urless must be fetched from the upstream source repo"
+        assert "chmod -R a+rX /opt/urless-venv" in RECONFTW_DF
+        assert "ln -sf /opt/urless-venv/bin/urless /usr/local/bin/urless" \
+            in RECONFTW_DF
+        # the old silent path is GONE — no more `|| true` hiding install
+        # failure before the Step 7 verification
+        assert '"$UV_BIN" tool install' not in RECONFTW_DF, \
+            "the silent best-effort uv tool install path must be removed"
+        seg = RECONFTW_DF[RECONFTW_DF.index("/opt/urless-venv"):]
+        install_chain = seg[:seg.index("# ── 2c.")]
+        assert "|| true;" not in install_chain.split("curl -fsSL", 1)[-1], \
+            "the urless install chain must be STRICT (any failure aborts " \
+            "the build with the real error, never deferred to Step 7)"
 
     def test_critical_binary_verification_fails_closed(self):
         m = re.search(
@@ -174,7 +241,10 @@ class TestFix2ReconftwImageContract:
             r"dnsx anew", RECONFTW_DF)
         assert m, ("the build must verify reconftw.sh subfinder httpx katana "
                    "urless nuclei dnsx anew")
-        vseg = RECONFTW_DF[RECONFTW_DF.index("missing critical binaries"):]
+        # anchor at the verification RUN (the 2b comment quotes the old
+        # live error message too)
+        vseg = RECONFTW_DF[RECONFTW_DF.index(
+            "FATAL: reconftw runner image missing critical binaries"):]
         assert "exit 1" in vseg[:400], "a missing critical binary must FAIL the build"
 
 
@@ -246,6 +316,85 @@ class TestFix2FusionOriginIpAndHtml:
         hosts = {h["host"] for h in ingested["hosts"]}
         assert "1.2.3.4" in hosts, \
             "the origin-IP web probe (http://1.2.3.4/) must become a host row"
+
+    # ── PR47 follow-up (live-VPS Bug 3): hosts/cdn_providers.txt still
+    #    quarantined the target's origin IP (18.215.71.186 on
+    #    rest.vulnweb.com) because hosts/ips.txt carried a BARE "ip" line
+    #    the pair-only pre-pass skipped. ─────────────────────────────────
+
+    def test_cdn_providers_origin_ip_not_quarantined(self, tmp_path):
+        """The exact live failure: bare-IP hosts/ips.txt line +
+        hosts/cdn_providers.txt records. The target's own origin IP must
+        NOT be quarantined; the out-of-scope IP must be."""
+        from tools.recon_fusion import ingest_reconftw_dir
+        tree = tmp_path / "out"
+        (tree / "hosts").mkdir(parents=True)
+        (tree / "hosts" / "ips.txt").write_text("18.215.71.186\n")  # bare
+        (tree / "hosts" / "cdn_providers.txt").write_text(
+            "18.215.71.186\tcloudflare\n"
+            "9.9.9.9\tcloudflare\n")
+        ingested = ingest_reconftw_dir(
+            tree, _scope_checker(SCOPE), target=TARGET)
+        dropped = {q["value"] for q in ingested["quarantined"]}
+        assert not any("18.215.71.186" in v for v in dropped), \
+            f"the target's own origin IP was quarantined: {dropped}"
+        assert any("9.9.9.9" in v for v in dropped), \
+            "the out-of-scope IP must still be quarantined (fail-closed)"
+        cdn_hosts = {r["host"] for r in ingested["cdn_providers"]}
+        assert "18.215.71.186" in cdn_hosts and "9.9.9.9" not in cdn_hosts
+
+    def test_cdn_providers_via_fuse_scope_dropped(self, tmp_path):
+        """fuse_reconftw_outputs-level: the origin IP resolved from an
+        in-scope host (hosts/resolution.txt evidence) must never reach
+        truth['scope_dropped'] from cdn_providers.txt — even when the rtw
+        tree has NO ips.txt at all (seeds path)."""
+        from tools.recon_fusion import fuse_reconftw_outputs
+        tree = tmp_path / "out"
+        (tree / "hosts").mkdir(parents=True)
+        (tree / "subdomains").mkdir()
+        (tree / "hosts" / "cdn_providers.txt").write_text(
+            "1.2.3.4\tcloudflare\n"
+            "9.9.9.9\tcloudflare\n")
+        # engine-written resolution evidence binding the in-scope host to
+        # its origin IP (the seed source)
+        base = tmp_path / "home" / "recon" / TARGET
+        (base / "hosts").mkdir(parents=True)
+        (base / "hosts" / "resolution.txt").write_text(
+            "app.goodscope.example\t1.2.3.4\t\n")
+        truth, _delta = fuse_reconftw_outputs(
+            tree, TARGET, scope_checker=_scope_checker(SCOPE),
+            home=tmp_path / "home")
+        dropped = "\n".join(truth["scope_dropped"])
+        assert "1.2.3.4" not in dropped, \
+            f"the resolved origin IP leaked into scope_dropped: {dropped}"
+        assert "9.9.9.9" in dropped, \
+            "the out-of-scope IP must still be quarantined (fail-closed)"
+
+    def test_ips_txt_all_formats_feed_allowlist(self, tmp_path):
+        """"host ip" pairs, "host:ip" compact and BARE "ip" lines all count
+        as target-derived origin evidence; without any evidence the
+        fail-closed default is unchanged (IP quarantined)."""
+        from tools.recon_fusion import ingest_reconftw_dir
+        for label, ips_txt, seeds, expect_kept in (
+                ("pair", "app.goodscope.example 1.2.3.4\n", None, True),
+                ("colon", "app.goodscope.example:1.2.3.4\n", None, True),
+                ("bare", "1.2.3.4\n", None, True),
+                ("seeds-only", "", {"1.2.3.4"}, True),
+                ("no-evidence", "", None, False)):
+            tree = tmp_path / f"out-{label}"
+            (tree / "hosts").mkdir(parents=True)
+            if ips_txt:
+                (tree / "hosts" / "ips.txt").write_text(ips_txt)
+            (tree / "hosts" / "cdn_providers.txt").write_text(
+                "1.2.3.4\tcloudflare\n9.9.9.9\tcloudflare\n")
+            kwargs = {"origin_ip_seeds": seeds} if seeds else {}
+            ingested = ingest_reconftw_dir(tree, _scope_checker(SCOPE),
+                                           target=TARGET, **kwargs)
+            kept = "1.2.3.4" in {r["host"] for r in ingested["cdn_providers"]}
+            assert kept is expect_kept, \
+                f"{label}: origin IP kept={kept}, expected {expect_kept}"
+            assert any("9.9.9.9" in q["value"]
+                       for q in ingested["quarantined"]), label
 
     def test_html_fragments_rejected_from_corpus(self, tmp_path):
         from tools.recon_fusion import build_truth

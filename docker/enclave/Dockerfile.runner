@@ -24,7 +24,22 @@
 # this change (2026-12-08); override via --build-arg to re-pin without
 # editing the file. Installing by version keeps builds reproducible and
 # avoids a silently-drifting @latest.
-FROM golang:1.23-bookworm AS scanner-builder
+#
+# PR47 follow-up (live build Bug 1): the toolchain MUST satisfy every
+# pinned module's go.mod directive — verified via proxy.golang.org
+# @v/<ver>.mod (2026-12-08):
+#   subfinder v2.17.0 → go 1.26.0      httpx v1.13.1 → go 1.27.4
+#   katana  v1.9.0   → go 1.27.4      nuclei v3.11.1 → go 1.26
+#   dnsx   v1.3.1    → go 1.25.0      ffuf v2.3.0 / gau v2.2.4 → go 1.20
+# The floor is go 1.27.4 (httpx/katana). The docker golang images default
+# to GOTOOLCHAIN=local, so golang:1.23 refused to compile subfinder
+# ("requires go >= 1.26.0 (running go 1.23.12; GOTOOLCHAIN=local)" — the
+# live build error). golang:1.27-bookworm ships the current 1.27.x release
+# (≥ 1.27.4, go1.27.4 being the latest Go release at authoring time), and
+# GOTOOLCHAIN=auto additionally lets `go install` fetch the exact required
+# toolchain should a future pin raise its directive again.
+FROM golang:1.27-bookworm AS scanner-builder
+ENV GOTOOLCHAIN=auto
 ARG SUBFINDER_VERSION=v2.17.0
 ARG HTTPX_VERSION=v1.13.1
 ARG KATANA_VERSION=v1.9.0
@@ -39,7 +54,12 @@ RUN set -eux; \
     && go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@${NUCLEI_VERSION} \
     && go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@${DNSX_VERSION} \
     && go install -v github.com/ffuf/ffuf/v2@${FFUF_VERSION} \
-    && go install -v github.com/lc/gau/v2/cmd/gau@${GAU_VERSION}
+    && go install -v github.com/lc/gau/v2/cmd/gau@${GAU_VERSION} \
+    && for b in subfinder httpx katana nuclei dnsx ffuf gau; do \
+           test -x "/go/bin/$b" \
+               || { echo "FATAL: builder did not produce $b" >&2; exit 1; }; \
+       done; \
+    echo "scanner-builder: all 7 Go scanners compiled with $(go version)"
 
 # ── Stage 2: the air-gapped runner ───────────────────────────────────────────
 FROM python:3.12-slim
@@ -91,6 +111,17 @@ COPY pyproject.toml README.md LICENSE NOTICE MANIFEST.in /app/build-src/
 COPY rhodawk /app/build-src/rhodawk
 RUN python -m pip install --no-cache-dir /app/build-src && \
     rm -rf /app/build-src
+
+# PR47 follow-up (live Bug 1 follow-up): the runner executes the CURRENT
+# repo's pipeline inside the container, so the installed CLI must know the
+# in-enclave scanner-stage contract (--scan-only). A stale/partial copy of
+# the repo would make the in-container stage run the FULL pipeline —
+# brain.py inside the air-gapped enclave — instead of the scanner-only
+# split. Verify at build time; a stale copy FAILS the build.
+RUN rhodawk recon --help 2>&1 | grep -q -- '--scan-only' \
+    || { echo "FATAL: the installed rhodawk CLI does not know --scan-only " \
+         "(stale repo copy? rebuild from the current checkout)" >&2; exit 1; } && \
+    echo "rhodawk-runner: installed CLI knows the --scan-only enclave contract"
 
 COPY docker/enclave/entrypoint-runner.sh /usr/local/bin/entrypoint-runner.sh
 RUN chmod 0755 /usr/local/bin/entrypoint-runner.sh

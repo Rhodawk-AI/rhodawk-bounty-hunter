@@ -1241,7 +1241,8 @@ def _check_scope_line(value: str, checker, first_party_ips=None) -> tuple:
 
 
 def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
-                        target: Optional[str] = None) -> dict:
+                        target: Optional[str] = None,
+                        origin_ip_seeds=None) -> dict:
     """Parse reconFTW's full output tree into fusion-ready records.
 
     Defense in depth: EVERY host/URL record is re-checked against
@@ -1250,6 +1251,14 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
     Osint/js-secret text is redacted before persistence. Returns a dict:
       subdomains, hosts, ports, urls, js_endpoints, js_secrets, vulns,
       osint, cdn_providers, waf, quarantined, stats.
+
+    PR47 follow-up (live-VPS Bug 3): ``origin_ip_seeds`` lets the caller
+    inject origin IPs ALREADY resolved for in-scope hosts (hosts/
+    resolution.txt / host_classes.txt evidence) so every ingestion stage —
+    hosts/cdn_providers.txt included — can never quarantine the target's
+    own origin IP when reconFTW's ips evidence is absent or in a format
+    the in-tree pre-pass cannot attribute. Every IP is validated as an IP
+    literal before it joins the allowlist.
 
     reconFTW v4.1 nests the tree at ``<out>/<domain>/`` (-o layout, see
     resolve_rtw_output_root) — the root is resolved transparently when
@@ -1266,25 +1275,48 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
              "lines_origin_ip_allowlisted": 0,
              "scope_checker": bool(scope_checker)}
 
-    # PR47 (fix 2b): first-party origin-IP allowlist — pre-pass over the
-    # resolution evidence BEFORE any record is scope-gated. hosts/ips.txt
-    # lines bind an IP to a HOST ("host ip"); when the HOST side is in
-    # scope, that IP is the program's own origin. Bare-IP lines (no host
-    # side) stay unattributed artifacts — they never widen the allowlist.
+    # PR47 (fix 2b) + follow-up (live-VPS Bug 3): first-party origin-IP
+    # allowlist — pre-collected BEFORE any record is scope-gated, from
+    # every resolution evidence source available to fusion:
+    #   1. ``origin_ip_seeds`` (caller-provided: IPs the engine resolved
+    #      for in-scope hosts, e.g. hosts/resolution.txt evidence);
+    #   2. hosts/ips.txt — reconFTW's ips module enumerates the A records
+    #      of the TARGET'S OWN subdomains, so its lines are target-derived
+    #      origin evidence in all three formats seen in the wild:
+    #      "host ip" pairs, "host:ip" compact (dnsx), and BARE "ip" lines.
+    #      Live evidence (rest.vulnweb.com → 18.215.71.186): the bare line
+    #      made build_truth report origin_ips: 1 while a pair-only pre-pass
+    #      left the allowlist EMPTY — so hosts/cdn_providers.txt still
+    #      quarantined the target's own origin IP. Bare lines are admitted
+    #      as first-party (target-derived enumeration; the PEP still gates
+    #      every probe — the allowlist only fixes data hygiene, never
+    #      widens network scope).
     first_party_ips: Set[str] = set()
+    for ip in (origin_ip_seeds or ()):
+        if _is_ip_literal(str(ip).strip()):
+            first_party_ips.add(str(ip).strip())
     for path in _rtw_glob(rtw_out_dir, "hosts/ips.txt"):
         for line in _read_lines(path):
-            parts = line.split()
-            if not parts:
+            line = line.strip()
+            if not line or line.startswith("#"):
                 continue
-            host = _strip_host(parts[0])
-            ip = parts[1] if len(parts) > 1 else parts[0]
+            if " " in line:                       # "host ip" pair
+                parts = line.split()
+                host, ip = _strip_host(parts[0]), parts[1]
+            elif ":" in line and not _is_ip_literal(line):   # "host:ip"
+                host, ip = _strip_host(line.rsplit(":", 1)[0]), \
+                    line.rsplit(":", 1)[1]
+            else:                                 # bare "ip"
+                host, ip = "", line
             if not _is_ip_literal(ip):
                 continue
-            if not host or _is_ip_literal(host):
-                continue
-            ok, _ = _check_scope_line(host, scope_checker)
-            if ok:
+            if host and not _is_ip_literal(host):
+                ok, _ = _check_scope_line(host, scope_checker)
+                if ok:
+                    first_party_ips.add(ip)
+            else:
+                # bare-IP line: target-derived enumeration evidence (see
+                # above) — first-party by provenance, not by host binding.
                 first_party_ips.add(ip)
 
     def _host_row(host: str) -> dict:
@@ -1571,6 +1603,42 @@ def dedupe_ports(ports: List[dict]) -> List[dict]:
     return out
 
 
+def _resolved_origin_ip_seeds(recon_dir, scope_checker) -> Set[str]:
+    """PR47 follow-up (live-VPS Bug 3): origin IPs the engine ALREADY
+    resolved for IN-SCOPE hosts — seeds for the rtw origin-IP allowlist so
+    fusion never quarantines the target's own origin IP, even when
+    reconFTW's hosts/ips.txt is absent or carries a format the in-tree
+    pre-pass cannot attribute. Evidence sources (both written by the
+    recon engine's Phase 2/2.5):
+      - hosts/resolution.txt: "host  ip  cname" rows — the HOST side is
+        scope-checked exactly like any other record;
+      - hosts/host_classes.txt: FIRST_PARTY_ORIGIN rows already carry the
+        resolved origin IP in column 2 (live hosts were scope-filtered
+        upstream of classification)."""
+    seeds: Set[str] = set()
+    if scope_checker is None:
+        return seeds
+    for path in _rtw_glob(Path(recon_dir), "hosts/resolution.txt"):
+        for line in _read_lines(path):
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            host, ip = _strip_host(parts[0]), parts[1]
+            if not _is_ip_literal(ip) or not host or _is_ip_literal(host):
+                continue
+            ok, _ = _check_scope_line(host, scope_checker)
+            if ok:
+                seeds.add(ip)
+    for path in _rtw_glob(Path(recon_dir), "hosts/host_classes.txt"):
+        for line in _read_lines(path):
+            cols = line.split("\t")
+            if len(cols) >= 3 and cols[2].strip() == "FIRST_PARTY_ORIGIN":
+                ip = cols[1].strip()
+                if _is_ip_literal(ip):
+                    seeds.add(ip)
+    return seeds
+
+
 def fuse_reconftw_outputs(rtw_out_dir, target: str, scope_checker=None,
                           scope_domains=None, scope_excluded=None,
                           home=None, quiet: bool = False) -> Tuple[dict, dict]:
@@ -1585,11 +1653,18 @@ def fuse_reconftw_outputs(rtw_out_dir, target: str, scope_checker=None,
     ``<target>/scope/rtw_dropped_oos.txt`` next to the truth. Hosts with
     live-probe evidence cluster via the shared SimHash64 logic."""
     rtw_out_dir = resolve_rtw_output_root(Path(rtw_out_dir), target)
-    ingested = ingest_reconftw_dir(rtw_out_dir, scope_checker, target)
     target_key = _host_key(target)
     base = (Path(home).expanduser() if home is not None else data_home()) \
         / "recon" / target_key
     base.mkdir(parents=True, exist_ok=True)
+    # PR47 follow-up (live-VPS Bug 3): seed the origin-IP allowlist from
+    # the engine's own resolution evidence BEFORE ingesting, so EVERY
+    # fusion stage — hosts/cdn_providers.txt included — checks against the
+    # resolved origin-IP set and the target's own origin IP is never
+    # quarantined into scope_dropped.
+    origin_ip_seeds = _resolved_origin_ip_seeds(base, scope_checker)
+    ingested = ingest_reconftw_dir(rtw_out_dir, scope_checker, target,
+                                   origin_ip_seeds=origin_ip_seeds)
 
     # Quarantine receipt (the fused dir is the audit trail).
     quarantine_rows = [f"{q['source']}\t{q['value']}"

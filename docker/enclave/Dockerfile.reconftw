@@ -147,10 +147,15 @@ RUN set -eux; \
                   /root/.cargo/bin /usr/local/go/bin \
                   /root/.local/bin; do \
         if [ -d "${bindir}" ]; then \
-            find "${bindir}" -maxdepth 1 -type f -executable \
-                 -exec cp -a {} /usr/local/bin/ \; 2>/dev/null || true; \
+            # PR47 follow-up (live Bug 2): uv/pipx tool entries are
+            # SYMLINKS into their venvs — mirror files AND symlinks,
+            # dereferenced, and keep /root/.local traversable for the
+            # non-root runner (done below).
+            find "${bindir}" -maxdepth 1 \( -type f -o -type l \) \
+                 -exec cp -aL {} /usr/local/bin/ \; 2>/dev/null || true; \
         fi; \
     done; \
+    chmod -R a+rX /root/.local 2>/dev/null || true; \
     chmod 0755 /usr/local/bin 2>/dev/null || true; \
     for d in /root/Tools /root/Wordlists /root/wordlists /root/seclists \
              /usr/share/wordlists /usr/local/share/wordlists \
@@ -174,32 +179,75 @@ RUN set -eux; \
     chmod g+x,o+x /root 2>/dev/null || true
 
 # ── 2b. Python-stage web tools (urless & friends) for the non-root runner ────
-# ROOT CAUSE (PR47, fix 2a): upstream reconFTW installs its PYTHON tools
+# ROOT CAUSE (PR47 fix 2a): upstream reconFTW installs its PYTHON tools
 # (urless, sway, ...) with `uv tool install git+https://github.com/<repo>`
-# into /root/.local/bin — NOT into /root/go/bin. The Go-binary mirror above
-# never saw that dir, so the non-root runner died with "urless: command not
-# found" in web.sh and every crawled URL was dropped (unique_urls: 0).
-# Self-heal: when the base image lacks uv/urless, install urless the SAME
-# way upstream does (build-time network IS available; the air-gap applies
-# at RUNTIME only), then re-mirror.
+# into /root/.local/bin — NOT into /root/go/bin. The Go-binary mirror never
+# saw that dir, so the non-root runner died with "urless: command not found"
+# in web.sh and every crawled URL was dropped (unique_urls: 0).
+#
+# PR47 follow-up (live build Bug 2): two MORE failure modes hid behind
+# Steps 5-6 "completing" while Step 7 still failed with
+# "missing critical binaries: urless":
+#   1. `uv tool install` entries in /root/.local/bin are SYMLINKS into the
+#      uv tool venv — the mirror's `find -type f` skipped them;
+#   2. the best-effort `uv tool install ... || true` silently swallowed its
+#      own failure (the image may lack `git`, which a git+https clone
+#      requires), deferring the real error to Step 7.
+# Fix: install urless into a DEDICATED isolated venv (/opt/urless-venv)
+# from the GitHub source tarball (no git dependency, no PEP 668 exposure —
+# a venv is exempt), chmod -R a+rX so the non-root UID 10002 can traverse
+# it, and symlink /usr/local/bin/urless. The chain is STRICT: any failure
+# aborts THIS step with the real error instead of deferring to Step 7.
 RUN set -eux; \
     if [ -d /root/.local/bin ]; then \
-        find /root/.local/bin -maxdepth 1 -type f -executable \
-             -exec cp -a {} /usr/local/bin/ \; 2>/dev/null || true; \
+        find /root/.local/bin -maxdepth 1 \( -type f -o -type l \) \
+             -exec cp -aL {} /usr/local/bin/ \; 2>/dev/null || true; \
     fi; \
-    UV_BIN=""; \
-    if command -v uv >/dev/null 2>&1; then \
-        UV_BIN="$(command -v uv)"; \
-    elif [ -x /root/.local/bin/uv ]; then \
-        UV_BIN="/root/.local/bin/uv"; \
-    fi; \
-    if ! command -v urless >/dev/null 2>&1 && [ -n "$UV_BIN" ]; then \
-        "$UV_BIN" tool install --force \
-            git+https://github.com/xnl-h4ck3r/urless || true; \
-        if [ -d /root/.local/bin ]; then \
-            find /root/.local/bin -maxdepth 1 -type f -executable \
-                 -exec cp -a {} /usr/local/bin/ \; 2>/dev/null || true; \
+    chmod -R a+rX /root/.local 2>/dev/null || true; \
+    if ! command -v urless >/dev/null 2>&1; then \
+        mkdir -p /tmp/urless-src /opt/urless-venv; \
+        curl -fsSL \
+            "https://api.github.com/repos/xnl-h4ck3r/urless/tarball" \
+            -o /tmp/urless.tar.gz; \
+        tar -xzf /tmp/urless.tar.gz -C /tmp/urless-src --strip-components=1; \
+        UV_BIN=""; \
+        if command -v uv >/dev/null 2>&1; then \
+            UV_BIN="$(command -v uv)"; \
+        elif [ -x /root/.local/bin/uv ]; then \
+            UV_BIN="/root/.local/bin/uv"; \
         fi; \
+        if python3 -m venv /opt/urless-venv 2>/dev/null; then \
+            echo "urless venv: python3 -m venv"; \
+        else \
+            if [ -n "$UV_BIN" ]; then \
+                echo "urless venv: uv venv (python3-venv unavailable)"; \
+                "$UV_BIN" venv /opt/urless-venv; \
+            else \
+                echo "FATAL: neither python3-venv nor uv is available to " \
+                     "build the urless venv" >&2; \
+                exit 1; \
+            fi; \
+        fi; \
+        if /opt/urless-venv/bin/python -m pip --version >/dev/null 2>&1; then \
+            /opt/urless-venv/bin/python -m pip install --no-cache-dir \
+                /tmp/urless-src; \
+        else \
+            if [ -z "$UV_BIN" ]; then \
+                echo "FATAL: no pip inside the urless venv and no uv " \
+                     "available to install into it" >&2; \
+                exit 1; \
+            fi; \
+            "$UV_BIN" pip install --python /opt/urless-venv/bin/python \
+                /tmp/urless-src; \
+        fi; \
+        test -x /opt/urless-venv/bin/urless \
+            || { echo "FATAL: urless entry point missing from the venv " \
+                 "after install" >&2; exit 1; }; \
+        chmod -R a+rX /opt/urless-venv; \
+        ln -sf /opt/urless-venv/bin/urless /usr/local/bin/urless; \
+        rm -rf /tmp/urless-src /tmp/urless.tar.gz; \
+        echo "urless installed into the isolated venv /opt/urless-venv " \
+             "(symlinked onto PATH for UID 10002)"; \
     fi
 
 # ── 2c. Build-time critical-binary verification (fail-closed) ────────────────

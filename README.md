@@ -431,9 +431,14 @@ or leak — from inside the container. The native runner image
 (`subfinder`, `httpx`, `katana`, `gau`, `ffuf`, `nuclei`, `dnsx`, `nmap`,
 `jq`, `curl`) and the build fails closed when one is missing; the reconFTW
 runner image likewise verifies its critical web-stage binaries — including
-`urless` (a `uv`-installed Python tool, mirrored from `/root/.local/bin`)
-— at build time, so a half-provisioned image can never produce a silently
-empty crawl (`unique_urls: 0`).
+`urless` (a Python tool installed into the isolated `/opt/urless-venv` venv
+and symlinked onto `PATH`, readable by the non-root runner; `uv`-installed
+tools under `/root/.local/bin` are mirrored too, symlinks included) — at
+build time, so a half-provisioned image can never produce a silently
+empty crawl (`unique_urls: 0`). Both images also verify the *installed
+CLI contract* (`rhodawk recon --help` must know `--scan-only`) so a stale
+repo copy can never rebuild a runner that runs `brain.py` inside the
+enclave.
 
 **🛰️ Workflow 2b — FULL reconFTW inside the 3-Plane Enclave (v2.2.0, Docker host):**
 
