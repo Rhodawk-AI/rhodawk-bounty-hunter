@@ -149,13 +149,16 @@ class TestBug006NvidiaModelPersisted:
                                                          monkeypatch):
         config_file.write_text(json.dumps({
             "provider": "nvidia",
-            "models": {"nvidia": "qwen/qwen2.5-coder-32b-instruct"},
+            # PR48 (fix 4): the EOL qwen/qwen2.5-coder-32b-instruct id
+            # (HTTP 410 Gone, retired 2026-05-12) is out of the catalogs —
+            # the override round-trip is exercised with an ACTIVE NIM id.
+            "models": {"nvidia": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"},
         }), encoding="utf-8")
         monkeypatch.setenv("NVIDIA_API_KEY", "test-key")
         monkeypatch.delenv("BRAIN_MODEL", raising=False)
         b = brain.Brain(provider="nvidia")
         assert b.enabled
-        assert b.model == "qwen/qwen2.5-coder-32b-instruct"
+        assert b.model == "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
 
     def test_default_model_still_applies_without_config(self, config_file,
                                                         monkeypatch):

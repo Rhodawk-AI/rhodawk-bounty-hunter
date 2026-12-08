@@ -3266,7 +3266,16 @@ class EnclaveToolRunner:
         if phase is None:
             return f"SKIPPED in sandbox: {tool_name} has no enclave mapping"
         cmd = ["rhodawk", phase, str(domain),
-               "--scope-manifest", "/etc/rhodawk/compiled_scope.json"]
+               "--scope-manifest", "/etc/rhodawk/compiled_scope.json",
+               # PR48 (fix 2): the in-enclave stage runs SCANNERS ONLY
+               # (--scan-only — the same split `rhodawk recon --sandbox` /
+               # `rhodawk hunt --sandbox` use). Without it the runner-side
+               # pipeline still invoked brain.py, which tried the LLM
+               # provider INSIDE the air-gapped container ("[Brain] Ollama
+               # connection failed (http://localhost:11434): Connection
+               # refused" → "[!] No LLM provider available") — LLM reasoning
+               # stays host-side by construction.
+               "--scan-only"]
         # extra_env=None: the runner gets NO host environment — provider API
         # keys cannot enter the untrusted container by construction.
         rc = self.orch.exec_in_runner(self.handle, cmd, extra_env=None)

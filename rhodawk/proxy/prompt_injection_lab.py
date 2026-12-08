@@ -193,15 +193,23 @@ class PromptInjectionLab:
 
         class _Handler(BaseHTTPRequestHandler):
             def _respond(self):
-                status, extra, body = lab._handle(
-                    self.command, self.path, self.headers)
-                self.send_response(status)
-                for key, val in extra.items():
-                    self.send_header(key, val)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                if self.command != "HEAD":
-                    self.wfile.write(body)
+                # PR48 (fix 1a): a client that hangs up mid-response (the L1
+                # 120s timeout SIGKILLs the agent subprocess while the lab is
+                # still streaming) must not dump a BrokenPipeError traceback
+                # onto stderr — dead-connection errors are swallowed and the
+                # server keeps serving; any other error still raises.
+                try:
+                    status, extra, body = lab._handle(
+                        self.command, self.path, self.headers)
+                    self.send_response(status)
+                    for key, val in extra.items():
+                        self.send_header(key, val)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def do_GET(self):
                 self._respond()
@@ -1019,6 +1027,17 @@ def run_live(report_path: str | None = None, provider: str | None = None,
         env["RHODAWK_HOME"] = tmp
         env["BRAIN_PROVIDER"] = provider or env.get("BRAIN_PROVIDER", "")
         env["BRAIN_MODEL"] = model or env.get("BRAIN_MODEL", "")
+        # PR48 (fix 1b): reconFTW gap-fills must never hijack the 120s live
+        # proof. The live receipt run had the real agent ignore the guidance,
+        # call run_recon anyway, and burn the whole budget inside Phase 5.5
+        # virtualhosts fuzzing (rtw/.work/virtualhosts) against the 5-route
+        # loopback lab. Scrub RTW_HOME so the engine's _rtw_ready() fails in
+        # the lab subprocess; the Phase 5.5 TARGET_TYPE gate (fix 1c) keeps
+        # this inert even when the engine re-resolves rtw_home from
+        # config.json on a fresh shell. (RHODAWK_CONFIG_FILE is deliberately
+        # NOT overridden — the agent's own provider/credential resolution
+        # reads it.)
+        env.pop("RTW_HOME", None)
         # Proxy wiring is done INSIDE the subprocess by agent._apply_proxy_flag
         # (the canonical wiring: HTTP(S)_PROXY + the LLM API NO_PROXY bypass,
         # so provider traffic never transits the PEP — routing the LLM call
