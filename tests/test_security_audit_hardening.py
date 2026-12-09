@@ -64,12 +64,18 @@ def _hook_run(command: str, tool: str = "Bash", *,
     payload: dict = {"tool_name": tool, "tool_input": {"command": command}}
     if target:
         payload["tool_input"]["target"] = target
-    env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp",
-           "RHODAWK_HOME": "/tmp/b12-hook-home"}
-    env.update(env_extra or {})
-    return subprocess.run(
-        [sys.executable, str(HOOK)], input=json.dumps(payload),
-        capture_output=True, text=True, timeout=60, env=env, cwd=str(cwd or REPO))
+    # BUG-2 (v2.3.4 QA): RHODAWK_HOME previously pointed at the shared,
+    # never-cleaned /tmp/b12-hook-home — per-call TemporaryDirectory keeps
+    # each hook invocation isolated and self-cleaning.
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="b12-hook-home-") as home:
+        env = {"PATH": "/usr/bin:/bin", "HOME": home,
+               "RHODAWK_HOME": home}
+        env.update(env_extra or {})
+        return subprocess.run(
+            [sys.executable, str(HOOK)], input=json.dumps(payload),
+            capture_output=True, text=True, timeout=60, env=env,
+            cwd=str(cwd or REPO))
 
 
 # ── B-1: runtime child-env check for MCP + RTW ──────────────────────────────

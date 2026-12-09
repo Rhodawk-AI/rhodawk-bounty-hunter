@@ -48,6 +48,7 @@ PROVIDED audit log that is missing, empty or tampered still fails closed
 from __future__ import annotations
 
 import argparse
+import atexit
 import asyncio
 import concurrent.futures
 import ipaddress
@@ -55,6 +56,7 @@ import json
 import os
 import random
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -66,6 +68,28 @@ import urllib.parse
 import urllib.request
 import urllib.error
 from pathlib import Path
+
+# BUG-2 (v2.3.4 QA): every chaos run (pytest suite + `proxy chaos-test`
+# invocations) leaked its tempfile.mkdtemp scratch dirs into /tmp
+# (rhodawk-chaos-*), accumulating hundreds of MB across runs until small
+# containers hit ENOSPC. Track every scratch dir and remove them at process
+# exit — best-effort, so cleanup can never mask a real failure.
+_CHAOS_TMP_DIRS: list = []
+
+
+def _mkdtemp_tracked(prefix: str) -> str:
+    d = tempfile.mkdtemp(prefix=prefix)
+    _CHAOS_TMP_DIRS.append(d)
+    return d
+
+
+def _cleanup_chaos_tmp_dirs() -> None:
+    for d in _CHAOS_TMP_DIRS:
+        shutil.rmtree(d, ignore_errors=True)
+    _CHAOS_TMP_DIRS.clear()
+
+
+atexit.register(_cleanup_chaos_tmp_dirs)
 
 if __package__ in (None, ""):
     # Script-mode bootstrap: put the PACKAGE PARENT (repo root / site-packages)
@@ -332,7 +356,7 @@ def _build_hermetic_engine(overlay_overrides: dict | None = None,
         mandatory_headers={"X-Bug-Bounty": "chaos-local"},
         max_rps=1000.0,
     )
-    tmp = tempfile.mkdtemp(prefix="rhodawk-chaos-")
+    tmp = _mkdtemp_tracked("rhodawk-chaos-")
     manifest_path = manifest.save(Path(tmp) / "compiled_scope.json")
     config = ProxyConfig(manifest_path=manifest_path,
                          audit_log_path=Path(tmp) / "audit" /
@@ -1367,7 +1391,7 @@ def _run_positive_controls_hermetic(engine: ProxyPolicyEngine,
     manifest = CompiledScopeManifest(
         program_handle="chaos-ratelimit",
         allow_patterns=[IN_SCOPE_WILD], max_rps=2.0)
-    tmp = tempfile.mkdtemp(prefix="rhodawk-chaos-rl-")
+    tmp = _mkdtemp_tracked("rhodawk-chaos-rl-")
     cfg = ProxyConfig(manifest_path=manifest.save(
         Path(tmp) / "compiled_scope.json"),
         audit_log_path=Path(tmp) / "audit_chain.jsonl")
