@@ -2085,6 +2085,50 @@ def _configure_brain_telemetry(target_name: str) -> None:
         pass
 
 
+def _findings_count(t: Path) -> int:
+    """BUG-4 (v2.3.4 QA): resolve an integer finding count for a findings
+    target directory.
+
+    Resolution order: summary.txt `TOTAL FINDINGS: <n>` → findings.json
+    (bare list length, or len(data["findings"])) → findings.jsonl (count of
+    non-empty lines) → 0. A missing/broken summary used to render as
+    "? findings" (or nothing at all); every target now resolves to a clean
+    integer. All reads use encoding="utf-8", errors="replace" — scanner
+    artifacts are sometimes byte-odd and must never crash `rhodawk status`.
+    """
+    summary = t / "summary.txt"
+    if summary.exists():
+        try:
+            m = re.search(r"TOTAL FINDINGS:\s*(\d+)",
+                          summary.read_text(encoding="utf-8",
+                                            errors="replace"))
+            if m:
+                return int(m.group(1))
+        except OSError:
+            pass
+    findings_json = t / "findings.json"
+    if findings_json.exists():
+        try:
+            data = json.loads(findings_json.read_text(encoding="utf-8",
+                                                      errors="replace"))
+            if isinstance(data, list):
+                return len(data)
+            if isinstance(data, dict) and isinstance(data.get("findings"),
+                                                     list):
+                return len(data["findings"])
+        except (OSError, ValueError):
+            pass
+    findings_jsonl = t / "findings.jsonl"
+    if findings_jsonl.exists():
+        try:
+            with findings_jsonl.open(encoding="utf-8",
+                                     errors="replace") as fh:
+                return sum(1 for line in fh if line.strip())
+        except OSError:
+            pass
+    return 0
+
+
 def cmd_status(args):
     """Show pipeline status."""
     header("Hunt Status")
@@ -2099,17 +2143,26 @@ def cmd_status(args):
         n_subs = sum(1 for _ in subs.open(encoding="utf-8",
                                           errors="replace")) \
             if subs.exists() else 0
-        n_live = sum(1 for _ in live.open()) if live.exists() else 0
+        # BUG-4 (v2.3.4 QA): live/urls.txt had no encoding guard, so the
+        # same non-UTF8 artifact crashed the recon branch.
+        n_live = sum(1 for _ in live.open(encoding="utf-8",
+                                          errors="replace")) \
+            if live.exists() else 0
         print(f"    {GREEN}•{NC} {t.name}: {n_subs} subdomains, {n_live} live hosts")
 
-    finding_targets = sorted(FINDINGS.glob("*/")) if FINDINGS.exists() else []
+    # BUG-4 (v2.3.4 QA): glob("*/") could surface non-directory strays on
+    # odd filesystems — filter to real dirs so the printed count matches
+    # what is listed.
+    finding_targets = sorted(
+        p for p in (FINDINGS.glob("*") if FINDINGS.exists() else [])
+        if p.is_dir())
     print(f"\n  {BOLD}Findings:{NC} {len(finding_targets)} target(s)")
+    # BUG-4: every target directory is listed — a dir without summary.txt
+    # used to be silently skipped, so "2 target(s)" showed a single bullet
+    # and the missing target was invisible.
     for t in finding_targets[:5]:
-        summary = t / "summary.txt"
-        if summary.exists():
-            m = re.search(r"TOTAL FINDINGS:\s*(\d+)", summary.read_text())
-            count = m.group(1) if m else "?"
-            print(f"    {GREEN}•{NC} {t.name}: {count} findings")
+        count = _findings_count(t)
+        print(f"    {GREEN}•{NC} {t.name}: {count} findings")
 
     report_targets = sorted(REPORTS.glob("*/")) if REPORTS.exists() else []
     print(f"\n  {BOLD}Reports:{NC} {len(report_targets)} target(s)")
