@@ -47,6 +47,18 @@ def cmd_tools() -> int:
 def cmd_doctor() -> int:
     print("RhodawkAI Bounty Hunter MCP doctor")
     print(f"repo: {_REPO}")
+    # v2.3.4 QA (Issue 2): '[mcp,proxy]' combined in ONE environment resolves
+    # ONLY on Python >= 3.12 (mitmproxy 11.x pins h11<=0.14 while mcp>=2.2.0
+    # requires h11>=0.16 — pipx fails with resolution-too-deep and uv
+    # silently downgrades the package to 2.0.8). Surface it here so an
+    # operator on an older interpreter sees the remedy, not a resolver traceback.
+    if sys.version_info < (3, 12):
+        print("[!] Python < 3.12 detected: installing '[mcp,proxy]' together in "
+              "ONE environment requires Python >= 3.12 (mitmproxy 11.x pins "
+              "h11<=0.14 while mcp>=2.2.0 requires h11>=0.16 — pipx fails with "
+              "resolution-too-deep and uv silently downgrades to 2.0.8). Use "
+              "'pipx install --python python3.12 ...' or keep [mcp] and "
+              "[proxy] in separate venvs.")
     if str(_REPO) not in sys.path:
         sys.path.insert(0, str(_REPO))
     if str(_PKG_DIR) not in sys.path:

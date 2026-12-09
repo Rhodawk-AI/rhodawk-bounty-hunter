@@ -293,6 +293,13 @@ class TestExecInRunnerEnvDelivery:
                 return 0
 
         monkeypatch.setattr(enclave_mod.subprocess, "Popen", FakePopen)
+        # v2.3.4 QA (Issue 1): exec_in_runner now runs a fail-closed runner CA
+        # guard via subprocess.run BEFORE the user command — stub it healthy
+        # so this test keeps pinning the env-delivery plumbing of the exec.
+        monkeypatch.setattr(
+            enclave_mod.subprocess, "run",
+            lambda cmd, **kwargs: subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout=b"", stderr=b""))
         orch = EnclaveOrchestrator(home=tmp_path)
         rc = orch.exec_in_runner(
             "h1", ["/usr/local/bin/rhodawk-reconftw-entrypoint.sh",

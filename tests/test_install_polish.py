@@ -502,6 +502,311 @@ def test_client_flag_rejected_for_other_agents(tmp_path):
     assert "only supported with --agent mcp" in proc.stderr
 
 
+# ── QA Batch 1-8 Fix 4: --client opencode auto-merge + uninstall cleanup ──────
+
+def _opencode_env(tmp_path: Path, extra: dict | None = None) -> dict:
+    """_base_env + a deterministic PATH with NO rhodawk anywhere (so the
+    merge exercises the shipped entry / venv-CLI paths deterministically)."""
+    env = _base_env(tmp_path)
+    env["PATH"] = "/usr/bin:/bin"
+    env.pop("OPENCODE_CONFIG_DIR", None)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _seed_opencode_config(path: Path):
+    """A realistic pre-existing OpenCode config: other-user MCP entry, a
+    non-MCP key, and no rhodawk entry yet."""
+    original = {
+        "$schema": "https://opencode.ai/config.json",
+        "theme": "user-theme",
+        "mcp": {
+            "existing-user-server": {
+                "type": "local",
+                "command": ["java", "-jar", "burp-mcp.jar"],
+                "enabled": True,
+            },
+        },
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(original, indent=2) + "\n")
+    return original
+
+
+def test_mcp_client_opencode_merges_idempotently_with_backup(tmp_path):
+    env = _opencode_env(tmp_path)
+    home = tmp_path / "home"
+    cfg = home / ".config" / "opencode" / "opencode.json"
+    original = _seed_opencode_config(cfg)
+
+    first = _run_script(INSTALL,
+                        ["--agent", "mcp", "--client", "opencode"], env)
+    assert first.returncode == 0, first.stdout[-900:] + first.stderr[-300:]
+    assert "[+] backup written" in first.stdout
+
+    merged = json.loads(cfg.read_text())
+    # shipped entry merged under the OpenCode "mcp" container key
+    assert "rhodawk" in merged["mcp"]
+    entry = merged["mcp"]["rhodawk"]
+    assert entry["type"] == "local"
+    assert entry["enabled"] is True
+    assert entry["command"] == ["rhodawk", "mcp", "serve"]
+    assert entry["environment"] == {"RHODAWK_MCP_APPROVE": "0"}
+    # pre-existing user entries preserved verbatim (mcp.* sibling AND top-level)
+    assert merged["mcp"]["existing-user-server"] == \
+        original["mcp"]["existing-user-server"]
+    assert merged["theme"] == original["theme"]
+    # .bak holds the pre-change snapshot
+    assert json.loads((cfg.parent / "opencode.json.bak").read_text()) == original
+    backup_before = (cfg.parent / "opencode.json.bak").read_text()
+
+    # re-run: idempotent no-op, no new backup, file unchanged
+    second = _run_script(INSTALL,
+                         ["--agent", "mcp", "--client", "opencode"], env)
+    assert second.returncode == 0, second.stderr
+    assert "already merged (idempotent no-op)" in second.stdout
+    assert json.loads(cfg.read_text()) == merged
+    assert (cfg.parent / "opencode.json.bak").read_text() == backup_before
+
+
+def test_mcp_client_opencode_substitutes_venv_cli_in_array_form(tmp_path):
+    """rhodawk not on PATH + a venv CLI present -> command[0] is rewritten to
+    the absolute venv CLI while the ARRAY form (args), type, enabled and
+    environment stay exactly as shipped."""
+    env = _opencode_env(tmp_path)
+    home = tmp_path / "home"
+    rh = home / ".rhodawk"
+    venv_cli = rh / "venv" / "bin" / "rhodawk"
+    venv_cli.parent.mkdir(parents=True, exist_ok=True)
+    venv_cli.write_text("#!/bin/sh\nexit 0\n")
+    venv_cli.chmod(0o755)
+    cfg = home / ".config" / "opencode" / "opencode.json"
+    _seed_opencode_config(cfg)
+
+    proc = _run_script(INSTALL, ["--agent", "mcp", "--client", "opencode"], env)
+    assert proc.returncode == 0, proc.stderr
+    assert str(venv_cli) in proc.stdout  # the "merging ... with the venv CLI" line
+    entry = json.loads(cfg.read_text())["mcp"]["rhodawk"]
+    assert entry["command"] == [str(venv_cli), "mcp", "serve"]
+    assert entry["type"] == "local" and entry["enabled"] is True
+    assert entry["environment"] == {"RHODAWK_MCP_APPROVE": "0"}
+
+
+def test_mcp_client_opencode_warns_and_keeps_shipped_entry_when_unresolved(
+        tmp_path):
+    env = _opencode_env(tmp_path)
+    home = tmp_path / "home"
+    (home / ".rhodawk").mkdir(parents=True, exist_ok=True)  # no venv CLI
+    cfg = home / ".config" / "opencode" / "opencode.json"
+    _seed_opencode_config(cfg)
+
+    proc = _run_script(INSTALL, ["--agent", "mcp", "--client", "opencode"], env)
+    assert proc.returncode == 0, proc.stderr
+    assert "not on PATH and no venv CLI was found" in proc.stderr
+    # never silently broken: shipped entry kept + loud warning, merge proceeds
+    assert json.loads(cfg.read_text())["mcp"]["rhodawk"][
+        "command"] == ["rhodawk", "mcp", "serve"]
+
+
+def test_mcp_client_opencode_never_overwrites_customized_entry(tmp_path):
+    env = _opencode_env(tmp_path)
+    home = tmp_path / "home"
+    cfg = home / ".config" / "opencode" / "opencode.json"
+    _seed_opencode_config(cfg)
+    customized = {"type": "local", "enabled": False,
+                  "command": ["my-own-rhodawk", "mcp", "serve"]}
+    cfg_data = json.loads(cfg.read_text())
+    cfg_data["mcp"]["rhodawk"] = customized
+    cfg.write_text(json.dumps(cfg_data, indent=2) + "\n")
+
+    proc = _run_script(INSTALL, ["--agent", "mcp", "--client", "opencode"], env)
+    assert proc.returncode == 0, proc.stderr
+    assert "already exists with different content" in proc.stderr
+    assert json.loads(cfg.read_text())["mcp"]["rhodawk"] == customized
+
+
+def test_mcp_client_opencode_honors_opencode_config_dir(tmp_path):
+    cfg_dir = tmp_path / "ocdir"
+    env = _opencode_env(tmp_path, {"OPENCODE_CONFIG_DIR": str(cfg_dir)})
+    home = tmp_path / "home"
+    cfg = cfg_dir / "opencode.json"
+    _seed_opencode_config(cfg)
+
+    proc = _run_script(INSTALL, ["--agent", "mcp", "--client", "opencode"], env)
+    assert proc.returncode == 0, proc.stderr
+    assert "rhodawk" in json.loads(cfg.read_text())["mcp"]
+    # the default location was never touched
+    assert not (home / ".config" / "opencode").exists()
+
+
+def test_mcp_client_opencode_project_scope_targets_invoked_cwd(tmp_path):
+    """--project anchors the merge at the INVOCATION CWD (./opencode.json),
+    never the repo checkout or the global config."""
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    env = _opencode_env(tmp_path)
+    cfg = proj / "opencode.json"
+    original = _seed_opencode_config(cfg)
+
+    proc = subprocess.run(
+        [str(BASH), str(INSTALL), "--agent", "mcp", "--client", "opencode",
+         "--project"], cwd=str(proj), env=env, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=600)
+    assert proc.returncode == 0, proc.stdout[-600:] + proc.stderr[-300:]
+    merged = json.loads(cfg.read_text())
+    assert "rhodawk" in merged["mcp"]
+    assert merged["mcp"]["existing-user-server"] == \
+        original["mcp"]["existing-user-server"]
+    home = tmp_path / "home"
+    assert not (home / ".config" / "opencode" / "opencode.json").exists()
+
+
+def test_mcp_client_opencode_refuses_invalid_json_and_jsonc(tmp_path):
+    """Invalid JSON AND JSONC (comments) are refused WITHOUT editing — no
+    .bak, no rewrite, byte-identical file, rc still 0 (best-effort polish)."""
+    env = _opencode_env(tmp_path)
+    home = tmp_path / "home"
+    cfg = home / ".config" / "opencode" / "opencode.json"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+
+    jsonc = ('{\n'
+             '  // user comment — must NOT be stripped or broken\n'
+             '  "mcp": { "burp": { "type": "local" } }\n'
+             '}\n')
+    cfg.write_text(jsonc)
+    proc = _run_script(INSTALL, ["--agent", "mcp", "--client", "opencode"], env)
+    assert proc.returncode == 0, proc.stderr
+    assert "not valid JSON; refusing" in proc.stderr
+    assert cfg.read_text() == jsonc, "JSONC file must stay byte-identical"
+    assert not (cfg.parent / "opencode.json.bak").exists()
+
+    bad = "{oops not json\n"
+    cfg.write_text(bad)
+    proc = _run_script(INSTALL, ["--agent", "mcp", "--client", "opencode"], env)
+    assert proc.returncode == 0, proc.stderr
+    assert "not valid JSON; refusing" in proc.stderr
+    assert cfg.read_text() == bad
+
+
+def test_mcp_default_stays_non_invasive_for_opencode(tmp_path):
+    env = _opencode_env(tmp_path)
+    home = tmp_path / "home"
+    cfg = home / ".config" / "opencode" / "opencode.json"
+    _seed_opencode_config(cfg)
+    before = cfg.read_text()
+
+    proc = _run_script(INSTALL, ["--agent", "mcp"], env)
+    assert proc.returncode == 0, proc.stderr
+    assert cfg.read_text() == before, "default --client none must not edit"
+    assert not (cfg.parent / "opencode.json.bak").exists()
+    # the manual instructions print, including the new opt-in hint
+    assert "opencode-config.json" in proc.stdout
+    assert "--agent mcp --client opencode" in proc.stdout
+
+
+def test_uninstall_opencode_removes_mcp_rhodawk_from_both_shapes(tmp_path):
+    """uninstall.sh --agent opencode cleans BOTH config shapes: mcp["rhodawk"]
+    in opencode.json AND mcpServers["rhodawk"] in the legacy config.json —
+    preserving other user entries, dropping emptied container keys, and
+    removing the installer's .bak residue."""
+    env = _opencode_env(tmp_path)
+    home = tmp_path / "home"
+    ocroot = home / ".config" / "opencode"
+    ocroot.mkdir(parents=True)
+    opencode_cfg = ocroot / "opencode.json"
+    (ocroot / "opencode.json").write_text(json.dumps({
+        "theme": "user-theme",
+        "mcp": {
+            "rhodawk": {"type": "local", "enabled": True,
+                        "command": ["/old/venv/rhodawk", "mcp", "serve"]},
+            "user-server": {"type": "local", "command": ["java", "-jar", "b.jar"],
+                            "enabled": True},
+        },
+    }, indent=2) + "\n")
+    (ocroot / "opencode.json.bak").write_text('{"stale": "installer-residue"}\n')
+    legacy_cfg = ocroot / "config.json"
+    legacy_cfg.write_text(json.dumps({
+        "mcpServers": {
+            "rhodawk": {"command": "rhodawk", "args": ["mcp", "serve"]},
+        },
+    }, indent=2) + "\n")
+
+    proc = _run_script(UNINSTALL, ["--agent", "opencode", "--yes"], env)
+    assert proc.returncode == 0, proc.stderr
+
+    merged = json.loads(opencode_cfg.read_text())
+    assert "rhodawk" not in merged["mcp"]
+    assert merged["mcp"]["user-server"]["command"] == ["java", "-jar", "b.jar"]
+    assert merged["theme"] == "user-theme"   # non-MCP keys survive
+    legacy = json.loads(legacy_cfg.read_text())
+    assert "mcpServers" not in legacy, \
+        "an emptied mcpServers container key must be dropped (legacy shape)"
+    assert not (ocroot / "opencode.json.bak").exists(), \
+        "installer .bak residue must be cleaned after a clean removal"
+    assert "REMOVED" in proc.stdout or "rhodawk MCP entry" in proc.stdout
+
+
+def test_uninstall_mcp_agent_cleans_claude_and_opencode_shapes(tmp_path):
+    """uninstall.sh --agent mcp strips BOTH mcpServers['rhodawk'] (Claude
+    settings.json) AND mcp['rhodawk'] (OpenCode opencode.json)."""
+    env = _opencode_env(tmp_path)
+    home = tmp_path / "home"
+    claude_cfg = home / ".claude" / "settings.json"
+    claude_cfg.parent.mkdir(parents=True, exist_ok=True)
+    claude_cfg.write_text(json.dumps({
+        "hooks": {"PreToolUse": []},
+        "mcpServers": {
+            "rhodawk": {"command": "rhodawk", "args": ["mcp", "serve"]},
+            "burp": {"command": "java", "args": ["-jar", "x.jar"]},
+        },
+    }, indent=2) + "\n")
+    oc_cfg = home / ".config" / "opencode" / "opencode.json"
+    oc_cfg.parent.mkdir(parents=True, exist_ok=True)
+    oc_cfg.write_text(json.dumps({
+        "mcp": {
+            "rhodawk": {"type": "local", "enabled": True,
+                        "command": ["rhodawk", "mcp", "serve"]},
+        },
+    }, indent=2) + "\n")
+
+    proc = _run_script(UNINSTALL, ["--agent", "mcp", "--yes"], env)
+    assert proc.returncode == 0, proc.stderr
+
+    claude = json.loads(claude_cfg.read_text())
+    assert "rhodawk" not in claude["mcpServers"]
+    assert claude["mcpServers"]["burp"]["args"] == ["-jar", "x.jar"]
+    assert claude["hooks"] == {"PreToolUse": []}   # non-MCP keys untouched
+    oc = json.loads(oc_cfg.read_text())
+    assert "mcp" not in oc, "the emptied OpenCode mcp container must be dropped"
+
+
+def test_client_opencode_value_acceptance_matrix(tmp_path):
+    """--client opencode is now a VALID value: accepted with --agent mcp,
+    still rejected with every non-mcp agent, and unknown values stay
+    rejected with the updated supported list."""
+    env = _opencode_env(tmp_path)
+    home = tmp_path / "home"
+    (home / ".config" / "opencode" / "opencode.json").parent.mkdir(
+        parents=True, exist_ok=True)
+
+    ok = _run_script(INSTALL, ["--agent", "mcp", "--client", "opencode"], env)
+    assert ok.returncode == 0, ok.stderr
+    assert "rhodawk" in json.loads(
+        (home / ".config" / "opencode" / "opencode.json").read_text())["mcp"]
+
+    for agent in ("claude", "standalone", "all", "opencode"):
+        rej = _run_script(INSTALL, ["--agent", agent, "--client", "opencode"],
+                          env)
+        assert rej.returncode == 2, f"--client opencode must be mcp-only ({agent})"
+        assert "only supported with --agent mcp" in rej.stderr
+
+    unk = _run_script(INSTALL, ["--agent", "mcp", "--client", "codex"], env)
+    assert unk.returncode == 2
+    assert "Unsupported --client value" in unk.stderr
+    assert "claude, opencode" in unk.stderr
+
+
 # ── Live-sandbox P0/P1/P2 fixes: end-to-end regression tests ──────────────────
 
 sys.path.insert(0, str(REPO))

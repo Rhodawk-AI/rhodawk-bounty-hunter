@@ -45,7 +45,14 @@ mcp = ["mcp>=2.2.0"]
 # them. The proxy's pure-Python core (config/policy/dns_guard/audit/
 # enclave/chaos_egress_test) runs fine WITHOUT this extra (dnspython
 # degrades to socket.getaddrinfo; mitmproxy is lazy-imported in addon.py).
-proxy = ["mitmproxy>=10.0.0", "dnspython>=2.6.0"]
+#
+# v2.3.4 QA (Issue 2): `[mcp,proxy]` combined in ONE environment resolves
+# ONLY on Python >= 3.12 — on 3.10-3.11 mitmproxy 11.x pins h11<=0.14 while
+# mcp>=2.2.0 requires h11>=0.16 (pipx: resolution-too-deep; uv: silent
+# downgrade to 2.0.8). The env markers below make the <3.12 resolution
+# deterministic (mitmproxy <12 on old interpreters) while keeping >=3.12
+# unconstrained; global requires-python stays ">=3.10" for the core.
+proxy = ["mitmproxy>=10.0.0,<12; python_version<'3.12'", "mitmproxy>=10.0.0; python_version>='3.12'", "dnspython>=2.6.0"]
 # v2.2.1 (D2): the `ollama` Python client powers the optional `rhodawk-agent`
 # ReAct runtime. Deliberately OPTIONAL — core dependencies stay minimal
 # (requests only); only `rhodawk-agent` (and the --langgraph backend) pay

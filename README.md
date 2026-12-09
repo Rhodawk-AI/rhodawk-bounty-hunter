@@ -210,6 +210,13 @@ pipx install 'rhodawk-bounty-hunter[agent]'
 # installed"):
 pipx install --force 'rhodawk-bounty-hunter[mcp,proxy]'
 
+# ⚠️ Installing '[mcp,proxy]' together in ONE environment requires Python >= 3.12.
+# On Python 3.10–3.11 mitmproxy 11.x pins h11<=0.14 while mcp>=2.2.0 requires
+# h11>=0.16, so pipx fails with "resolution-too-deep" and uv SILENTLY
+# downgrades the package to 2.0.8 (both extras missing). On 3.11 either point
+# the install at a 3.12+ interpreter or keep [mcp] and [proxy] in separate venvs:
+pipx install --force --python python3.12 'rhodawk-bounty-hunter[mcp,proxy]'
+
 # npm — a thin wrapper that chains to the pipx/pip-installed `rhodawk`
 # binary (or falls back to `pipx run`); it does NOT bundle the tool itself.
 pipx install rhodawk-bounty-hunter      # install the real package first
@@ -260,6 +267,11 @@ docker build -f docker/enclave/Dockerfile.reconftw -t rhodawk-enclave-reconftw:l
 ./install.sh --agent mcp               # MCP client config + 'mcp' SDK install hint
 ./install.sh --agent mcp --client claude   # also safely merges rhodawk into
                                             # ~/.claude/settings.json (atomic, .bak backup)
+./install.sh --agent mcp --client opencode # also safely merges rhodawk into the
+                                            # OpenCode mcp config as mcp["rhodawk"]
+                                            # (${OPENCODE_CONFIG_DIR:-~/.config/opencode}/opencode.json,
+                                            # or ./opencode.json with --project;
+                                            # atomic, .bak backup, idempotent)
 
 # Secondary coding-agent targets (same one-line pattern, installed globally
 # by default or with --project): --agent antigravity (aliases: gemini, agy —
@@ -296,11 +308,15 @@ claude mcp add rhodawk -- rhodawk mcp serve
 ./uninstall.sh --agent standalone              # removes rhodawk + rhodawk-agent
                                                 # + the managed venv (~/.rhodawk/venv)
 ./uninstall.sh --agent standalone --purge-config   # also deletes config.json ($RHODAWK_HOME-aware)
-./uninstall.sh --agent mcp --yes               # removes the merged mcpServers["rhodawk"] entry + .bak residue
+./uninstall.sh --agent mcp --yes               # removes the merged rhodawk MCP entries
+                                                # (mcpServers["rhodawk"] AND OpenCode's
+                                                # mcp["rhodawk"]) + .bak residue
 ./uninstall.sh --agent all --yes               # every target, no confirmation prompt
 
 # Supported --agent values: claude · antigravity · opencode · pi · codex · agents · standalone · mcp · all
-# (--agent claude / opencode / all also clean the mcpServers["rhodawk"] entry; other user MCP entries are preserved)
+# (--agent claude / opencode / all also clean the rhodawk MCP entries — BOTH the Claude
+# mcpServers["rhodawk"] shape and the OpenCode mcp["rhodawk"] shape; other user MCP
+# entries are preserved, empty container keys are dropped, .bak residue is removed)
 
 ./uninstall_tools.sh [--yes]  # removes the external scanning binaries; --yes skips the confirmation prompt (non-interactive/piped runs)
 ```
@@ -318,15 +334,15 @@ preserved unless `--purge-config` is passed (which still only removes
 | npm thin wrapper | `npm install -g @rhodawkai/bounty-hunter` | wrapper chaining to the PyPI package |
 | Repo standalone install | `./install.sh --agent standalone` | PEP 668-safe venv + PATH symlinks |
 | Claude Code plugin + hook | `./install.sh --agent claude` (`--project` for repo-local) | skills, commands, agents + `PreToolUse` scope-guard hook |
-| MCP client setup | `./install.sh --agent mcp` (`--client claude` to auto-merge) | MCP client config + SDK install hint |
+| MCP client setup | `./install.sh --agent mcp` (`--client claude` or `--client opencode` to auto-merge) | MCP client config + SDK install hint |
 | Antigravity / Gemini | `./install.sh --agent antigravity` | skills, rules & agents in `~/.gemini/config` |
 | Every supported target | `./install.sh --agent all` | all plugin targets + MCP |
 | External binary arsenal | `./install_tools.sh` | subfinder, httpx, nuclei, katana, ffuf, nmap, … |
 | Full reconFTW enclave image | `docker build -f docker/enclave/Dockerfile.reconftw -t rhodawk-enclave-reconftw:latest .` | non-root (UID 10002) full reconFTW runner |
 | Managed headless browser | `./install_tools.sh --browser` | managed Chromium for SPA crawling |
-| Local AgentScope practice lab | `./install_tools.sh --agentscope-lab` | pinned `agentscope==2.0.13` SDK in an isolated venv + loopback-only service on `127.0.0.1:3028` (Python ≥3.11; Docker alternative in `lab/agentscope/`) |
+| Local AgentScope practice lab | `./install_tools.sh --agentscope-lab` | pinned `agentscope==2.0.13` SDK in an isolated venv + loopback-only service on `127.0.0.1:3028` (Python ≥3.12 — the pinned `av==19.0.2` via `aiortc` publishes no wheels for ≤3.11; `:8080` is pre-flight-refused before any venv/pip work; Docker alternative in `lab/agentscope/`) |
 | Local PEP support | `pipx install 'rhodawk-bounty-hunter[proxy]'` | mitmproxy + dnspython for `rhodawk proxy start` |
-| MCP server extra | `pipx install 'rhodawk-bounty-hunter[mcp]'` | `mcp` SDK (≥2.2.0) for `rhodawk mcp serve` — Python ≥3.11 (`httpx2` floor); `pipx install 'rhodawk-bounty-hunter[mcp,proxy]'` stays co-installable because the h11 pins no longer collide |
+| MCP server extra | `pipx install 'rhodawk-bounty-hunter[mcp]'` | `mcp` SDK (≥2.2.0) for `rhodawk mcp serve` — Python ≥3.11 (`httpx2` floor); `pipx install 'rhodawk-bounty-hunter[mcp,proxy]'` co-installs ONLY on Python ≥3.12 — on 3.10–3.11 mitmproxy 11.x pins `h11<=0.14` while `mcp>=2.2.0` requires `h11>=0.16` (pipx `resolution-too-deep` / silent uv downgrade to 2.0.8), so use `--python python3.12` or separate venvs |
 | Legacy LangGraph extra | `pipx install 'rhodawk-bounty-hunter[agent]'` | only for the legacy `--langgraph` backend (still Ollama-based) — the standard native-REST `rhodawk-agent` needs no extra since v2.3.0 |
 
 > Optional: `./install_tools.sh --rtw-deps` is only relevant to the legacy

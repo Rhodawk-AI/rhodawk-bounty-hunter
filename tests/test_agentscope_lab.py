@@ -22,6 +22,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -273,3 +274,109 @@ def test_lab_venv_and_data_are_gitignored():
         "lab runtime data must never land in git"
     assert ".venv/" in gitignore, \
         "the lab venv (lab/agentscope/.venv) must be covered by the .venv/ rule"
+
+
+# ── v2.3.4 QA (Issue 3): Python >= 3.12 floor + pre-flight :8080 ordering ────
+
+def test_start_sh_enforces_python_3_12_floor():
+    text = START_SH.read_text(encoding="utf-8")
+    # the floor check is (3, 12) — NOT the old (3, 11)
+    assert "sys.version_info >= (3, 12)" in text
+    assert "sys.version_info >= (3, 11)" not in text
+    # the refusal message names the pinned-SDK reason (av==19.0.2 via aiortc)
+    assert "av==19.0.2" in text
+    assert "aiortc" in text
+    assert "3.12" in text
+    # the interpreter preference chain is intact (python3.13 preferred first)
+    assert "command -v python3.13" in text
+    assert text.index("command -v python3.13") < \
+        text.index("command -v python3.12") < \
+        text.index("command -v python3.11")
+
+
+def test_start_sh_preflight_runs_before_venv_and_pip_work():
+    """Static ordering pin: the stdlib-only --print-bind validation sits
+    right after arg parsing, guarded for --install-only, and BEFORE both the
+    venv creation and the pinned-SDK pip install."""
+    text = START_SH.read_text(encoding="utf-8")
+    preflight = text.index('--print-bind "$@" >/dev/null || exit $?')
+    guard = text.index('if [ "$INSTALL_ONLY" = 0 ]; then')
+    floor = text.index("sys.version_info >= (3, 12)")
+    venv = text.index('-m venv "$LAB_VENV"')
+    pip = text.index("pip install --quiet")
+    assert guard < preflight < venv < pip, \
+        "the port validation must run BEFORE venv creation / SDK pip install"
+    assert floor < preflight, "the Python floor check precedes the pre-flight"
+    # the validation is skipped when --install-only is set (no server started)
+    assert text.index("INSTALL_ONLY=1") < guard
+
+
+def _prep_lab_copy(tmp_path: Path) -> Path:
+    """A disposable copy of the lab dir so start.sh never touches the repo
+    (its venv/SDK work all targets SCRIPT_DIR)."""
+    lab = tmp_path / "lab"
+    lab.mkdir()
+    shutil.copy(START_SH, lab / "start.sh")
+    shutil.copy(SERVE_LAB, lab / "serve_lab.py")
+    # a pinned-requirements file that WOULD fail to install on this host —
+    # the pre-flight must exit BEFORE any pip work even when the SDK install
+    # is doomed (the exact QA Issue 3 shape on Python 3.11)
+    (lab / "requirements-pinned.txt").write_text(
+        "av==19.0.2  # Requires-Python >=3.12 — install would fail\n",
+        encoding="utf-8")
+    return lab
+
+
+def _stub_python_path(tmp_path: Path, stub_body: str) -> str:
+    """PATH whose python3.13/3.12/3.11/3 all resolve to one stub interpreter,
+    so the floor check is deterministic regardless of the host's interpreters."""
+    stub_bin = tmp_path / "pybin"
+    stub_bin.mkdir(exist_ok=True)
+    stub = stub_bin / "python3.13"
+    stub.write_text(stub_body, encoding="utf-8")
+    stub.chmod(0o755)
+    for name in ("python3.12", "python3.11", "python3"):
+        os.symlink(str(stub), str(stub_bin / name))
+    return f"{stub_bin}:/usr/bin:/bin"
+
+
+def test_start_sh_refuses_8080_before_any_venv_or_pip_work(tmp_path):
+    """`start.sh --port 8080` exits 2 with the reserved-port message BEFORE
+    any venv creation or SDK pip install — even when the pinned SDK install
+    would fail (requirements-pinned.txt above is unresolvable on purpose)."""
+    lab = _prep_lab_copy(tmp_path)
+    stub = ("#!/bin/sh\n"
+            "if [ \"$1\" = \"--version\" ]; then echo \"Python 3.12.3\"; exit 0; fi\n"
+            "exec /usr/bin/python3 \"$@\"\n")
+    proc = subprocess.run(
+        ["bash", str(lab / "start.sh"), "--port", "8080"],
+        capture_output=True, text=True, timeout=120,
+        env={**os.environ, "PATH": _stub_python_path(tmp_path, stub)})
+    # serve_lab.py's reserved-port refusal (exit 2) surfaces untouched
+    assert proc.returncode == 2, proc.stderr[-400:]
+    assert "reserved for `rhodawk proxy start`" in proc.stderr
+    assert "Traceback" not in proc.stderr
+    # BEFORE any venv creation or SDK pip install
+    assert not (lab / ".venv").exists()
+    assert "creating isolated venv" not in proc.stdout
+    assert "installing pinned SDK" not in proc.stdout
+
+
+def test_start_sh_refuses_python_3_11_with_pinned_sdk_reason(tmp_path):
+    """On a <3.12 interpreter the floor check fires first: exit 1, a clear
+    av==19.0.2 / aiortc reason, and zero venv/pip work."""
+    lab = _prep_lab_copy(tmp_path)
+    stub = ("#!/bin/sh\n"
+            "if [ \"$1\" = \"--version\" ]; then echo \"Python 3.11.2\"; exit 0; fi\n"
+            "if [ \"$1\" = \"-c\" ]; then exit 1; fi\n"
+            "exec /usr/bin/python3 \"$@\"\n")
+    proc = subprocess.run(
+        ["bash", str(lab / "start.sh"), "--port", "8028"],
+        capture_output=True, text=True, timeout=120,
+        env={**os.environ, "PATH": _stub_python_path(tmp_path, stub)})
+    assert proc.returncode == 1, proc.stderr[-400:]
+    assert "Python 3.11.2" in proc.stderr
+    assert "av==19.0.2" in proc.stderr
+    assert "Python >= 3.12" in proc.stderr
+    assert not (lab / ".venv").exists()
+    assert "installing pinned SDK" not in proc.stdout

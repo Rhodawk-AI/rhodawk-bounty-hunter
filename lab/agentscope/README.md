@@ -26,7 +26,10 @@ Rhodawk's fail-closed scope gates.
 
 First run creates the venv and installs the pinned SDK (needs network once);
 after that the launcher is offline-safe and skips straight to launch.
-Requires Python ≥ 3.11 (AgentScope's own floor).
+Requires Python **≥ 3.12** — the pinned SDK set pulls `av==19.0.2` via
+`aiortc`, which publishes no wheels for 3.11 or older (the launcher refuses
+older interpreters, and validates `--port`/`--host`, BEFORE any venv or pip
+work).
 
 `install_tools.sh --agentscope-lab` runs the same script for you (and is
 what `uninstall_tools.sh` knows how to clean up).
