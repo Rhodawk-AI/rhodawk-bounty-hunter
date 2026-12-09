@@ -7,7 +7,7 @@ deliberate bugs the tool can detect end-to-end. Zero dependencies — pure
 stdlib `http.server`.
 
 ⚠️  DO NOT DEPLOY THIS PUBLICLY. It's a target for the tutorial only.
-    Bound to 127.0.0.1 by default. Override with DEMO_HOST=0.0.0.0 only
+    Bound to 127.0.0.1 by default. Override with APP_HOST=0.0.0.0 only
     inside a disposable VM / container.
 
 Originally planted bugs (now hardened — see security fixes PR):
@@ -21,6 +21,7 @@ Originally planted bugs (now hardened — see security fixes PR):
 
 from __future__ import annotations
 
+import errno
 import html
 import ipaddress
 import json
@@ -257,10 +258,33 @@ def _banner() -> None:
         pass
 
 
+def _find_free_port() -> int:
+    """Ask the kernel for a free TCP port on HOST (used only in the
+    EADDRINUSE hint, so the suggested command actually works)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((HOST, 0))
+        return int(s.getsockname()[1])
+
+
 def main() -> int:
     _banner()
+    # Bind BEFORE announcing: printing "Serving on ..." before the socket
+    # bind made a busy port lie to the user and then crash with a raw
+    # unhandled OSError traceback.
+    try:
+        httpd = ThreadingHTTPServer((HOST, PORT), DemoHandler)
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            print(
+                f"  [!] Port {PORT} on {HOST} is already in use — "
+                f"nothing started.\n"
+                f"      Re-run with a free port:\n"
+                f"          APP_PORT={_find_free_port()} python3 demo/app.py",
+                file=sys.stderr,
+            )
+            return 1
+        raise
     print(f"  Serving on http://{HOST}:{PORT}  (Ctrl+C to stop)\n")
-    httpd = ThreadingHTTPServer((HOST, PORT), DemoHandler)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
