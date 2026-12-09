@@ -1312,6 +1312,9 @@ if [ "${DONE_BANNER:-0}" = "1" ]; then
         echo "    rhodawk scope-compile <handle>"
         echo "    rhodawk recon <target>"
         echo "    rhodawk-agent --help"
+        echo ""
+        echo "  Optional local practice lab (git clone only):"
+        echo "    ./install_tools.sh --agentscope-lab   # AgentScope target on 127.0.0.1:3028"
     fi
     echo "════════════════════════════════════════════════════"
     echo ""

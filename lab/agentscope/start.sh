@@ -45,6 +45,18 @@ case "${1:-}" in
   -h|--help) usage; exit 0 ;;
 esac
 
+# --install-only: provision the venv + pinned SDK, then exit WITHOUT starting
+# the server (install_tools.sh --agentscope-lab uses this). It is consumed
+# here, never forwarded to serve_lab.py.
+INSTALL_ONLY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --install-only) INSTALL_ONLY=1; shift ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+
 # ── Python >= 3.11 (AgentScope's floor) ──────────────────────────────────────
 PY="$(command -v python3.13 || command -v python3.12 || command -v python3.11 || command -v python3 || true)"
 if [ -z "$PY" ]; then
@@ -95,6 +107,12 @@ if ! "$LAB_VENV/bin/python" -c "import agentscope" >/dev/null 2>&1; then
     echo "[agentscope-lab] online. Nothing outside lab/agentscope/.venv was touched." >&2
     exit 1
   fi
+fi
+
+if [ "$INSTALL_ONLY" = 1 ]; then
+  "$LAB_VENV/bin/python" -c "import agentscope, agentscope.app, sqlalchemy, aiosqlite, uvicorn, fastapi" \
+    && echo "[agentscope-lab] pinned SDK provisioned in $LAB_VENV (run ./lab/agentscope/start.sh to launch)"
+  exit 0
 fi
 
 exec "$LAB_VENV/bin/python" "$SCRIPT_DIR/serve_lab.py" "$@"

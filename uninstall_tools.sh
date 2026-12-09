@@ -235,6 +235,31 @@ if [ "$STILL_PRESENT" -gt 0 ]; then
 fi
 
 # ─────────────────────────────────────────────────────────────────────────────
+# AgentScope lab target (installed by install_tools.sh --agentscope-lab)
+# ─────────────────────────────────────────────────────────────────────────────
+LAB_DIR="$(cd "$(dirname "$0")" && pwd)/lab/agentscope"
+if [ -d "$LAB_DIR" ]; then
+    # Best-effort stop of a lab service running from THIS venv only — never
+    # pkill a bare pattern that could match another operator's processes.
+    if [ -x "$LAB_DIR/.venv/bin/python" ]; then
+        pkill -f "$LAB_DIR/.venv/bin/python.*serve_lab.py" 2>/dev/null || true
+    fi
+    if [ -d "$LAB_DIR/.venv" ]; then
+        rm -rf "$LAB_DIR/.venv"
+        echo "[+] Removed AgentScope lab venv (lab/agentscope/.venv)"
+        removed=$((removed + 1))
+    else
+        echo "[i] AgentScope lab venv not present (skipped)"
+        skipped=$((skipped + 1))
+    fi
+    if [ -d "$LAB_DIR/data" ]; then
+        rm -rf "$LAB_DIR/data"
+        echo "[+] Removed AgentScope lab runtime data (lab/agentscope/data)"
+        removed=$((removed + 1))
+    fi
+fi
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Summary
 # ─────────────────────────────────────────────────────────────────────────────
 echo ""
