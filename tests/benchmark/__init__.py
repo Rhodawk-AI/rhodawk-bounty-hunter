@@ -7,6 +7,7 @@ two ground-truth targets:
     per-run FLAG{random} canary (XBOW-style): a 'confirm' only counts when the
     exploit exfiltrates the exact planted flag, so fabricated solves are
     impossible.
-  * demo/app.py (hardened) — the precision / true-negative target: every bug is
-    fixed, so any 'confirm' here is a false positive.
+  * tests/benchmark/_hardened_fixture.py — the INTERNAL precision /
+    true-negative target (strictly inside tests/benchmark/, not a user-facing
+    demo): every bug class is fixed, so any 'confirm' here is a false positive.
 """

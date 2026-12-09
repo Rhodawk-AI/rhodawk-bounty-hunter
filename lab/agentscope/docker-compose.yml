@@ -1,0 +1,18 @@
+# AgentScope lab — Docker alternative to lab/agentscope/start.sh.
+#
+# Loopback containment: the ONLY published port maps 127.0.0.1 (host) to the
+# container — the service is unreachable from other machines on the LAN even
+# though the in-container process binds 0.0.0.0 (AGENTSCOPE_LAB_CONTAINER=1).
+#
+#   docker compose -f lab/agentscope/docker-compose.yml up -d --build
+#   curl -s http://127.0.0.1:3028/openapi.json | head -c 200
+services:
+  agentscope-lab:
+    build: .
+    image: rhodawk-agentscope-lab:2.0.13
+    container_name: rhodawk-agentscope-lab
+    ports:
+      - "127.0.0.1:3028:3028"
+    environment:
+      AGENTSCOPE_PORT: "3028"
+    restart: unless-stopped

@@ -1,35 +1,60 @@
 #!/usr/bin/env python3
-"""Launch the local demo-lab.rhodawkai.test lookalike target.
+"""Launch the local AgentScope lab target (authorized, loopback-only).
 
-For recordings:  `python3 serve.py`  is the command; nothing in the visible
-output mentions "demo". The actual implementation lives in `demo/app.py`.
+Replaces the retired root demo launcher: `python3 rhodawk/serve.py [--port N]`
+delegates to `lab/agentscope/start.sh` — the pinned AgentScope service
+(agentscope==2.0.13, official `agentscope.app.create_app` FastAPI factory)
+bound to 127.0.0.1:3028 by default. Port precedence and the loopback-only
+contract live in lab/agentscope/serve_lab.py (--port > AGENTSCOPE_PORT > 3028;
+port 8080 is refused — `rhodawk proxy start` owns it; EADDRINUSE exits 3 with
+a clean message).
 
-⚠️  Intentionally vulnerable. Run locally only.
+The lab ships only in a git clone (never in the PyPI wheel / npm package):
+this shim prints how to get it when it is absent.
 """
 
 import argparse
 import os
-import runpy
+import subprocess
 import sys
 from pathlib import Path
 
-if __name__ == "__main__":
-    # Recording-friendly default: suppress the toolkit banner so the terminal
-    # looks like a plain web server start-up. Set DEMO_LAB_QUIET=0 to opt back in.
-    os.environ.setdefault("DEMO_LAB_QUIET", "1")
-    # Live-run fix: make `python3 rhodawk/serve.py` work from any CWD without
-    # PYTHONPATH=. — demo.app imports repo-relative modules, so the repository
-    # root must be importable before runpy executes it.
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    # Step 1D: accept --port <N> and honor the PORT env var so a conflict on
-    # the default 8080 never crashes local demos. demo/app.py reads APP_PORT.
-    parser = argparse.ArgumentParser(prog="serve.py",
-                                     description="Launch the local demo target.")
+REPO = Path(__file__).resolve().parent.parent
+LAB_START = REPO / "lab" / "agentscope" / "start.sh"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="serve.py",
+        description="Launch the local AgentScope lab target "
+                    "(127.0.0.1:3028 by default — see lab/agentscope/README.md).")
     parser.add_argument("--port", type=int, default=None,
-                        help="TCP port to listen on (default: PORT env var, else demo default)")
-    args = parser.parse_args()
+                        help="TCP port (default: AGENTSCOPE_PORT env, else 3028)")
+    parser.add_argument("--host", default=None,
+                        help="bind address — loopback-only (default 127.0.0.1)")
+    args, forward = parser.parse_known_args()
+
+    if not LAB_START.is_file():
+        print("[serve] the local practice lab is not shipped in the installed "
+              "package — it lives in a git clone of the repository:", file=sys.stderr)
+        print("         git clone https://github.com/Rhodawk-AI/rhodawk-bounty-hunter.git",
+              file=sys.stderr)
+        print("         then: ./install_tools.sh --agentscope-lab && ./lab/agentscope/start.sh",
+              file=sys.stderr)
+        return 2
+
+    env = dict(os.environ)
     if args.port is not None:
-        os.environ["APP_PORT"] = str(args.port)
-    elif os.environ.get("PORT") and not os.environ.get("APP_PORT"):
-        os.environ["APP_PORT"] = os.environ["PORT"]
-    runpy.run_module("demo.app", run_name="__main__")
+        env["AGENTSCOPE_PORT"] = str(args.port)
+    elif env.get("PORT") and not env.get("AGENTSCOPE_PORT"):
+        # honor the legacy generic PORT env var the old launcher accepted
+        env["AGENTSCOPE_PORT"] = env["PORT"]
+    cmd = ["bash", str(LAB_START)]
+    if args.host is not None:
+        cmd += ["--host", args.host]
+    cmd += forward
+    return subprocess.run(cmd, env=env).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

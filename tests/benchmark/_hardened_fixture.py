@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """
-demo/app.py — INTENTIONALLY VULNERABLE web app for the rhodawkai.com tutorial.
+_hardened_fixture.py — INTERNAL benchmark fixture (tests/benchmark only).
 
-Spins up a small demo-lab.rhodawkai.test lookalike on http://127.0.0.1:8080 with 6
-deliberate bugs the tool can detect end-to-end. Zero dependencies — pure
-stdlib `http.server`.
-
-⚠️  DO NOT DEPLOY THIS PUBLICLY. It's a target for the tutorial only.
-    Bound to 127.0.0.1 by default. Override with APP_HOST=0.0.0.0 only
-    inside a disposable VM / container.
+This is the precision / true-negative target of the verifier benchmark: an
+HTTP app in which every bug class the recall target plants is FIXED, so any
+verifier "confirm" against it is a false positive. It replaces the retired
+user-facing root demo app (removed from the repo root); it is NOT a demo or
+tutorial app — do not ship it, document it, or point users at it.
 
 Originally planted bugs (now hardened — see security fixes PR):
   1. Reflected XSS         → fixed: html.escape applied to search query
@@ -17,6 +15,13 @@ Originally planted bugs (now hardened — see security fixes PR):
   4. Exposed .env          → fixed: returns 403
   5. Unauthed admin panel  → fixed: requires Authorization header
   6. Debug info leak       → fixed: gated behind APP_ENV=development
+
+Zero dependencies — pure stdlib `http.server`. Binds 127.0.0.1 by default
+(BENCH_FIXTURE_HOST / BENCH_FIXTURE_PORT override; the benchmark drivers pick
+free ports per run).
+
+⚠️  Hardened on purpose. This fixture must never gain a live bug — the
+    vulnerable recall target is tests/benchmark/vuln_target.py.
 """
 
 from __future__ import annotations
@@ -33,19 +38,8 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-HOST = os.environ.get("APP_HOST", "127.0.0.1")
-PORT = int(os.environ.get("APP_PORT", "8080"))
-
-# A fake .env on purpose — the tool's secrets scanner should flag it.
-FAKE_ENV = """\
-APP_NAME=demo-lab.rhodawkai.test
-DB_HOST=db.internal.demo-lab.rhodawkai.test
-DB_USER=admin
-DB_PASSWORD=hunter2-super-secret
-AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE
-AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
-JWT_SIGNING_KEY=please-rotate-me-prod-2025
-"""
+HOST = os.environ.get("BENCH_FIXTURE_HOST", "127.0.0.1")
+PORT = int(os.environ.get("BENCH_FIXTURE_PORT", "8095"))
 
 ROBOTS_TXT = """\
 User-agent: *
@@ -60,7 +54,7 @@ LANDING = """\
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>demo-lab.rhodawkai.test — Personal Security Lab</title>
+  <title>bench-hardened-fixture — internal verifier benchmark target</title>
   <style>
     :root { color-scheme: dark; }
     body {
@@ -90,8 +84,8 @@ LANDING = """\
   </style>
 </head>
 <body>
-  <h1>demo-lab.rhodawkai.test</h1>
-  <p class="tag">Personal Security Lab · Bug Bounty · Web/Web3 Audits</p>
+  <h1>bench-hardened-fixture</h1>
+  <p class="tag">internal verifier benchmark target · true-negative suite</p>
   <nav>
     <a href="/">Home</a>
     <a href="/about">About</a>
@@ -99,10 +93,10 @@ LANDING = """\
     <a href="/go?url=https://github.com/Rhodawk-AI/rhodawk-bounty-hunter">GitHub</a>
   </nav>
   <form action="/search" method="get">
-    <input type="text" name="q" placeholder="Search the lab..." autofocus>
+    <input type="text" name="q" placeholder="Search the fixture..." autofocus>
     <button type="submit">Search</button>
   </form>
-  <footer>© demo-lab.rhodawkai.test</footer>
+  <footer>© bench-hardened-fixture · internal</footer>
 </body>
 </html>
 """
@@ -110,7 +104,7 @@ LANDING = """\
 ABOUT = """\
 <!doctype html><html><head><title>About</title></head><body style="background:#0b0d10;color:#e6edf3;font-family:monospace;padding:2rem">
 <h2>About</h2>
-<p>I hunt bugs on HackerOne, Bugcrowd, Intigriti, and Immunefi.</p>
+<p>Internal benchmark fixture — all bug classes fixed, true-negative target.</p>
 <p><a style="color:#79c0ff" href="/">← back</a></p>
 </body></html>
 """
@@ -128,10 +122,11 @@ def _json(obj, status: int = 200) -> tuple[int, bytes, dict]:
     return status, json.dumps(obj, indent=2).encode("utf-8"), {"Content-Type": "application/json"}
 
 
-class DemoHandler(BaseHTTPRequestHandler):
-    server_version = "demo-lab/1.0"
+class HardenedFixtureHandler(BaseHTTPRequestHandler):
+    server_version = "bench-fixture/1.0"
 
-    # Quiet the default per-request access log so the recording stays clean.
+    # Keep the benchmark log capture clean (drivers send stderr to DEVNULL,
+    # but interactive runs should not spam per-request access logs either).
     def log_message(self, fmt, *args):  # noqa: A003
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
@@ -140,7 +135,7 @@ class DemoHandler(BaseHTTPRequestHandler):
         for k, v in headers.items():
             self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Powered-By", "demo-lab/1.0")
+        self.send_header("X-Powered-By", "bench-fixture/1.0")
         self.end_headers()
         self.wfile.write(body)
 
@@ -227,7 +222,7 @@ class DemoHandler(BaseHTTPRequestHandler):
             except (socket.gaierror, ValueError) as e:
                 return self._send(*_text(f"DNS resolution failed: {e}", 400))
             try:
-                req = urllib.request.Request(target, headers={"User-Agent": "demo-lab/1.0"})
+                req = urllib.request.Request(target, headers={"User-Agent": "bench-fixture/1.0"})
                 with urllib.request.urlopen(req, timeout=4) as resp:  # noqa: S310
                     body = resp.read(8192)
                     ctype = resp.headers.get("Content-Type", "text/plain")
@@ -240,24 +235,6 @@ class DemoHandler(BaseHTTPRequestHandler):
         return self._send(*_html("<h1>404</h1>", 404))
 
 
-def _banner() -> None:
-    # Skip the branded banner when DEMO_LAB_QUIET is set to any truthy value
-    # — keeps the recording terminal looking like a plain web server start-up.
-    # The local "intentionally vulnerable" notice stays in demo/README.md.
-    v = os.environ.get("DEMO_LAB_QUIET", "")
-    if v and v != "0":
-        return
-    try:
-        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        from tools.banner import print_banner
-        print_banner(
-            "demo-lab.rhodawkai.test · local",
-            target=f"http://{HOST}:{PORT}",
-        )
-    except Exception:
-        pass
-
-
 def _find_free_port() -> int:
     """Ask the kernel for a free TCP port on HOST (used only in the
     EADDRINUSE hint, so the suggested command actually works)."""
@@ -267,24 +244,25 @@ def _find_free_port() -> int:
 
 
 def main() -> int:
-    _banner()
-    # Bind BEFORE announcing: printing "Serving on ..." before the socket
+    # Bind BEFORE announcing: printing "serving on ..." before the socket
     # bind made a busy port lie to the user and then crash with a raw
-    # unhandled OSError traceback.
+    # unhandled OSError traceback. Ported from the retired demo app's BUG-3
+    # fix (same contract, fixture naming/env vars).
     try:
-        httpd = ThreadingHTTPServer((HOST, PORT), DemoHandler)
+        httpd = ThreadingHTTPServer((HOST, PORT), HardenedFixtureHandler)
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
             print(
                 f"  [!] Port {PORT} on {HOST} is already in use — "
                 f"nothing started.\n"
                 f"      Re-run with a free port:\n"
-                f"          APP_PORT={_find_free_port()} python3 demo/app.py",
+                f"          BENCH_FIXTURE_PORT={_find_free_port()} "
+                f"python3 tests/benchmark/_hardened_fixture.py",
                 file=sys.stderr,
             )
             return 1
         raise
-    print(f"  Serving on http://{HOST}:{PORT}  (Ctrl+C to stop)\n")
+    print(f"  bench-hardened-fixture serving on http://{HOST}:{PORT}  (Ctrl+C to stop)\n")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

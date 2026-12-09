@@ -144,16 +144,22 @@ rhodawk proxy pi-test --mode hermetic       # offline 14-control prompt-injectio
 > (informational) — `rhodawk doctor --strict` exits 0 on a clean, valid,
 > keyless install and exits 1 only on real warnings or failures.
 
-Optional local practice lab (requires a `git clone` checkout — it is not
-shipped in the PyPI/npm package):
+Optional local practice lab — a REAL pinned AgentScope service as your
+authorized target (requires a `git clone` checkout; it is not shipped in the
+PyPI/npm package):
 
 ```bash
-python3 demo/app.py        # intentionally-vulnerable lab on http://127.0.0.1:8080
+./install_tools.sh --agentscope-lab   # provision agentscope==2.0.13 into an isolated venv (PEP 668-safe)
+./lab/agentscope/start.sh             # or: python3 rhodawk/serve.py — service on http://127.0.0.1:3028
 ```
 
-> ⚠️ **Port note:** `demo/app.py` and `rhodawk proxy start` both default to
-> port 8080 — when testing both locally, start the proxy with
-> `--listen 127.0.0.1:18080` (and point `--proxy http://127.0.0.1:18080` at it).
+> ⚠️ **Port note:** the lab binds `127.0.0.1:3028` only and **refuses port
+> 8080** — `rhodawk proxy start` owns it. Override the lab port with
+> `--port N` / `AGENTSCOPE_PORT=N`; when testing the proxy locally, start it
+> with `--listen 127.0.0.1:18080` (and point `--proxy http://127.0.0.1:18080`
+> at it). See `lab/agentscope/README.md` for the Docker variant and the
+> scoped-recon walkthrough (`rhodawk scope-compile --domain '127.0.0.1'
+> --handle agentscope-lab` → `rhodawk recon 127.0.0.1:3028 --fast`).
 
 ---
 
@@ -318,6 +324,7 @@ preserved unless `--purge-config` is passed (which still only removes
 | External binary arsenal | `./install_tools.sh` | subfinder, httpx, nuclei, katana, ffuf, nmap, … |
 | Full reconFTW enclave image | `docker build -f docker/enclave/Dockerfile.reconftw -t rhodawk-enclave-reconftw:latest .` | non-root (UID 10002) full reconFTW runner |
 | Managed headless browser | `./install_tools.sh --browser` | managed Chromium for SPA crawling |
+| Local AgentScope practice lab | `./install_tools.sh --agentscope-lab` | pinned `agentscope==2.0.13` SDK in an isolated venv + loopback-only service on `127.0.0.1:3028` (Python ≥3.11; Docker alternative in `lab/agentscope/`) |
 | Local PEP support | `pipx install 'rhodawk-bounty-hunter[proxy]'` | mitmproxy + dnspython for `rhodawk proxy start` |
 | MCP server extra | `pipx install 'rhodawk-bounty-hunter[mcp]'` | `mcp` SDK (≥2.2.0) for `rhodawk mcp serve` — Python ≥3.11 (`httpx2` floor); `pipx install 'rhodawk-bounty-hunter[mcp,proxy]'` stays co-installable because the h11 pins no longer collide |
 | Legacy LangGraph extra | `pipx install 'rhodawk-bounty-hunter[agent]'` | only for the legacy `--langgraph` backend (still Ollama-based) — the standard native-REST `rhodawk-agent` needs no extra since v2.3.0 |
@@ -1052,7 +1059,7 @@ hooks/hooks.json          PreToolUse deterministic scope hook
 docker/enclave/           Dockerfiles (proxy, runner, reconftw) + docker-compose.yml
 scripts/                  verify_zero_leakage.sh, verify_prompt_injection_immunity.sh
                           (v2.3.1), full_hunt.sh, dork_runner.py
-demo/                     intentionally-vulnerable local practice lab (demo/app.py)
+lab/agentscope/           local authorized AgentScope lab target (127.0.0.1:3028, git-clone only)
 tests/                    pytest regression suite
 docs/                     deep-dive documentation
 web3/                     smart contract audit guide

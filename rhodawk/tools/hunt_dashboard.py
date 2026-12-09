@@ -13,7 +13,7 @@ the memory flywheel in `hunt-memory/*.jsonl`. Nothing shows it all at once, so
 stale high-priority leads rot (Critical Rule 6) and the memory flywheel stays
 invisible (see TODO-6). This turns that scattered state into one live view.
 
-Two modes, both pure-stdlib (zero dependencies — same tech as demo/app.py):
+Two modes, both pure-stdlib (zero dependencies — stdlib http.server only):
 
   hunt_dashboard.py serve  [--host 127.0.0.1] [--port 8777] [--root DIR]
       Live local server. Re-reads state on every load, auto-refreshes.

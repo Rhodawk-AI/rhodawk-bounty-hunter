@@ -4,12 +4,16 @@
 # Installs all required tools via Homebrew (macOS) or apt-get/go/uv/pipx
 # (Linux — Homebrew is never auto-downloaded there; Layer 1B Issue #6)
 # Usage: ./install_tools.sh [--with-cicd-scanner] [--with-credential-attack]
-#                           [--rtw-deps] [--browser] [-h|--help]
+#                           [--rtw-deps] [--browser] [--agentscope-lab]
+#                           [-h|--help]
 #   --rtw-deps: install ONLY the reconFTW gap-fill backing binaries (pinned
 #               go-install, per capability). Never runs reconFTW's own
 #               installer (~70 unrelated binaries) and never brew-floats.
 #   --browser:  install ONE managed Chromium under ~/.rhodawk/browser/ and
 #               record its path in capabilities.json.
+#   --agentscope-lab: provision the local authorized AgentScope lab target
+#               (pinned SDK into an isolated venv under lab/agentscope/ —
+#               PEP 668-safe; launch later with ./lab/agentscope/start.sh).
 #   -h|--help:  print usage and exit 0 BEFORE any banner or package manager.
 # =============================================================================
 
@@ -19,6 +23,7 @@ INSTALL_CICD_SCANNER=false
 INSTALL_CREDENTIAL_ATTACK=false
 INSTALL_RTW_DEPS=false
 INSTALL_BROWSER=false
+INSTALL_AGENTSCOPE_LAB=false
 usage() {
     cat <<'EOF'
 RhodawkAI Bounty Hunter Tool Installer
@@ -33,6 +38,12 @@ Flags:
   --browser                  Install ONE managed Chromium under
                              ~/.rhodawk/browser/ and record it in
                              capabilities.json ("chromium_path").
+  --agentscope-lab           Provision the local authorized AgentScope lab
+                             target: pinned agentscope==2.0.13 SDK into an
+                             ISOLATED venv (lab/agentscope/.venv, PEP 668-safe —
+                             never the system Python). Service binds 127.0.0.1:3028
+                             only; launch with ./lab/agentscope/start.sh (Docker:
+                             docker compose -f lab/agentscope/docker-compose.yml up -d).
   --with-cicd-scanner        Also install the cicd_scanner wrapper
                              (sisakulint-based GitHub Actions SAST).
   --with-credential-attack   Also install credential-attack tools
@@ -52,6 +63,7 @@ for arg in "$@"; do
         --with-credential-attack) INSTALL_CREDENTIAL_ATTACK=true ;;
         --rtw-deps) INSTALL_RTW_DEPS=true ;;
         --browser) INSTALL_BROWSER=true ;;
+        --agentscope-lab) INSTALL_AGENTSCOPE_LAB=true ;;
         # Layer 1B Issue #6: --help was silently ignored and the script went
         # straight into a root Linuxbrew download on Ubuntu 24.04. Handle
         # help/unknown flags HERE, before the banner and every installer.
@@ -1055,6 +1067,27 @@ for tool in "${ALL_TOOLS[@]}"; do
 
 echo ""
 echo "============================================="
+echo "  AgentScope lab target (--agentscope-lab)"
+echo "============================================="
+# Provision ONLY (isolated venv + pinned SDK) — launching the service stays an
+# explicit operator action: ./lab/agentscope/start.sh (binds 127.0.0.1:3028,
+# loopback-only; port 8080 refused — rhodawk proxy start owns it).
+AGENTSCOPE_LAB_OK=0
+if [ "$INSTALL_AGENTSCOPE_LAB" = true ]; then
+    SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+    if [ ! -f "$SCRIPT_DIR/lab/agentscope/start.sh" ]; then
+        log_err "--agentscope-lab requested, but lab/agentscope/start.sh is missing (a git clone checkout is required — the PyPI wheel/npm package does not ship the lab)."
+    elif bash "$SCRIPT_DIR/lab/agentscope/start.sh" --install-only; then
+        AGENTSCOPE_LAB_OK=1
+        log_ok "agentscope-lab: pinned agentscope SDK provisioned in lab/agentscope/.venv"
+        log_ok "agentscope-lab: launch with ./lab/agentscope/start.sh → http://127.0.0.1:3028 (loopback-only)"
+    else
+        log_err "agentscope-lab: provisioning FAILED (see errors above — a first run without network is expected to fail; re-run once online)."
+    fi
+fi
+
+echo ""
+echo "============================================="
 echo "  Installed: $INSTALLED / ${#ALL_TOOLS[@]}"
 # B1-04: `set -e` + a trailing `[ ... ] && echo` made a Missing: 0 run end
 # with status 1 (the failed test WAS the last command) — use a real if.
@@ -1084,6 +1117,10 @@ if [ "$INSTALL_CREDENTIAL_ATTACK" = true ]; then
         fi
     done
 fi
+if [ "$INSTALL_AGENTSCOPE_LAB" = true ] && [ "$AGENTSCOPE_LAB_OK" -ne 1 ]; then
+    REQUEST_FAILED=1
+    log_err "--agentscope-lab requested, but the lab SDK did not provision (see errors above)."
+fi
 if [ "$REQUEST_FAILED" -eq 1 ]; then
     echo ""
     log_err "One or more explicitly requested tool groups failed to install — exit 1."
@@ -1097,7 +1134,8 @@ fi
 # success in a piped log. Fail closed on it; partial gaps stay non-fatal
 # (warnings only).
 if [ "$INSTALLED" -eq 0 ] && [ "$INSTALL_CICD_SCANNER" != true ] \
-   && [ "$INSTALL_CREDENTIAL_ATTACK" != true ]; then
+   && [ "$INSTALL_CREDENTIAL_ATTACK" != true ] \
+   && [ "$INSTALL_AGENTSCOPE_LAB" != true ]; then
     echo ""
     log_err "0 / ${#ALL_TOOLS[@]} default core tools installed — the install FAILED (see errors above)."
     log_err "Fix the failing installs (package manager / go / network), then re-run ./install_tools.sh."

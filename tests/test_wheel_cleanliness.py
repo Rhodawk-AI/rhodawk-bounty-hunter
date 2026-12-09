@@ -38,6 +38,25 @@ class TestPackagingConfig:
             assert f"prune rhodawk/{d}" in text, \
                 f"MANIFEST.in must prune rhodawk/{d} (release audit R-01)"
 
+    def test_manifest_prunes_retired_demo_and_git_clone_only_lab(self):
+        """demo/ was retired (replaced by lab/agentscope/) and the AgentScope
+        lab is a git-clone-only artifact (isolated venv + pinned SDK + docker
+        files) — neither directory may ever reach the sdist/wheel. packages.find
+        already limits the wheel to rhodawk*; these prunes keep the sdist honest."""
+        text = (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8")
+        assert "prune demo" in text, \
+            "MANIFEST.in must prune the retired demo/ directory"
+        assert "prune lab" in text, \
+            "MANIFEST.in must prune lab/ (the AgentScope lab is not shipped)"
+
+    def test_lab_and_demo_are_not_distribution_packages(self):
+        text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        section = text.split("[tool.setuptools.packages.find]", 1)[-1]
+        section = section.split("\n[", 1)[0]
+        assert 'include = ["rhodawk*"]' in section, \
+            "packages.find must keep limiting the wheel to rhodawk* — lab/ and " \
+            "demo/ (retired) must never become distribution packages"
+
     def test_package_data_is_explicit_not_wildcard(self):
         text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         section = text.split("[tool.setuptools.package-data]", 1)[-1]

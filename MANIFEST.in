@@ -15,6 +15,12 @@ prune findings
 prune reports
 prune targets
 prune hunt-memory
+# demo/ was retired (replaced by the git-clone-only AgentScope lab target,
+# lab/agentscope/) and neither directory may ever reach the sdist/wheel:
+# packages.find already limits the wheel to rhodawk*, these prunes keep the
+# sdist honest too. tests/test_wheel_cleanliness.py is the hard gate.
+prune demo
+prune lab
 global-exclude __pycache__/*
 global-exclude *.pyc
 include README.md LICENSE NOTICE CHANGELOG.md requirements.txt

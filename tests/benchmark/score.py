@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Benchmark scorer — precision / recall / FP-rate for the verifier gate.
 
-Boots the vulnerable target (recall) and the hardened demo (precision), runs
-every case through the real `verify_finding_programmatic` gate, and scores:
+Boots the vulnerable target (recall) and the internal hardened fixture
+(`tests/benchmark/_hardened_fixture.py`, precision), runs every case through
+the real `verify_finding_programmatic` gate, and scores:
 
   TP  expected-confirm  AND confirmed      FN  expected-confirm  AND not
   FP  expected-reject   AND confirmed      TN  expected-reject   AND not
@@ -26,8 +27,9 @@ import sys
 import time
 
 _REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-if _REPO not in sys.path:
-    sys.path.insert(0, _REPO)
+for _p in (_REPO, os.path.join(_REPO, "rhodawk")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from tools.validate_core import verify_finding_programmatic  # noqa: E402
 from tests.benchmark import cases as bench_cases  # noqa: E402
@@ -47,7 +49,8 @@ def _wait_port(host: str, port: int, timeout: float = 8.0) -> bool:
 def _confirmed(finding: dict) -> tuple[bool, dict]:
     """Run the real gate; 'confirmed' == report-ready (validated_finding).
 
-    The benchmark lab runs on 127.0.0.1 (vuln_target.py / serve.py), so the
+    The benchmark lab runs on 127.0.0.1 (vuln_target.py / _hardened_fixture.py),
+    so the
     explicit loopback testing seam is required — the same fail-closed hop-0
     gate production runs use would otherwise block every probe."""
     res = verify_finding_programmatic(finding, log_research=False,
@@ -62,19 +65,18 @@ def _confirmed(finding: dict) -> tuple[bool, dict]:
 def run_benchmark(host: str = "127.0.0.1",
                   vuln_port: int = 8097, demo_port: int = 8096) -> dict:
     flag = f"FLAG{{{secrets.token_hex(8)}}}"
-    env = dict(os.environ, DEMO_LAB_QUIET="1")
-    # serve.py now lives under rhodawk/, but the `demo` package it launches
-    # stays at the repo root — put the root on PYTHONPATH so `demo.app` resolves.
-    env["PYTHONPATH"] = _REPO + os.pathsep + env.get("PYTHONPATH", "")
+    env = dict(os.environ)
 
     vuln = subprocess.Popen(
         [sys.executable, os.path.join(_REPO, "tests", "benchmark", "vuln_target.py")],
         env={**env, "BENCH_HOST": host, "BENCH_PORT": str(vuln_port), "BENCH_FLAG": flag},
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+    # Precision target: the internal hardened fixture (self-contained stdlib
+    # script — no repo-root import needed, so no PYTHONPATH seeding).
     demo = subprocess.Popen(
-        [sys.executable, os.path.join(_REPO, "rhodawk", "serve.py")],
-        env={**env, "APP_HOST": host, "APP_PORT": str(demo_port)},
+        [sys.executable, os.path.join(_REPO, "tests", "benchmark", "_hardened_fixture.py")],
+        env={**env, "BENCH_FIXTURE_HOST": host, "BENCH_FIXTURE_PORT": str(demo_port)},
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     results = {"recall": [], "precision": []}
