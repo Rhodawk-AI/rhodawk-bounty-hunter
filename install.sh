@@ -27,7 +27,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # project the operator is IN ($INVOKED_CWD/.claude, .opencode, ...), never
 # to the repo checkout; when invoked from inside the repo, $INVOKED_CWD
 # already equals $SCRIPT_DIR, which is the documented fallback.
-INVOKED_CWD="$PWD"
+# v2.3.4 QA (Issue 4, Python 3.11 verification): use the `pwd` builtin rather
+# than the inherited $PWD env var — a stale/exported PWD (e.g. a parent shell
+# that `export PWD`'d an old dir, or `env -i` runs) used to anchor --project
+# installs to the wrong directory. `$(pwd)` always reflects the process's
+# actual working directory.
+INVOKED_CWD="$(pwd)"
 cd "$SCRIPT_DIR"
 
 # ── v2.0.0 data-directory migration: pre-2.0 home -> ~/.rhodawk ──────────
@@ -123,11 +128,16 @@ Options:
                                   piped / pseudo-TTY runs never block)
   --no-burp                       Skip Claude Code Burp MCP setup prompt
   --yes-burp                      Print Claude Code Burp MCP setup instructions
-  --client claude                 With --agent mcp: safely merge the shipped
-                                  mcpServers["rhodawk"] entry into
-                                  ~/.claude/settings.json (atomic write,
-                                  .bak backup, idempotent). Default: none
-                                  (manual merge instructions only).
+  --client claude|opencode        With --agent mcp: safely merge the shipped
+                                  MCP client entry into the client's config
+                                  (atomic write, .bak backup, idempotent):
+                                    claude    -> mcpServers["rhodawk"] into
+                                                 ~/.claude/settings.json
+                                    opencode  -> mcp["rhodawk"] into
+                                                 ${OPENCODE_CONFIG_DIR:-~/.config/opencode}/opencode.json
+                                                 (or $INVOKED_CWD/opencode.json
+                                                 with --project)
+                                  Default: none (manual merge instructions only).
   --no-rtw                        Skip the reconFTW pinned fetch entirely
                                   (offline / air-gapped installs). Also
                                   honored via RHODAWK_SKIP_RTW=1. Gap-fill
@@ -199,14 +209,14 @@ done
 # ── --client validation: fail fast, before any filesystem action ──────────────
 case "$CLIENT_MERGE" in
     none|"") ;;
-    claude)
+    claude|opencode)
         if [ "$AGENT" != "mcp" ]; then
-            echo "--client claude is only supported with --agent mcp (got --agent $AGENT)." >&2
+            echo "--client $CLIENT_MERGE is only supported with --agent mcp (got --agent $AGENT)." >&2
             exit 2
         fi
         ;;
     *)
-        echo "Unsupported --client value: $CLIENT_MERGE (supported: claude)" >&2
+        echo "Unsupported --client value: $CLIENT_MERGE (supported: claude, opencode)" >&2
         exit 2
         ;;
 esac
@@ -878,11 +888,27 @@ install_mcp() {
     echo ""
     echo "Claude Code — merge $MCP_SRC/rhodawk-mcp/claude-config.json into ~/.claude/settings.json mcpServers"
     echo "              (or let the installer do it safely: ./install.sh --agent mcp --client claude)"
-    echo "OpenCode   — merge $MCP_SRC/rhodawk-mcp/opencode-config.json into opencode mcp config"
+    echo "OpenCode   — merge $MCP_SRC/rhodawk-mcp/opencode-config.json into the opencode mcp config"
+    echo "              (or let the installer do it safely: ./install.sh --agent mcp --client opencode)"
     echo ""
     echo "Active tools require scope_domains + approve=true (or RHODAWK_MCP_APPROVE=1)."
     echo "Existing Burp / Caido / HackerOne integrations are unchanged."
     echo ""
+    # v2.3.4 QA (Issue 2): '[mcp,proxy]' combined in ONE environment resolves
+    # ONLY on Python >= 3.12 (mitmproxy 11.x pins h11<=0.14 while mcp>=2.2.0
+    # requires h11>=0.16 — pipx fails with resolution-too-deep and uv
+    # silently downgrades the package to 2.0.8). Warn early so the operator
+    # gets the remedy instead of a resolver traceback later.
+    if command -v python3 >/dev/null 2>&1 \
+       && ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
+        echo "[!] Python < 3.12 detected: installing '[mcp,proxy]' together in ONE"
+        echo "    environment requires Python >= 3.12 (mitmproxy 11.x pins h11<=0.14"
+        echo "    while mcp>=2.2.0 requires h11>=0.16 — pipx fails with"
+        echo "    resolution-too-deep and uv silently downgrades to 2.0.8). Use"
+        echo "    'pipx install --python python3.12 ...' or keep [mcp] and [proxy]"
+        echo "    in separate venvs on this interpreter."
+        echo ""
+    fi
     # Layer 1B Issue #4: the old bare `pip3 install 'mcp>=2.2.0'` failed on
     # every PEP 668 system (Ubuntu 24.04: externally-managed-environment) even
     # when ~/.rhodawk/venv already had mcp. Reuse the SAME PEP 668-safe
@@ -913,23 +939,28 @@ install_mcp() {
         echo "    \"$MCP_HOME_HINT/venv/bin/pip\" install -e \"$SCRIPT_DIR\""
     fi
     # Layer 1 polish (audit item 6): opt-in safe merge of the shipped MCP
-    # client entry into ~/.claude/settings.json. Default (--client none)
-    # stays fully non-invasive: instructions only.
+    # client entry into the selected client's config (--client claude ->
+    # ~/.claude/settings.json mcpServers; --client opencode -> the opencode
+    # mcp config). Default (--client none) stays fully non-invasive:
+    # instructions only.
     # Live-sandbox P1 fix: the shipped entry uses the bare "rhodawk" command.
     # On a fresh MCP-only box rhodawk is not on PATH yet, so Claude Code
     # would get a broken server. Resolve it: prefer the venv CLI (absolute
     # path), otherwise tell the user exactly how to fix PATH.
-    if [ "$CLIENT_MERGE" = "claude" ]; then
+    # v2.3.4 QA (Issue 4): the same opt-in now covers OpenCode (--client
+    # opencode) with the identical safety guarantees; --agent all stays
+    # non-invasive (CLIENT_MERGE=none).
+    if [ "$CLIENT_MERGE" != "none" ] && [ -n "$CLIENT_MERGE" ]; then
         local merge_cli=""
         if command -v rhodawk >/dev/null 2>&1; then
             merge_cli=""   # resolvable as-is — keep the shipped entry
         elif [ -n "${venv_dir:-}" ] && [ -x "${venv_dir}/bin/rhodawk" ]; then
             merge_cli="${venv_dir}/bin/rhodawk"
-            echo "[*] rhodawk not on PATH — merging mcpServers with the venv CLI: $merge_cli"
+            echo "[*] rhodawk not on PATH — merging the $CLIENT_MERGE config with the venv CLI: $merge_cli"
         else
             merge_cli="__UNRESOLVED__"
         fi
-        merge_mcp_client_config claude "$merge_cli"
+        merge_mcp_client_config "$CLIENT_MERGE" "$merge_cli"
     fi
     # NOTE: deliberately no "Done." here (Layer 1B Issue #4) — the reconFTW
     # capability-delegation setup and credential bootstrap run AFTER the agent
@@ -938,21 +969,40 @@ install_mcp() {
 }
 
 # ── Opt-in MCP client config merge (Layer 1 polish, audit item 6) ─────────────
-# Merges every mcpServers entry from the shipped claude-config.json into
-# ~/.claude/settings.json: atomic write (tmp + os.replace), .bak backup of the
-# pre-change file, pre-existing keys/hooks preserved verbatim, idempotent on
-# re-run, and an existing entry with DIFFERENT content is never overwritten
-# (warned and skipped instead).
+# v2.3.4 QA (Issue 4): parameterized by client —
+#   claude    : merges every mcpServers entry from the shipped
+#               claude-config.json into ~/.claude/settings.json (behavior
+#               100% unchanged from the pre-2.3.4 single-client version).
+#   opencode  : merges every mcp entry from the shipped opencode-config.json
+#               into ${OPENCODE_CONFIG_DIR:-$HOME/.config/opencode}/opencode.json
+#               (or $INVOKED_CWD/opencode.json when --project is passed).
+# Both share the identical safety guarantees: atomic write (tmp +
+# os.replace), .bak backup of the pre-change file, pre-existing keys/hooks
+# preserved verbatim, idempotent on re-run, invalid JSON/JSONC refused
+# without editing, and an existing entry with DIFFERENT content is never
+# overwritten (warned and skipped instead).
 merge_mcp_client_config() {
-    local root="$HOME/.claude"
-    local settings="$root/settings.json"
-    local src="$MCP_SRC/rhodawk-mcp/claude-config.json"
+    local client="${1:-claude}"
     # Optional 2nd arg: absolute rhodawk CLI to substitute for the bare
     # "rhodawk" command when it is not on PATH ("" = leave as shipped,
     # "__UNRESOLVED__" = nothing to substitute — warn instead).
     local mcp_cli="${2:-}"
+    local settings src container_key
+    if [ "$client" = "opencode" ]; then
+        if [ "$SCOPE" = "project" ]; then
+            settings="$INVOKED_CWD/opencode.json"
+        else
+            settings="${OPENCODE_CONFIG_DIR:-$HOME/.config/opencode}/opencode.json"
+        fi
+        src="$MCP_SRC/rhodawk-mcp/opencode-config.json"
+        container_key="mcp"
+    else
+        settings="$HOME/.claude/settings.json"
+        src="$MCP_SRC/rhodawk-mcp/claude-config.json"
+        container_key="mcpServers"
+    fi
     [ -f "$src" ] || { echo "[!] $src missing — cannot merge MCP client config"; return 0; }
-    python3 - "$settings" "$src" "$mcp_cli" <<'PY' \
+    python3 - "$settings" "$src" "$mcp_cli" "$container_key" "$client" <<'PY' \
         || echo "[!] could not merge MCP client config into $settings (left unchanged)"
 import json
 import os
@@ -960,11 +1010,13 @@ import sys
 
 settings_path, src_path = sys.argv[1], sys.argv[2]
 mcp_cli = sys.argv[3] if len(sys.argv) > 3 else ""
+container_key = sys.argv[4] if len(sys.argv) > 4 else "mcpServers"
+client = sys.argv[5] if len(sys.argv) > 5 else "claude"
 with open(src_path, encoding="utf-8") as fh:
     incoming = json.load(fh)
-inc_servers = incoming.get("mcpServers", {}) if isinstance(incoming, dict) else {}
+inc_servers = incoming.get(container_key, {}) if isinstance(incoming, dict) else {}
 if not isinstance(inc_servers, dict) or not inc_servers:
-    print("[!] no mcpServers entries in the shipped client config — nothing to merge")
+    print(f"[!] no {container_key} entries in the shipped client config — nothing to merge")
     sys.exit(1)
 
 settings = {}
@@ -981,9 +1033,9 @@ if not isinstance(settings, dict):
     sys.exit(1)
 
 snapshot = json.loads(json.dumps(settings))  # pre-change copy for the .bak
-servers = settings.setdefault("mcpServers", {})
+servers = settings.setdefault(container_key, {})
 if not isinstance(servers, dict):
-    print("[!] mcpServers is not an object; refusing to edit", file=sys.stderr)
+    print(f"[!] {container_key} is not an object; refusing to edit", file=sys.stderr)
     sys.exit(1)
 
 changed, skipped = [], []
@@ -992,14 +1044,24 @@ for key, entry in inc_servers.items():
     # Live-sandbox P1 fix: a bare "rhodawk" command is only launchable when
     # rhodawk is on PATH. Substitute the absolute venv CLI when available;
     # otherwise warn loudly so the merged config is never silently broken.
-    if entry.get("command") == "rhodawk" and mcp_cli == "__UNRESOLVED__":
+    # claude carries it as a string; opencode as command[0] of the ARRAY
+    # (args stay in the array, `type`/`enabled`/`environment` untouched).
+    unresolved = mcp_cli == "__UNRESOLVED__" and (
+        entry.get("command") == "rhodawk"
+        or (isinstance(entry.get("command"), list)
+            and entry["command"] and entry["command"][0] == "rhodawk"))
+    if unresolved:
         print("[!] 'rhodawk' is not on PATH and no venv CLI was found — the "
-              "merged mcpServers entry would not launch. fix: run "
+              f"merged {container_key} entry would not launch. fix: run "
               "./install.sh --agent standalone (links rhodawk onto PATH) and "
-              "re-run ./install.sh --agent mcp --client claude, or add the "
+              f"re-run ./install.sh --agent mcp --client {client}, or add the "
               "venv bin dir to PATH.", file=sys.stderr)
-    elif entry.get("command") == "rhodawk" and mcp_cli:
-        entry["command"] = mcp_cli
+    elif mcp_cli:
+        cmd = entry.get("command")
+        if cmd == "rhodawk":
+            entry["command"] = mcp_cli                 # claude: string form
+        elif isinstance(cmd, list) and cmd and cmd[0] == "rhodawk":
+            entry["command"] = [mcp_cli] + list(cmd[1:])   # opencode: array form
     if key in servers:
         if servers[key] == entry:
             continue  # already merged, identical — idempotent no-op
@@ -1010,7 +1072,7 @@ for key, entry in inc_servers.items():
 
 if skipped:
     for key in skipped:
-        print(f"[!] mcpServers['{key}'] already exists with different content — left untouched", file=sys.stderr)
+        print(f"[!] {container_key}['{key}'] already exists with different content — left untouched", file=sys.stderr)
 if not changed:
     print("[+] MCP client config already merged (idempotent no-op)")
     sys.exit(0)
@@ -1027,7 +1089,7 @@ with open(tmp, "w", encoding="utf-8") as fh:
     json.dump(settings, fh, indent=2)
     fh.write("\n")
 os.replace(tmp, settings_path)
-print("[+] merged mcpServers into", settings_path, ":", ", ".join(changed))
+print(f"[+] merged {container_key} into", settings_path, ":", ", ".join(changed))
 PY
 }
 

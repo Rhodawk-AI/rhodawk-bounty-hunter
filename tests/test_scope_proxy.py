@@ -28,6 +28,7 @@ import concurrent.futures
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1112,6 +1113,29 @@ class TestEnclaveUidMapping:
         finally:
             (base / "ca-priv").chmod(0o700)
 
+    def test_prepare_ownership_nonroot_unwritable_ca_pub_fails_closed(
+            self, tmp_path):
+        """v2.3.4 QA (Issue 1): ca-pub is a bind-mount SOURCE — a stale
+        root-owned / unwritable ca-pub/ silently broke the PEP's public-CA
+        export (entrypoint cp failed → curl rc=77 in the runner), so the
+        non-root writability check must cover it too, with the same
+        `sudo chown` remediation as the other session dirs."""
+        if os.getuid() == 0:
+            pytest.skip("root cannot simulate an unwritable dir")
+        from proxy.enclave import EnclaveOrchestrator
+        orch = EnclaveOrchestrator(home=tmp_path)
+        base = orch._prepare_dirs("acme")
+        (base / "ca-pub").chmod(0o500)   # stale state: not writable
+        try:
+            with pytest.raises(EnclaveError) as exc:
+                orch._prepare_ownership(base, "1:1", "1:1")
+            assert "ca-pub" in str(exc.value)
+            assert "not writable" in str(exc.value)
+            assert "sudo chown" in str(exc.value), \
+                "the remediation hint must name the exact sudo chown command"
+        finally:
+            (base / "ca-pub").chmod(0o755)
+
     def test_prepare_ownership_nonroot_user_owned_dirs_pass(self, tmp_path):
         if os.getuid() == 0:
             pytest.skip("non-root scenario")
@@ -1289,7 +1313,11 @@ class TestZeroHardcoding:
 class TestWheelIncludesProxy:
     def test_pyproject_declares_proxy_extra(self):
         text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        assert 'proxy = ["mitmproxy>=10.0.0", "dnspython>=2.6.0"]' in text
+        # v2.3.4 QA (Issue 2): the proxy extra carries python_version markers
+        # so `[mcp,proxy]` resolves deterministically on every interpreter.
+        assert ("proxy = [\"mitmproxy>=10.0.0,<12; python_version<'3.12'\", "
+                "\"mitmproxy>=10.0.0; python_version>='3.12'\", "
+                "\"dnspython>=2.6.0\"]") in text
 
     def test_setuptools_packages_find_covers_rhodawk_proxy(self):
         text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
@@ -1365,6 +1393,178 @@ class TestDynamicAddonResolution:
         # of ca-priv/ into the shared ca-pub/ directory.
         assert not re.search(r"cp\s+[^\n]*mitmproxy-ca\.pem", text), \
             "the private CA key must never leave ca-priv/"
+
+
+class TestPublicCaExportSelfHealing:
+    """v2.3.4 QA (Batch 1-8, Issue 1 — curl rc=77): the entrypoint's
+    public-CA export loop must SELF-HEAL. The old loop had an unconditional
+    `break` after the first sight of the source file, so a failed `cp` (or a
+    half-written cert still being serialized by mitmdump) silently ended the
+    export and the runner mounted a missing/stale ca-pub dir forever. The
+    fixed loop retries until BOTH copies verify as PEM (source + copied
+    .tmp), then chmod 0644 + atomic mv — and never exports non-PEM content
+    or the private key."""
+
+    CP_STUB = """\
+#!/bin/sh
+calls_file="${CP_STUB_CALLS:?CP_STUB_CALLS unset}"
+n=$(cat "$calls_file" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$calls_file"
+if [ "$n" -le "${CP_STUB_FAIL_FIRST:-0}" ]; then
+  exit 1
+fi
+exec /bin/cp "$@"
+"""
+
+    SLEEP_STUB = """\
+#!/bin/sh
+calls_file="${SLEEP_STUB_CALLS:?SLEEP_STUB_CALLS unset}"
+n=$(cat "$calls_file" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$calls_file"
+if [ "${SLEEP_STUB_FLIP_AT:-0}" -gt 0 ] \\
+   && [ "$n" -ge "${SLEEP_STUB_FLIP_AT}" ] \\
+   && [ ! -e "${SLEEP_STUB_FLIP_MARK:?}" ]; then
+  printf '%s\\n' '-----BEGIN CERTIFICATE-----' > "${CA_DIR:?}/mitmproxy-ca-cert.pem"
+  printf '%s\\n' 'fixture-body' >> "${CA_DIR:?}/mitmproxy-ca-cert.pem"
+  printf '%s\\n' '-----END CERTIFICATE-----' >> "${CA_DIR:?}/mitmproxy-ca-cert.pem"
+  : > "${SLEEP_STUB_FLIP_MARK:?}"
+fi
+exit 0
+"""
+
+    VALID_PEM = (b"-----BEGIN CERTIFICATE-----\n"
+                 b"MIIBtestfixturebody\n"
+                 b"-----END CERTIFICATE-----\n")
+
+    @staticmethod
+    def _extract_loop() -> str:
+        """The export loop exactly as the entrypoint ships it (the `(...)
+        &` subshell wrapper is stripped — we run the body synchronously)."""
+        text = ENTRYPOINT_PROXY.read_text(encoding="utf-8")
+        start = text.index("    i=0")
+        end = text.index("    done", start) + len("    done")
+        return text[start:end]
+
+    def _run_loop(self, tmp_path: Path, env_extra: dict):
+        stub_dir = tmp_path / "stub-bin"
+        stub_dir.mkdir(exist_ok=True)
+        for name, body in (("cp", self.CP_STUB), ("sleep", self.SLEEP_STUB)):
+            stub = stub_dir / name
+            stub.write_text(body, encoding="utf-8")
+            stub.chmod(0o755)
+        ca_dir = tmp_path / "ca"
+        ca_pub = tmp_path / "ca-pub"
+        ca_dir.mkdir(exist_ok=True)
+        ca_pub.mkdir(exist_ok=True)
+        script = (f"CA_DIR={shlex.quote(str(ca_dir))}\n"
+                  f"CA_PUB_DIR={shlex.quote(str(ca_pub))}\n"
+                  + self._extract_loop() + "\n")
+        env = dict(os.environ)
+        env["PATH"] = f"{stub_dir}:{os.environ.get('PATH', '')}"
+        env["CP_STUB_CALLS"] = str(tmp_path / "cp-calls")
+        env["SLEEP_STUB_CALLS"] = str(tmp_path / "sleep-calls")
+        env["CA_DIR"] = str(ca_dir)
+        env["CA_PUB_DIR"] = str(ca_pub)
+        env.update(env_extra)
+        proc = subprocess.run(["sh", "-c", script], env=env,
+                              capture_output=True, text=True, timeout=120)
+        return proc, ca_dir, ca_pub
+
+    @staticmethod
+    def _calls(path: Path) -> int:
+        if not path.exists():
+            return 0
+        return int(path.read_text(encoding="utf-8").strip() or 0)
+
+    def test_failed_cp_is_retried_until_verified_pem_exported(self, tmp_path):
+        """A failed `cp` must NOT terminate the loop (the old stray `break`):
+        tick 1's cp fails, tick 2 retries and exports the verified PEM."""
+        cp_calls = tmp_path / "cp-calls"
+        sleep_calls = tmp_path / "sleep-calls"
+        (tmp_path / "ca").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "ca" / "mitmproxy-ca-cert.pem").write_bytes(self.VALID_PEM)
+        (tmp_path / "ca" / "mitmproxy-ca.pem").write_bytes(
+            b"PRIVATE-KEY-NEVER-COPIED\n")
+        proc, ca_dir, ca_pub = self._run_loop(tmp_path, {
+            "CP_STUB_CALLS": str(cp_calls),
+            "SLEEP_STUB_CALLS": str(sleep_calls),
+            "CP_STUB_FAIL_FIRST": "1",
+        })
+        assert self._calls(cp_calls) >= 2, \
+            "the loop must retry the copy after a failed cp (old stray break)"
+        exported = ca_pub / "mitmproxy-ca-cert.pem"
+        assert exported.is_file(), \
+            f"export loop gave up after a failed cp: stderr={proc.stderr[-300:]}"
+        assert b"BEGIN CERTIFICATE" in exported.read_bytes()
+        assert exported.read_bytes() == self.VALID_PEM
+        # the private key never crossed into ca-pub/, no .tmp residue
+        assert not (ca_pub / "mitmproxy-ca.pem").exists()
+        assert not (ca_pub / "mitmproxy-ca-cert.pem.tmp").exists()
+
+    def test_half_written_source_retries_and_exports_once_pem_complete(
+            self, tmp_path):
+        """mitmdump serializes the cert incrementally: a source file that
+        exists but has no PEM header yet must be RE-checked on later ticks
+        (the old loop copied whatever bytes were there and broke); once the
+        cert completes mid-loop, the export self-heals into a verified PEM."""
+        cp_calls = tmp_path / "cp-calls"
+        sleep_calls = tmp_path / "sleep-calls"
+        flip_mark = tmp_path / "flipped"
+        (tmp_path / "ca").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "ca" / "mitmproxy-ca-cert.pem").write_bytes(
+            b"<half-written")   # no PEM header: mitmdump still writing
+        proc, ca_dir, ca_pub = self._run_loop(tmp_path, {
+            "CP_STUB_CALLS": str(cp_calls),
+            "SLEEP_STUB_CALLS": str(sleep_calls),
+            "SLEEP_STUB_FLIP_AT": "2",
+            "SLEEP_STUB_FLIP_MARK": str(flip_mark),
+        })
+        exported = ca_pub / "mitmproxy-ca-cert.pem"
+        assert exported.is_file(), \
+            f"a half-written cert must heal into an export: {proc.stderr[-300:]}"
+        assert b"BEGIN CERTIFICATE" in exported.read_bytes()
+        assert self._calls(sleep_calls) >= 2
+
+    def test_garbage_source_is_never_exported_and_loop_keeps_retrying(
+            self, tmp_path):
+        """A source that NEVER becomes a valid PEM must produce NO export
+        (the old loop exported the garbage bytes verbatim) and the loop must
+        keep retrying for its full 60-tick budget (no early break)."""
+        cp_calls = tmp_path / "cp-calls"
+        sleep_calls = tmp_path / "sleep-calls"
+        (tmp_path / "ca").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "ca" / "mitmproxy-ca-cert.pem").write_bytes(
+            b"garbage-forever")
+        proc, ca_dir, ca_pub = self._run_loop(tmp_path, {
+            "CP_STUB_CALLS": str(cp_calls),
+            "SLEEP_STUB_CALLS": str(sleep_calls),
+        })
+        assert not (ca_pub / "mitmproxy-ca-cert.pem").exists(), \
+            "non-PEM source content must NEVER be exported to ca-pub/"
+        assert not (ca_pub / "mitmproxy-ca-cert.pem.tmp").exists()
+        assert self._calls(sleep_calls) == 60, \
+            "the loop must exhaust its retry budget instead of breaking early"
+
+    def test_loop_breaks_only_after_both_pem_verifications(self):
+        """Static pin of the fixed ordering inside the entrypoint: the break
+        happens ONLY after source grep → cp → tmp grep → chmod 0644 → mv —
+        never unconditionally (the old stray break fired before verification
+        and silently ended a failed export)."""
+        loop = self._extract_loop()
+        i_source = loop.index('grep -q "BEGIN CERTIFICATE"')
+        i_cp = loop.index("cp ")
+        i_tmp = loop.index('grep -q "BEGIN CERTIFICATE"', i_source + 1)
+        i_pub_tmp = loop.index("mitmproxy-ca-cert.pem.tmp", i_tmp)
+        i_chmod = loop.index("chmod 0644")
+        i_mv = loop.index("mv ")
+        i_break = loop.index("break")
+        assert i_source < i_cp < i_tmp < i_pub_tmp < i_chmod < i_mv < i_break
+        assert loop.count("break") == 1, \
+            "exactly one break — and only after the verified export"
+        assert "break" not in loop[:i_mv], \
+            "no break may precede the verified atomic mv (the old stray break)"
 
 
 class TestReceiptScriptEnvParity:
@@ -1540,6 +1740,134 @@ def _compose_service_block(text: str, name: str) -> str:
     return "".join(out)
 
 
+class TestExecInRunnerCaGuard:
+    """v2.3.4 QA (Batch 1-8, Issue 1 — curl rc=77): exec_in_runner must run
+    a fail-closed runner-side CA guard BEFORE the user command — same
+    `docker compose exec -T <service>` plumbing, stdin=DEVNULL — and raise
+    EnclaveError WITHOUT ever running the user command when the public CA
+    cert is missing/empty/non-PEM inside the runner."""
+
+    def _seed_state(self, tmp_path: Path, handle: str = "acme"):
+        from proxy.enclave import EnclaveOrchestrator
+        orch = EnclaveOrchestrator(home=tmp_path / "home")
+        base = orch.session_dir(handle)
+        base.mkdir(parents=True)
+        compose = base / "compose.yml"
+        compose.write_text("services: {}\n", encoding="utf-8")
+        state = {
+            "handle": handle,
+            "project": "rhodawk-enclave-acme",
+            "compose_file": str(compose),
+            "manifest_path": str(base / "compiled_scope.json"),
+            "manifest_sha256": "0" * 64,
+            "subnet": "10.208.0.0/24",
+            "proxy_ip": "10.208.0.2",
+            "proxy_port": 8080,
+            "dns_port": 53,
+            "socks_port": 1080,
+            "profile": "",
+            "audit_log_path": str(base / "audit" / "audit_chain.jsonl"),
+            "proxy_user": f"{os.getuid()}:{os.getgid()}",
+            "runner_user": f"{os.getuid()}:{os.getgid()}",
+        }
+        (base / "enclave_state.json").write_text(json.dumps(state),
+                                                 encoding="utf-8")
+        return orch
+
+    @staticmethod
+    def _install_fakes(monkeypatch, guard_rc: int, user_rc: int = 0):
+        """Stub ONLY the two subprocess seams exec_in_runner uses:
+        subprocess.run (the guard) and subprocess.Popen (the user command).
+        Returns the recorded calls per seam."""
+        from proxy import enclave as enclave_mod
+        calls = {"guard": [], "user": []}
+
+        def fake_run(cmd, **kwargs):
+            calls["guard"].append((list(cmd), kwargs))
+            return subprocess.CompletedProcess(args=cmd, returncode=guard_rc,
+                                               stdout=b"", stderr=b"")
+
+        class _FakePopen:
+            pid = 4242
+
+            def __init__(self, cmd, **kwargs):
+                self.cmd = list(cmd)
+                self.kwargs = kwargs
+                self.returncode = user_rc
+                calls["user"].append((self.cmd, kwargs))
+
+            def wait(self):
+                return self.returncode
+
+            def poll(self):
+                return self.returncode
+
+        def fake_popen(cmd, **kwargs):
+            return _FakePopen(cmd, **kwargs)
+
+        monkeypatch.setattr(enclave_mod.subprocess, "run", fake_run)
+        monkeypatch.setattr(enclave_mod.subprocess, "Popen", fake_popen)
+        return calls
+
+    def test_guard_runs_first_and_fails_closed_without_user_command(
+            self, tmp_path, monkeypatch):
+        from proxy.enclave import RUNNER_CA_GUARD, EnclaveError
+        orch = self._seed_state(tmp_path)
+        calls = self._install_fakes(monkeypatch, guard_rc=1)
+        with pytest.raises(EnclaveError) as exc:
+            orch.exec_in_runner("acme", ["curl", "https://example.com/"])
+        # the user command NEVER ran
+        assert calls["user"] == [], \
+            "a failed CA guard must abort before any user command is exec'd"
+        # the guard ran FIRST, through the same exec -T plumbing
+        assert len(calls["guard"]) == 1
+        gcmd, gkw = calls["guard"][0]
+        assert gcmd[-3:] == ["sh", "-c", RUNNER_CA_GUARD]
+        assert gcmd[:4] == ["docker", "compose", "--project-name",
+                            "rhodawk-enclave-acme"]
+        assert "-T" in gcmd and "rhodawk-runner" in gcmd
+        assert gkw.get("stdin") == subprocess.DEVNULL, \
+            "the guard must keep the exec -T stdin=DEVNULL contract"
+        # actionable remediation, naming the exact down/up sequence + handle
+        msg = str(exc.value)
+        assert "proxy down" in msg and "proxy up" in msg
+        assert "acme" in msg
+        assert "rc=77" in msg or "PEM" in msg
+
+    def test_guard_pass_then_user_command_runs_and_rc_flows_through(
+            self, tmp_path, monkeypatch):
+        from proxy.enclave import RUNNER_CA_GUARD
+        orch = self._seed_state(tmp_path)
+        calls = self._install_fakes(monkeypatch, guard_rc=0, user_rc=42)
+        rc = orch.exec_in_runner("acme", ["curl", "https://example.com/"])
+        assert rc == 42
+        assert len(calls["guard"]) == 1 and len(calls["user"]) == 1
+        gcmd, _ = calls["guard"][0]
+        ucmd, ukw = calls["user"][0]
+        assert gcmd[-3:] == ["sh", "-c", RUNNER_CA_GUARD]
+        assert ucmd[-2:] == ["curl", "https://example.com/"]
+        assert "-T" in ucmd and "rhodawk-runner" in ucmd
+        assert ukw.get("stdin") == subprocess.DEVNULL
+        # ordering: the guard call precedes the user command call
+        assert calls["guard"][0][0][:5] == ucmd[:5]
+
+    def test_guard_crash_or_timeout_fails_closed_with_docker_hint(
+            self, tmp_path, monkeypatch):
+        from proxy.enclave import EnclaveError
+        orch = self._seed_state(tmp_path)
+        calls = self._install_fakes(monkeypatch, guard_rc=0)
+        from proxy import enclave as enclave_mod
+
+        def raising_run(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, 60)
+
+        monkeypatch.setattr(enclave_mod.subprocess, "run", raising_run)
+        with pytest.raises(EnclaveError) as exc:
+            orch.exec_in_runner("acme", ["true"])
+        assert calls["user"] == []
+        assert "CA guard could not run" in str(exc.value)
+
+
 class TestRunnerAliveAndExecEnv:
     """Fix 1 — rhodawk-runner must stay Up (`sleep infinity` + `init: true`)
     instead of exiting 0 right after its banner, and `docker compose exec`
@@ -1626,6 +1954,55 @@ class TestFailClosedHealthcheckAndAuditEnv:
         assert expr.count("getsize") == 2, \
             "BOTH the cert and the ledger must be non-empty (getsize > 0)"
         assert "os.path.isfile" in expr
+        # v2.3.4 QA (Issue 1, rc=77): non-empty alone is NOT enough — the
+        # pub cert must contain real PEM content.
+        assert "b'-----BEGIN CERTIFICATE-----'" in expr, \
+            "the healthcheck must require PEM content in the pub cert"
+
+    def test_healthcheck_rejects_non_empty_non_pem_pub_cert(self, tmp_path):
+        """v2.3.4 QA (Issue 1): a stale/garbage NON-PEM pub cert must keep
+        the PEP unhealthy (curl in the runner would die with rc=77 /
+        CURLE_SSL_CACERT_BADFILE); flipping the SAME file to real PEM content
+        (same size>0, same sockets, same ledger) turns it healthy."""
+        import socket as _socket
+        expr = self._healthcheck_expr()
+        pub = tmp_path / "ca-pub"
+        pub.mkdir()
+        audit = tmp_path / "audit_chain.jsonl"
+        sockets = []
+        ports = {}
+        for name in ("http", "dns", "socks5"):
+            srv = _socket.socket()
+            srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(5)      # all three planes up: the cert is the ONLY
+            ports[name] = srv.getsockname()[1]   # failing gate below
+            sockets.append(srv)
+        env = dict(os.environ)
+        env.update({
+            "RHODAWK_PROXY_PORT": str(ports["http"]),
+            "RHODAWK_PROXY_DNS_PORT": str(ports["dns"]),
+            "RHODAWK_PROXY_SOCKS_PORT": str(ports["socks5"]),
+            "RHODAWK_PROXY_CA_PUB_DIR": str(pub),
+            "RHODAWK_PROXY_AUDIT_LOG": str(audit),
+        })
+        audit.write_bytes(b'{"decision":"BOOT"}\n')   # ledger gate isolated
+
+        def run():
+            return subprocess.run([sys.executable, "-c", expr],
+                                  capture_output=True, env=env, timeout=60)
+
+        # (a) non-empty but NOT a PEM cert (the QA failure shape) → unhealthy
+        (pub / "mitmproxy-ca-cert.pem").write_bytes(b"stale-garbage-not-a-cert")
+        assert run().returncode != 0, \
+            "a non-empty non-PEM pub cert must NEVER pass the healthcheck"
+        # (b) real PEM content — the exact same setup turns healthy
+        (pub / "mitmproxy-ca-cert.pem").write_bytes(
+            b"-----BEGIN CERTIFICATE-----\nfixture\n")
+        ok = run()
+        assert ok.returncode == 0, ok.stderr[-300:]
+        for srv in sockets:
+            srv.close()
 
     def test_healthcheck_expression_behavior(self, tmp_path):
         """Run the healthcheck expression verbatim: empty ledger / closed

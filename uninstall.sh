@@ -25,11 +25,13 @@ rhodawk-managed venv (~/.rhodawk/venv, marker-guarded). ~/.rhodawk/.env,
 config.json and all recon/findings/report data are preserved unless
 --purge-config is supplied (which still only removes config.json).
 
-MCP uninstall (--agent mcp) removes the mcpServers["rhodawk"] entry that
-./install.sh --agent mcp --client claude merged into ~/.claude/settings.json
-(and the OpenCode MCP config when present), preserving every other user
-mcpServers entry, and cleans the installer's settings.json.bak residue after
-a clean removal. --agent claude / opencode / all also clean that entry.
+MCP uninstall (--agent mcp) removes the rhodawk MCP entries that
+./install.sh --agent mcp --client claude|opencode merged: BOTH
+mcpServers["rhodawk"] (Claude, ~/.claude/settings.json) AND
+mcp["rhodawk"] (OpenCode, ${OPENCODE_CONFIG_DIR:-~/.config/opencode}/opencode.json
+or config.json), preserving every other user MCP entry and cleaning the
+installer's .bak residue after a clean removal.
+--agent claude / opencode / all also clean those entries.
 
 Options:
   --global          Remove global installation (default)
@@ -152,6 +154,10 @@ remove_files() {
 # behind. This removes ONLY the rhodawk entry (every other user mcpServers
 # entry is preserved verbatim), and cleans the installer-created .bak residue
 # after a clean removal.
+# v2.3.4 QA (Issue 4): OpenCode uses a DIFFERENT container key —
+# settings["mcp"]["rhodawk"] (with `command` as an ARRAY), not
+# mcpServers — so BOTH keys are cleaned here (dropping a container key
+# that became empty), still preserving every other user entry untouched.
 uninstall_mcp_entries() {
     local settings="$1"
     [ -n "$settings" ] && [ -f "$settings" ] || return 0
@@ -170,23 +176,28 @@ except (OSError, ValueError):
     sys.exit(0)  # unreadable/unparseable — nothing registered here
 if not isinstance(settings, dict):
     sys.exit(0)
-servers = settings.get("mcpServers")
-if not isinstance(servers, dict) or "rhodawk" not in servers:
-    sys.exit(0)  # no rhodawk entry — other user entries untouched
-del servers["rhodawk"]
-if not servers:
-    del settings["mcpServers"]  # container became empty — drop it too
+removed_any = False
+for container_key in ("mcpServers", "mcp"):   # claude + opencode shapes
+    servers = settings.get(container_key)
+    if not isinstance(servers, dict) or "rhodawk" not in servers:
+        continue  # no rhodawk entry — other user entries untouched
+    del servers["rhodawk"]
+    if not servers:
+        del settings[container_key]  # container became empty — drop it too
+    print(f"REMOVED {container_key}.rhodawk")
+    removed_any = True
+if not removed_any:
+    sys.exit(0)  # nothing to clean — file left byte-identical
 tmp = settings_path + ".tmp"
 with open(tmp, "w", encoding="utf-8") as fh:
     json.dump(settings, fh, indent=2)
     fh.write("\n")
 os.replace(tmp, settings_path)
-print("REMOVED mcpServers.rhodawk")
 PY
 )" || true
     case "$_mcp_out" in
         *REMOVED*)
-            echo "✓ Removed orphaned mcpServers.rhodawk entry: $settings"
+            echo "✓ Removed orphaned rhodawk MCP entry(s) (mcpServers / mcp): $settings"
             removed=$((removed + 1))
             # Installer residue (QA Stage 2-4 Fix 2): install.sh's atomic
             # merge writes settings.json.bak as a snapshot of the PRE-merge

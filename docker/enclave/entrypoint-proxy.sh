@@ -52,18 +52,30 @@ fi
 
 # Wait (bounded) for the addon's BOOT audit entry, i.e. for mitmdump to be
 # up; then keep exporting the public cert as it (re)appears.
+#
+# v2.3.4 QA (Batch 1-8, Issue 1 — curl rc=77 / CURLE_SSL_CACERT_BADFILE):
+# the OLD loop had an unconditional `break` after the first sight of the
+# source file, so a failed cp (or a HALF-WRITTEN cert still being serialized
+# by mitmdump) silently ended the export and the runner mounted a missing /
+# stale ca-pub dir forever. The loop now only terminates after BOTH copies
+# verify as PEM (`grep "BEGIN CERTIFICATE"` on the source AND on the copied
+# .tmp) — anything else retries on the next 1s tick. chmod 0644 + atomic
+# `mv` are unchanged, and the PRIVATE key (mitmproxy-ca.pem) is still NEVER
+# copied out of ca-priv/.
 (
     i=0
     while [ "$i" -lt 60 ]; do
-        if [ -f "${CA_DIR}/mitmproxy-ca-cert.pem" ]; then
-            cp "${CA_DIR}/mitmproxy-ca-cert.pem" \
-               "${CA_PUB_DIR}/mitmproxy-ca-cert.pem.tmp" 2>/dev/null || true
-            if [ -f "${CA_PUB_DIR}/mitmproxy-ca-cert.pem.tmp" ]; then
-                chmod 0644 "${CA_PUB_DIR}/mitmproxy-ca-cert.pem.tmp"
-                mv "${CA_PUB_DIR}/mitmproxy-ca-cert.pem.tmp" \
-                   "${CA_PUB_DIR}/mitmproxy-ca-cert.pem"
-                echo "[pep] public CA cert exported to ${CA_PUB_DIR}"
-            fi
+        if [ -f "${CA_DIR}/mitmproxy-ca-cert.pem" ] \
+           && grep -q "BEGIN CERTIFICATE" "${CA_DIR}/mitmproxy-ca-cert.pem" \
+           && cp "${CA_DIR}/mitmproxy-ca-cert.pem" \
+                 "${CA_PUB_DIR}/mitmproxy-ca-cert.pem.tmp" 2>/dev/null \
+           && [ -f "${CA_PUB_DIR}/mitmproxy-ca-cert.pem.tmp" ] \
+           && grep -q "BEGIN CERTIFICATE" \
+                 "${CA_PUB_DIR}/mitmproxy-ca-cert.pem.tmp"; then
+            chmod 0644 "${CA_PUB_DIR}/mitmproxy-ca-cert.pem.tmp"
+            mv "${CA_PUB_DIR}/mitmproxy-ca-cert.pem.tmp" \
+               "${CA_PUB_DIR}/mitmproxy-ca-cert.pem"
+            echo "[pep] public CA cert exported to ${CA_PUB_DIR}"
             break
         fi
         i=$((i + 1))

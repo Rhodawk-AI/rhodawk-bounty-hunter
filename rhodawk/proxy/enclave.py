@@ -156,6 +156,19 @@ ENCLAVE_FILES_MISSING_HINT = (
 ROOT_HOST_PEP_USER = "10001:10001"
 ROOT_HOST_HUNTER_USER = "10002:10002"
 
+# v2.3.4 QA (Batch 1-8, Issue 1 — curl rc=77 / CURLE_SSL_CACERT_BADFILE):
+# the runner mounts the PUBLIC CA export read-only at /etc/rhodawk/ca and
+# curl/requests/python resolve it via CURL_CA_BUNDLE / SSL_CERT_FILE /
+# REQUESTS_CA_BUNDLE. When the PEP-side export loop never produced a valid
+# PEM (failed cp, half-written cert, stale ca-pub dir), every HTTPS exec
+# inside the runner fails with rc=77 and http_code 000. Fail CLOSED instead:
+# this stdlib-only `sh` expression runs via `docker compose exec` BEFORE any
+# user command; a missing / empty / non-PEM cert aborts the exec with an
+# actionable EnclaveError (recreate the enclave to re-export the CA).
+RUNNER_CA_GUARD = ("test -s /etc/rhodawk/ca/mitmproxy-ca-cert.pem && "
+                   "grep -q 'BEGIN CERTIFICATE' "
+                   "/etc/rhodawk/ca/mitmproxy-ca-cert.pem")
+
 # Default pentest_net subnet: 10.208.0.0/24 sits OUTSIDE Docker's default
 # auto-IPAM address pool (172.17.0.0/16 .. 172.31.0.0/16), so the enclave
 # network can never collide with pre-existing Docker networks on busy hosts
@@ -622,7 +635,11 @@ class EnclaveOrchestrator:
                         except OSError:
                             pass
         else:
-            for sub in ("ca-priv", "audit", "runner-home"):
+            # v2.3.4 QA (Issue 1): ca-pub is a bind-mount SOURCE too — a
+            # stale root-owned ca-pub/ silently broke the PEP's public-CA
+            # export (entrypoint cp failed → curl rc=77 in the runner), so
+            # it joins the non-root writability check.
+            for sub in ("ca-priv", "ca-pub", "audit", "runner-home"):
                 d = base / sub
                 if d.is_dir() and not os.access(d, os.W_OK | os.X_OK):
                     raise EnclaveError(
@@ -921,6 +938,33 @@ class EnclaveOrchestrator:
             for key, value in extra_env.items():
                 if value is not None:
                     cmd += ["-e", f"{key}={value}"]
+        # v2.3.4 QA (Issue 1, rc=77 fail-closed guard): verify the PUBLIC CA
+        # cert actually reached the runner (non-empty + PEM) BEFORE running
+        # the user command — same `docker compose exec -T <service>` plumbing
+        # (and stdin=DEVNULL) as the exec itself. A failed guard raises
+        # EnclaveError and NEVER runs the user command: an exec against a
+        # CA-less runner would only produce curl rc=77 / SSL handshake
+        # failures (and, worse, would happily fall back to plaintext HTTP).
+        guard_cmd = cmd + ["-T", service, "sh", "-c", RUNNER_CA_GUARD]
+        try:
+            guard = subprocess.run(guard_cmd, env=session.env,
+                                   stdin=subprocess.DEVNULL,
+                                   capture_output=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise EnclaveError(
+                "runner-side CA guard could not run ({}) — is the enclave "
+                "still up? Check `docker compose --project-name {} ps`"
+                .format(exc, session.project)) from exc
+        if guard.returncode != 0:
+            raise EnclaveError(
+                "runner-side CA guard FAILED: "
+                "/etc/rhodawk/ca/mitmproxy-ca-cert.pem is missing, empty or "
+                "not a PEM certificate inside the runner container — every "
+                "HTTPS exec would fail with curl rc=77 "
+                "(CURLE_SSL_CACERT_BADFILE). Re-export the public CA by "
+                "recreating the enclave: `rhodawk proxy down --scope "
+                f"{session.handle} && rhodawk proxy up --scope "
+                f"{session.handle}`, then re-run the command.")
         cmd += ["-T", service, *command]
         proc = None
         try:

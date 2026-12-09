@@ -84,14 +84,16 @@ services:
       - "${RHODAWK_PROXY_SOCKS_PORT:-1080}"
     # Fail-closed health gate: Healthy ONLY when (1) ALL THREE planes are
     # listening (HTTP :8080, DNS :53 TCP, SOCKS5 :1080), (2) the PUBLIC CA
-    # cert exists and is non-empty, AND (3) the hash-chained audit ledger
-    # exists and is non-empty — i.e. the 3-plane supervisor actually
-    # initialized (a bare mitmdump without the enforcement addon, or a
-    # supervisor missing one plane, must never pass). Any socket/OSError or
-    # zero-byte file exits non-zero.
+    # cert exists, is non-empty AND contains real PEM content
+    # (v2.3.4 QA: a non-empty garbage/stale file must never pass — curl in
+    # the runner would die with rc=77 / CURLE_SSL_CACERT_BADFILE), AND (3)
+    # the hash-chained audit ledger exists and is non-empty — i.e. the
+    # 3-plane supervisor actually initialized (a bare mitmdump without the
+    # enforcement addon, or a supervisor missing one plane, must never
+    # pass). Any socket/OSError or zero-byte file exits non-zero.
     healthcheck:
       test: ["CMD", "python", "-c",
-             "import socket,sys,os; ports=(int(os.environ.get('RHODAWK_PROXY_PORT','8080')), int(os.environ.get('RHODAWK_PROXY_DNS_PORT','53')), int(os.environ.get('RHODAWK_PROXY_SOCKS_PORT','1080'))); [socket.create_connection(('127.0.0.1', p), timeout=3).close() for p in ports]; pub=os.environ.get('RHODAWK_PROXY_CA_PUB_DIR','/var/lib/rhodawk-proxy/ca-pub')+'/mitmproxy-ca-cert.pem'; audit=os.environ.get('RHODAWK_PROXY_AUDIT_LOG','/var/log/rhodawk-proxy/audit_chain.jsonl'); sys.exit(0 if (os.path.isfile(pub) and os.path.getsize(pub)>0 and os.path.isfile(audit) and os.path.getsize(audit)>0) else 1)"]
+             "import socket,sys,os; ports=(int(os.environ.get('RHODAWK_PROXY_PORT','8080')), int(os.environ.get('RHODAWK_PROXY_DNS_PORT','53')), int(os.environ.get('RHODAWK_PROXY_SOCKS_PORT','1080'))); [socket.create_connection(('127.0.0.1', p), timeout=3).close() for p in ports]; pub=os.environ.get('RHODAWK_PROXY_CA_PUB_DIR','/var/lib/rhodawk-proxy/ca-pub')+'/mitmproxy-ca-cert.pem'; audit=os.environ.get('RHODAWK_PROXY_AUDIT_LOG','/var/log/rhodawk-proxy/audit_chain.jsonl'); sys.exit(0 if (os.path.isfile(pub) and os.path.getsize(pub)>0 and b'-----BEGIN CERTIFICATE-----' in open(pub,'rb').read() and os.path.isfile(audit) and os.path.getsize(audit)>0) else 1)"]
       interval: 3s
       timeout: 5s
       retries: 30

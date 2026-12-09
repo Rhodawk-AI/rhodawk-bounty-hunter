@@ -9,6 +9,11 @@ contract live in lab/agentscope/serve_lab.py (--port > AGENTSCOPE_PORT > 3028;
 port 8080 is refused — `rhodawk proxy start` owns it; EADDRINUSE exits 3 with
 a clean message).
 
+Requires Python >= 3.12: the pinned lab SDK pulls av==19.0.2 via aiortc,
+which publishes no wheels for 3.11 or older. start.sh enforces the floor and
+pre-flights --port/--host (incl. the 8080 refusal) BEFORE any venv or pip
+work, so a bad port fails fast even when the SDK install would fail.
+
 The lab ships only in a git clone (never in the PyPI wheel / npm package):
 this shim prints how to get it when it is absent.
 """

@@ -30,6 +30,21 @@ The installer will:
 2. Copy commands to `.opencode/commands/`
 3. Optionally write MCP server config to `opencode.json`
 
+### Auto-merge the rhodawk MCP server (opt-in)
+
+```bash
+./install.sh --agent mcp --client opencode          # global: ${OPENCODE_CONFIG_DIR:-~/.config/opencode}/opencode.json
+./install.sh --agent mcp --client opencode --project # project: ./opencode.json (invocation CWD)
+```
+
+The installer merges the shipped `rhodawk/mcp/rhodawk-mcp/opencode-config.json`
+as `mcp["rhodawk"]` (`type: "local"`, `enabled: true`, `command` array,
+`environment`) with the same safety guarantees as the Claude path: atomic
+write, `.bak` backup of the pre-change file, idempotent re-runs, invalid
+JSON/JSONC refused without editing, existing user entries never overwritten,
+and every other `mcp.*` entry preserved verbatim. When `rhodawk` is not on
+PATH, the venv CLI is substituted as `command[0]` (array form kept).
+
 ### Verify Installation
 
 ```bash
@@ -168,6 +183,16 @@ Hunt memory auto-rotates at 10MB. To manually rotate:
 ```bash
 python3 -m rhodawk.tools.memory_gc --rotate
 ```
+
+## Uninstall
+
+`./uninstall.sh --agent opencode --yes` (or `--agent mcp` / `--agent all`)
+removes the auto-merged rhodawk entry from BOTH config shapes —
+`mcp["rhodawk"]` in `opencode.json` AND the legacy `mcpServers["rhodawk"]` in
+`config.json` / Claude's `settings.json` — dropping a container key that
+became empty, preserving every other user MCP entry verbatim, and removing
+the installer's `.bak` residue. The other skills/commands/agents files are
+removed like any target; `~/.rhodawk` data stays unless `--purge-config`.
 
 ## API Keys
 
