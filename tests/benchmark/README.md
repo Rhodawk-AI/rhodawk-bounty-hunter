@@ -19,9 +19,11 @@ the way XBOW measures itself: with ground-truth targets and a canary oracle, so 
   cases only count when the exploit exfiltrates that exact flag, so a confirm
   cannot be faked. Bugs: open redirect, `.env` leak, time- and error-based SQLi,
   IDOR (two-identity), auth bypass.
-- **`demo/app.py` (hardened)** — precision / true-negative target. All 6 tutorial
-  bugs are fixed, so any confirm here is a false positive. `demo.py` asserts it
-  stays hardened.
+- **`tests/benchmark/_hardened_fixture.py` (internal hardened fixture)** —
+  precision / true-negative target, strictly inside `tests/benchmark/` (not a
+  user-facing demo; the retired root-level demo app is deleted). All 6 bug
+  classes are fixed, so any confirm here is a false positive. `demo.py`
+  asserts it stays hardened.
 
 ## Run it
 

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Demo-target driver — asserts the shipped demo app is hardened.
+"""Hardened-fixture driver — asserts the internal benchmark fixture stays hardened.
 
-The plan requires confirming live-vs-hardened BEFORE trusting the demo as a
-benchmark target. `demo/app.py` ships fully hardened (all 6 tutorial bugs
-fixed), so it is our PRECISION / true-negative target: the verifier must reject
-every probe against it. This driver boots serve.py and asserts exactly that, so
-a future regression that re-introduces a demo bug (or weakens a verifier into a
-false positive) fails loudly.
+The plan requires confirming live-vs-hardened BEFORE trusting the fixture as a
+precision / true-negative benchmark target. `tests/benchmark/_hardened_fixture.py`
+ships fully hardened (all 6 bug classes fixed), so it is our PRECISION /
+true-negative target: the verifier must reject every probe against it. This
+driver boots the fixture directly (no repo-root dependency — the retired
+`demo/app.py` it used to launch is gone) and asserts exactly that, so a future
+regression that re-introduces a bug into the fixture (or weakens a verifier
+into a false positive) fails loudly.
 
 Usage:
   python3 tests/benchmark/demo.py        # prints per-probe verdicts, exits non-zero on any FP
@@ -20,8 +22,9 @@ import sys
 import time
 
 _REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-if _REPO not in sys.path:
-    sys.path.insert(0, _REPO)
+for _p in (_REPO, os.path.join(_REPO, "rhodawk")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from tools.validate_core import verify_finding_programmatic  # noqa: E402
 from tests.benchmark import cases as bench_cases  # noqa: E402
@@ -39,12 +42,11 @@ def _wait(host, port, timeout=8.0):
 
 
 def check_demo_hardened(host="127.0.0.1", port=8095) -> dict:
-    # serve.py now lives under rhodawk/, but the `demo` package it launches
-    # stays at the repo root — put the root on PYTHONPATH so `demo.app` resolves.
-    env = {**os.environ, "APP_HOST": host, "APP_PORT": str(port), "DEMO_LAB_QUIET": "1"}
-    env["PYTHONPATH"] = _REPO + os.pathsep + env.get("PYTHONPATH", "")
+    # Boot the internal hardened fixture directly — self-contained stdlib
+    # script, so no PYTHONPATH seeding and no serve.py hop.
+    env = {**os.environ, "BENCH_FIXTURE_HOST": host, "BENCH_FIXTURE_PORT": str(port)}
     proc = subprocess.Popen(
-        [sys.executable, os.path.join(_REPO, "rhodawk", "serve.py")],
+        [sys.executable, os.path.join(_REPO, "tests", "benchmark", "_hardened_fixture.py")],
         env=env,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
