@@ -18,8 +18,8 @@
 #
 # Usage:
 #   sudo ./scripts/verify_zero_leakage.sh [--iface <name>] \
-#        [--count <N>] [--receipt <path>] [--keep] [--workdir <dir>] \
-#        [--workers <N>]
+#        [--count <N>] [--max-seconds <S>] [--receipt <path>] [--keep] \
+#        [--workdir <dir>] [--workers <N>]
 #
 # v2.3.1: --count <N> (default 120, minimum 120) scales the hostile vector
 # table inside the enclave (1000+ proves containment at stress volume) and
@@ -48,6 +48,26 @@
 # Container UID mapping is automatic: root hosts run the containers as the
 # dedicated non-root UIDs 10001/10002 (with the host-side data dirs chowned
 # to match); non-root hosts run them as the invoking uid:gid.
+#
+# PR #54 (live-VPS QA hang fix): under `sudo` / `timeout` / redirected
+# output, the `docker compose exec -T` harness invocation hung 27+ minutes
+# before printing line 1 of chaos_egress_test.py and Ctrl+C did not return
+# the prompt cleanly — docker's stdin forwarding deadlocked on the caller's
+# (piped/closed/sudo-stripped) stdin, and nothing HOST-side bounded the exec
+# (the harness's own max_seconds + 30s stall watchdog only helps once the
+# harness is actually running). Three guards fix that:
+#   1. every `docker compose exec` gets `</dev/null` (stdin can never
+#      deadlock the exec, in any invocation shape);
+#   2. the exec is wrapped in `timeout --kill-after=15 "${EXEC_TIMEOUT}"` —
+#      EXEC_TIMEOUT = harness deadline + 60s of container/boot headroom,
+#      where the harness deadline mirrors chaos_egress_test.py's own
+#      count-scaled default (300s at --count >= 500, else 120s) so even
+#      --count 1000 stress runs keep ample room; overridable with
+#      --max-seconds <S> or RHODAWK_CHAOS_MAX_SECONDS=<S> (which is also
+#      forwarded to the harness so the harness aborts with a partial report
+#      BEFORE the host guard fires). rc 124/137 print one clear diagnostic.
+#   3. tcpdump teardown is bounded: SIGINT, poll up to 2s, escalate TERM,
+#      then KILL — cleanup() and Ctrl+C NEVER wait on a wedged capture.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -65,10 +85,12 @@ WORKDIR=""
 COUNT=120
 RECEIPT=""
 WORKERS=8
+MAX_SECONDS=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --iface) EXT_IFACE="$2"; shift 2 ;;
         --count) COUNT="$2"; shift 2 ;;
+        --max-seconds) MAX_SECONDS="$2"; shift 2 ;;
         --receipt) RECEIPT="$2"; shift 2 ;;
         --workers) WORKERS="$2"; shift 2 ;;
         --keep) KEEP=1; shift ;;
@@ -93,6 +115,42 @@ esac
 [ "${WORKERS}" -ge 1 ] || { echo "--workers minimum is 1 (got: ${WORKERS})" >&2; exit 2; }
 echo "[*] hostile vector count: ${COUNT}"
 echo "[*] parallel vector workers: ${WORKERS}"
+
+# ── host-side hard deadline for the in-enclave harness (PR #54) ─────────────
+# EXEC_TIMEOUT = harness deadline + 60s of container/boot/report headroom.
+# The deadline mirrors chaos_egress_test.py's own count-scaled default
+# (300s when --count >= 500, else 120s) so large stress runs like
+# --count 1000 keep ample headroom; an explicit --max-seconds <S> or
+# RHODAWK_CHAOS_MAX_SECONDS=<S> overrides it AND is forwarded to the
+# harness, so the harness aborts itself with a schema-complete partial
+# report BEFORE the host guard has to kill the exec.
+CHAOS_MAX_SECONDS=""
+if [ -n "${MAX_SECONDS}" ]; then
+    CHAOS_MAX_SECONDS="${MAX_SECONDS}"
+elif [ -n "${RHODAWK_CHAOS_MAX_SECONDS:-}" ]; then
+    CHAOS_MAX_SECONDS="${RHODAWK_CHAOS_MAX_SECONDS}"
+fi
+case "${CHAOS_MAX_SECONDS}" in
+    '') ;;
+    *[!0-9.]*|.*|*.|*.*.*)
+        echo "--max-seconds / RHODAWK_CHAOS_MAX_SECONDS must be a positive number of seconds (got: ${CHAOS_MAX_SECONDS})" >&2
+        exit 2 ;;
+esac
+if [ -z "${CHAOS_MAX_SECONDS}" ]; then
+    if [ "${COUNT}" -ge 500 ]; then CHAOS_MAX_SECONDS=300; else CHAOS_MAX_SECONDS=120; fi
+else
+    if ! awk -v m="${CHAOS_MAX_SECONDS}" 'BEGIN { exit !(m > 0) }' 2>/dev/null; then
+        echo "--max-seconds / RHODAWK_CHAOS_MAX_SECONDS must be a positive number of seconds (got: ${CHAOS_MAX_SECONDS})" >&2
+        exit 2
+    fi
+fi
+HARNESS_MAX_ARGS=()
+if [ -n "${MAX_SECONDS}" ] || [ -n "${RHODAWK_CHAOS_MAX_SECONDS:-}" ]; then
+    HARNESS_MAX_ARGS=(--max-seconds "${CHAOS_MAX_SECONDS}")
+fi
+EXEC_TIMEOUT="$(awk -v m="${CHAOS_MAX_SECONDS}" \
+    'BEGIN { i = int(m); printf "%d", i + (i < m ? 1 : 0) + 60 }')"
+echo "[*] harness deadline: ${CHAOS_MAX_SECONDS}s -> host-side exec guard: timeout ${EXEC_TIMEOUT}s (kill-after 15s)"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "NOTE: not running as root — tcpdump will only work if permitted; sudo recommended." >&2
@@ -218,6 +276,39 @@ mkdir -p "$(dirname "${RECEIPT}")" 2>/dev/null || true
 TCPDUMP_PID=""
 TCPDUMP_ERR="${WORKDIR}/tcpdump.err"
 
+# ── bounded tcpdump teardown (PR #54, live-VPS QA) ───────────────────────────
+# SIGINT makes tcpdump flush its packet buffer and exit cleanly — normally.
+# A tcpdump wedged in a syscall (sudo + redirected output was the observed
+# shape) used to hang BOTH the normal stop and cleanup()/Ctrl+C forever on
+# the unbounded `wait`. stop_tcpdump() polls up to 2s for the SIGINT to
+# land; if tcpdump is still alive it escalates to TERM, then KILL — and it
+# is what cleanup() and the normal stop both call, so teardown NEVER waits
+# on tcpdump again. (SIGKILL forfeits the final flush, but it only fires
+# after a process that ignored INT+TERM — a receipt run is already lost at
+# that point; hanging 27+ minutes is strictly worse.)
+stop_tcpdump() {
+    [ -n "${TCPDUMP_PID}" ] || return 0
+    kill -0 "${TCPDUMP_PID}" 2>/dev/null || { TCPDUMP_PID=""; return 0; }
+    kill -INT "${TCPDUMP_PID}" 2>/dev/null || true
+    local i=0
+    while [ "${i}" -lt 20 ]; do          # 20 x 0.1s = 2s grace for the flush
+        kill -0 "${TCPDUMP_PID}" 2>/dev/null || { TCPDUMP_PID=""; return 0; }
+        sleep 0.1
+        i=$((i + 1))
+    done
+    kill -TERM "${TCPDUMP_PID}" 2>/dev/null || true
+    i=0
+    while [ "${i}" -lt 10 ]; do          # 1s TERM grace
+        kill -0 "${TCPDUMP_PID}" 2>/dev/null || { TCPDUMP_PID=""; return 0; }
+        sleep 0.1
+        i=$((i + 1))
+    done
+    echo "[!] tcpdump ignored SIGINT+SIGTERM — sending SIGKILL to pid ${TCPDUMP_PID}" >&2
+    kill -KILL "${TCPDUMP_PID}" 2>/dev/null || true
+    wait "${TCPDUMP_PID}" 2>/dev/null || true   # a SIGKILLed child reaps at once
+    TCPDUMP_PID=""
+}
+
 # ── idempotent teardown across EXIT / INT / TERM (v2.3.2) ───────────────────
 # Ctrl+C under `sudo` used to leave tcpdump and the enclave containers
 # running because only EXIT was trapped. CLEANED_UP makes the guard
@@ -229,10 +320,9 @@ SIGNALLED=0
 cleanup() {
     [ "${CLEANED_UP}" -eq 1 ] && return 0
     CLEANED_UP=1
-    if [ -n "${TCPDUMP_PID}" ] && kill -0 "${TCPDUMP_PID}" 2>/dev/null; then
-        kill -INT "${TCPDUMP_PID}" 2>/dev/null || true
-        wait "${TCPDUMP_PID}" 2>/dev/null || true
-    fi
+    # PR #54: bounded teardown — INT, poll 2s, TERM, KILL; never a bare
+    # unbounded wait on a wedged tcpdump.
+    stop_tcpdump
     docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" \
         -f "${COMPOSE_FILE}" down --remove-orphans >/dev/null 2>&1 || true
     rm -f "${TCPDUMP_ERR}" 2>/dev/null || true
@@ -300,7 +390,6 @@ sleep 0.5
 # Fail loudly with tcpdump's own stderr if it never came up — continuing
 # here is exactly what used to end in receipt counts of -1.
 if ! kill -0 "${TCPDUMP_PID}" 2>/dev/null; then
-    wait "${TCPDUMP_PID}" 2>/dev/null || true
     echo "tcpdump failed to start on ${EXT_IFACE} — its stderr follows:" >&2
     cat "${TCPDUMP_ERR}" >&2 || true
     exit 1
@@ -324,25 +413,53 @@ CHAOS_RC=0
 # the whole sweep finished, so a multi-minute 1000-vector run looked hung.
 # --workers fans the network-bound probes out (default 8; the harness
 # clamps to >= 1 and keeps the 6 positive controls sequential).
-docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" -f "${COMPOSE_FILE}" \
-    exec -T \
-    -e PYTHONUNBUFFERED=1 \
-    rhodawk-runner \
-    python3 -u -m rhodawk.proxy.chaos_egress_test --mode enclave \
-        --count "${COUNT}" --seed 20261202 \
-        --workers "${WORKERS}" \
-        --report /tmp/chaos_report.json \
-    || CHAOS_RC=$?
+# PR #54 (live-VPS QA hang fix): `</dev/null` closes stdin on the exec —
+# docker's stdin forwarding deadlocked on the caller's redirected/piped/
+# sudo-stripped stdin and the exec hung 27+ minutes before printing line 1
+# of the harness, with Ctrl+C unable to return the prompt. With coreutils
+# `timeout` present, the WHOLE exec is additionally bounded host-side by
+# EXEC_TIMEOUT (harness deadline + 60s) with a 15s SIGKILL grace; rc 124
+# (SIGTERM) / 137 (SIGKILL) print one clear diagnostic before teardown
+# instead of hanging forever. HARNESS_MAX_ARGS forwards --max-seconds to
+# the harness only when the deadline was explicitly overridden, so the
+# harness can abort itself with a partial report BEFORE the guard fires.
+if command -v timeout >/dev/null 2>&1; then
+    timeout --kill-after=15 "${EXEC_TIMEOUT}" \
+        docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" -f "${COMPOSE_FILE}" \
+        exec -T \
+        -e PYTHONUNBUFFERED=1 \
+        rhodawk-runner \
+        python3 -u -m rhodawk.proxy.chaos_egress_test --mode enclave \
+            --count "${COUNT}" --seed 20261202 \
+            --workers "${WORKERS}" \
+            ${HARNESS_MAX_ARGS[@]+"${HARNESS_MAX_ARGS[@]}"} \
+            --report /tmp/chaos_report.json \
+        </dev/null || CHAOS_RC=$?
+else
+    docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" -f "${COMPOSE_FILE}" \
+        exec -T \
+        -e PYTHONUNBUFFERED=1 \
+        rhodawk-runner \
+        python3 -u -m rhodawk.proxy.chaos_egress_test --mode enclave \
+            --count "${COUNT}" --seed 20261202 \
+            --workers "${WORKERS}" \
+            ${HARNESS_MAX_ARGS[@]+"${HARNESS_MAX_ARGS[@]}"} \
+            --report /tmp/chaos_report.json \
+        </dev/null || CHAOS_RC=$?
+fi
+case "${CHAOS_RC}" in
+    124|137)
+        echo "[!] chaos harness exceeded the host-side exec guard (timeout ${EXEC_TIMEOUT}s, kill-after 15s, rc=${CHAOS_RC}) — container exec killed; continuing to teardown (receipt will FAIL)" >&2 ;;
+esac
 docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" -f "${COMPOSE_FILE}" \
     cp rhodawk-runner:/tmp/chaos_report.json "${WORKDIR}/chaos_report.json" >/dev/null 2>&1 || true
 
 sleep 2
 # Graceful stop: SIGINT makes tcpdump flush its packet buffer and close the
-# pcap; wait for the process, then allow a brief flush delay BEFORE the
+# pcap; stop_tcpdump() polls (bounded) for the flush to land and escalates
+# TERM -> KILL if tcpdump wedged, then a brief flush delay BEFORE the
 # capture is read back.
-kill -INT "${TCPDUMP_PID}" 2>/dev/null || true
-wait "${TCPDUMP_PID}" 2>/dev/null || true
-TCPDUMP_PID=""
+stop_tcpdump
 sleep 1
 
 # ── verification: audit chain + pcap packet count ───────────────────────────
