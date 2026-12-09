@@ -19,7 +19,10 @@ Two jobs, both tiny and side-effect-light:
    never touches symlinks (chmod would follow them) and never touches any
    ``venv/`` subtree — the standalone-install venv must keep its +x bits —
    nor any ``hooks/`` subtree, which holds the durable PreToolUse
-   scope-guard copy (mode 0700, needs its +x to keep gating tool calls).
+   scope-guard copy (mode 0700, needs its +x to keep gating tool calls),
+   nor any ``proxy/`` subtree — rhodawk/proxy/enclave.py owns the exact
+   per-subdirectory permission layout there (world-readable ca-pub/ and
+   staging/ artifacts the non-root runner uid must keep reading).
 """
 
 from __future__ import annotations
@@ -125,8 +128,23 @@ def ensure_home_migrated() -> None:
                 # Layer 1 polish (audit item 3): hooks/ holds the durable
                 # PreToolUse scope-guard copy (0700, needs +x) — same
                 # program-data reasoning, same skip.
-                if "venv" in child.relative_to(new).parts \
-                        or "hooks" in child.relative_to(new).parts:
+                # Root-host enclave fix: ~/.rhodawk/proxy/ is owned and
+                # permissioned by rhodawk/proxy/enclave.py, which enforces
+                # EXACT per-subdirectory modes — ca-priv/ 0700/0600, audit/
+                # 0700/0600, runner-home/ 0700, ca-pub/ 0755/0644, staging/
+                # 0755/0644. ca-pub (the CA cert every scoped runner reads)
+                # and staging/compiled_scope.json (read by the non-root
+                # runner uid) are deliberately world-readable; the blanket
+                # 0700/0600 here locked them down, and on root hosts every
+                # `rhodawk proxy exec` (which calls this on startup) then
+                # locked the non-root runner (e.g. uid=10002) out of its own
+                # CA cert and compiled scope. enclave.py re-asserts its own
+                # modes on every proxy op, so leave the whole proxy/ tree
+                # alone here.
+                rel_parts = child.relative_to(new).parts
+                if "venv" in rel_parts \
+                        or "hooks" in rel_parts \
+                        or "proxy" in rel_parts:
                     continue
                 if child.is_dir():
                     os.chmod(child, 0o700)

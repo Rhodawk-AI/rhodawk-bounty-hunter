@@ -3306,3 +3306,63 @@ class TestEnclaveAuditExitGate:
         assert report["exit_ok"] is True
         assert report["audit_chain_valid"] is True
         assert report["audit_entries"] > 0
+
+
+# ---------------------------------------------------------------------------
+# ensure_home_migrated() vs the proxy enclave's permission layout
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode-bit semantics")
+def test_ensure_home_migrated_preserves_proxy_enclave_perms(tmp_path,
+                                                            monkeypatch):
+    """Root-host enclave bug regression: ensure_home_migrated() used to walk
+    ~/.rhodawk on every CLI startup and blanket-chmod every dir to 0700 and
+    every file to 0600 (skipping only venv/ and hooks/). On root hosts,
+    `rhodawk proxy exec` therefore re-permissioned
+    ~/.rhodawk/proxy/<handle>/ca-pub/ (0755 -> 0700), its
+    mitmproxy-ca-cert.pem (0644 -> 0600) and staging/compiled_scope.json
+    (0644 -> 0600) — locking the non-root runner uid (e.g. 10002) out of
+    artifacts it must read. rhodawk/proxy/enclave.py owns the exact layout
+    (ca-priv 0700/0600, audit 0700/0600, runner-home 0700, ca-pub 0755/0644,
+    staging 0755/0644), so the whole proxy/ tree must be left untouched,
+    while regular secret files elsewhere still get tightened."""
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from rhodawk._compat import ensure_home_migrated
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    handle = "sci-regression"
+    proxy_root = tmp_path / ".rhodawk" / "proxy" / handle
+    ca_pub = proxy_root / "ca-pub"
+    staging = proxy_root / "staging"
+    ca_pub.mkdir(parents=True)
+    staging.mkdir(parents=True)
+    ca_cert = ca_pub / "mitmproxy-ca-cert.pem"
+    compiled = staging / "compiled_scope.json"
+    ca_cert.write_text("-----BEGIN CERTIFICATE-----\n...\n"
+                       "-----END CERTIFICATE-----\n", encoding="utf-8")
+    compiled.write_text('{"compiled_scope": []}\n', encoding="utf-8")
+    config = tmp_path / ".rhodawk" / "config.json"
+    config.write_text('{"version": 2}\n', encoding="utf-8")
+    # provision with the exact modes enclave.py enforces for ca-pub/staging
+    for d in (proxy_root, ca_pub, staging):
+        d.chmod(0o755)
+    ca_cert.chmod(0o644)
+    compiled.chmod(0o644)
+    config.chmod(0o644)
+
+    ensure_home_migrated()
+
+    # the four enclave artifacts keep their exact modes
+    assert stat.S_IMODE(ca_pub.stat().st_mode) == 0o755
+    assert stat.S_IMODE(ca_cert.stat().st_mode) == 0o644
+    assert stat.S_IMODE(staging.stat().st_mode) == 0o755
+    assert stat.S_IMODE(compiled.stat().st_mode) == 0o644
+    # ...and so do the proxy/ and per-handle dirs above them (not 0700)
+    proxy_top = tmp_path / ".rhodawk" / "proxy"
+    assert stat.S_IMODE(proxy_top.stat().st_mode) == 0o755
+    assert stat.S_IMODE(proxy_root.stat().st_mode) == 0o755
+    # regular secret files outside proxy/ are still tightened as before
+    assert stat.S_IMODE(config.stat().st_mode) == 0o600
+    assert stat.S_IMODE((tmp_path / ".rhodawk").stat().st_mode) == 0o700
