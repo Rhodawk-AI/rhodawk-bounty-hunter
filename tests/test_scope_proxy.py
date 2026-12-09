@@ -3155,22 +3155,44 @@ class TestZeroLeakageHangProof:
     # ── behavioral (offline): the deadline logic really computes ────────────
 
     def _probe_path(self, tmp_path):
-        """A stub bin dir whose only entry is an `exit 0` docker, so the
-        script's `command -v docker` probe passes and the run stops fast at
-        the (stub-absent) tcpdump requirement — AFTER printing the deadline
-        line. No daemon, no network, no containers."""
+        """A strictly hermetic stub bin dir: an `exit 0` docker (so the
+        script's `command -v docker` probe passes) plus the minimal POSIX
+        utilities verify_zero_leakage.sh executes BEFORE its
+        `command -v tcpdump` gate (dirname/awk/id, symlinked from the
+        host). tcpdump itself is neither stubbed nor inherited, so — even
+        on hosts that ship tcpdump (GitHub Actions ubuntu-latest) — the
+        run stops fast at the tcpdump requirement, AFTER printing the
+        deadline line. No daemon, no network, no containers."""
         stub = tmp_path / "bin"
         stub.mkdir(exist_ok=True)
         (stub / "docker").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         (stub / "docker").chmod(0o755)
+        # Everything the script needs before line 159 (`command -v
+        # tcpdump`): dirname (SCRIPT_DIR resolution), awk (max-seconds
+        # validation + deadline ceil) and id (root check). Resolved from
+        # the HOST path so the stub dir itself stays minimal; the child
+        # env gets ONLY this dir (see _run_probe), so host packages can
+        # never leak tcpdump into the probe.
+        for util in ("dirname", "awk", "id"):
+            resolved = shutil.which(util)
+            if resolved:
+                link = stub / util
+                # idempotent: some probes run several times per tmp_path
+                link.unlink(missing_ok=True)
+                os.symlink(resolved, link)
         return stub
 
     def _run_probe(self, tmp_path, args, env_extra=None):
         env = dict(os.environ)
-        env["PATH"] = f"{self._probe_path(tmp_path)}:{env['PATH']}"
+        # Strictly hermetic PATH: ONLY the stub bin dir — never the host
+        # PATH — so a host-installed tcpdump (e.g. /usr/bin/tcpdump on
+        # ubuntu-latest CI) cannot leak in and skip the script's tcpdump
+        # requirement gate (which used to hang each probe for its full
+        # 120s subprocess timeout).
+        env["PATH"] = str(self._probe_path(tmp_path))
         env.update(env_extra or {})
         return subprocess.run(
-            ["bash", str(RECEIPT_SCRIPT)] + args,
+            [shutil.which("bash") or "/bin/bash", str(RECEIPT_SCRIPT)] + args,
             capture_output=True, text=True, timeout=120, env=env)
 
     def test_probe_exits_fast_at_tcpdump_requirement(self, tmp_path):
