@@ -54,12 +54,15 @@ def serve_lab():
 # ── SDK laziness: the pre-flight must be testable without the SDK ────────────
 
 def test_module_import_pulls_no_sdk():
+    # RELATIVE check: CI's interpreter may legitimately already carry uvicorn
+    # in sys.modules (other suites import it) — what this test pins is that
+    # LOADING serve_lab.py adds none of the SDK modules.
     before = set(sys.modules)
     _load_serve_lab()
+    added = set(sys.modules) - before
     for sdk in ("uvicorn", "fastapi", "agentscope"):
-        assert sdk not in sys.modules, \
+        assert sdk not in added, \
             f"serve_lab.py imported {sdk} at module level — pre-flight must stay SDK-free"
-    assert not (set(sys.modules) - before) & {"uvicorn", "fastapi", "agentscope"}
 
 
 def test_sdk_imports_are_lazy_inside_boot():
