@@ -5,7 +5,7 @@ _hardened_fixture.py — INTERNAL benchmark fixture (tests/benchmark only).
 This is the precision / true-negative target of the verifier benchmark: an
 HTTP app in which every bug class the recall target plants is FIXED, so any
 verifier "confirm" against it is a false positive. It replaces the retired
-user-facing `demo/app.py` (removed from the repo root); it is NOT a demo or
+user-facing root demo app (removed from the repo root); it is NOT a demo or
 tutorial app — do not ship it, document it, or point users at it.
 
 Originally planted bugs (now hardened — see security fixes PR):

@@ -6,12 +6,13 @@ zero to a submission-ready report.
 You will:
 
 1. Install the toolkit
-2. Spin up a deliberately-vulnerable demo target (a demo-lab.rhodawkai.test lookalike)
-3. Find 6 real bugs in it
-4. Validate the highest-impact one
-5. Generate a HackerOne-format report
+2. Start a real, pinned AgentScope service locally as your authorized practice
+   target (loopback-only: http://127.0.0.1:3028)
+3. Compile a scope manifest and run a full scoped recon against it
+4. Watch the fail-closed scope gates work (hunt refuses without a manifest)
+5. Walk the 4-gate validate checklist + generate a HackerOne-format report
 
-**Total runtime:** ~5 minutes. Recommended terminal width: ≥ 100 cols.
+**Total runtime:** ~3 minutes. Recommended terminal width: ≥ 100 cols.
 
 ---
 
@@ -19,13 +20,14 @@ You will:
 
 | Thing       | Why                                    | How                          |
 |-------------|----------------------------------------|------------------------------|
-| Python 3.10+ | Tool + demo target are stdlib only    | `python3 --version`          |
+| Python 3.11+ | Toolkit CLI is stdlib-only; the AgentScope lab SDK needs ≥ 3.11 | `python3 --version`          |
 | `git`       | Cloning the repo                       | `git --version`              |
 | `curl`      | Manual verification of each bug        | preinstalled on macOS/Linux  |
 | **Optional**: `nuclei`, `httpx`, `ffuf`, `katana` | Speed up scanning when available | `./tools/external_arsenal.sh` |
 
-The demo target needs **zero external tools**. The toolkit picks the strongest
-scanner available and skips the rest gracefully.
+The lab target installs into its own isolated venv (PEP 668-safe — the system
+Python is never touched). The toolkit picks the strongest scanner available
+and skips the rest gracefully.
 
 ---
 
@@ -49,193 +51,136 @@ bash rhodawk/tools/external_arsenal.sh
 
 You'll see the **RHODAWK** banner, then a table of ~50 external tools with
 their install status. Green rows are ready; red rows just print an install
-hint. **Nothing red blocks the rest of the tutorial** — the demo works on
+hint. **Nothing red blocks the rest of the tutorial** — the toolkit works on
 stdlib alone.
 
-## C. Start the vulnerable demo target (10 sec)
+## C. Start the AgentScope lab target (30 sec)
 
-In a **second terminal**, run:
+In a **second terminal**, provision and launch the lab (first run installs
+the pinned `agentscope==2.0.13` SDK into an isolated venv — needs network
+once; Python ≥ 3.11 required):
 
 ```bash
-python3 serve.py
+./install_tools.sh --agentscope-lab   # provision only — isolated venv, PEP 668-safe
+./lab/agentscope/start.sh             # or: python3 rhodawk/serve.py
 ```
 
 Output:
 
 ```
-  Serving on http://127.0.0.1:8080  (Ctrl+C to stop)
+[agentscope-lab] AgentScope 2.0.13 lab target on http://127.0.0.1:3028  (OpenAPI: /docs, spec: /openapi.json)
+[agentscope-lab] authorized LOCAL target — loopback-only bind, data under .../lab/agentscope/data
 ```
 
-Visit `http://127.0.0.1:8080/` in your browser — the page is a small
-**demo-lab.rhodawkai.test — Personal Security Lab** landing screen. That's the target.
+Open `http://127.0.0.1:3028/docs` in your browser — the live **OpenAPI
+(Swagger) UI** of the official AgentScope service. That's the target: a real,
+pinned third-party service running on your own machine as the authorized
+practice target.
 
-> Bound to `127.0.0.1` only. Set `DEMO_LAB_QUIET=1` (default in `serve.py`)
-> to suppress the toolkit banner; clear it if you want the banner in-shot.
+> Bound to `127.0.0.1` only. Port `3028` by default — override with `--port N`
+> or `AGENTSCOPE_PORT=N`; port `8080` is refused (`rhodawk proxy start` owns
+> it). Docker alternative:
+> `docker compose -f lab/agentscope/docker-compose.yml up -d --build`
+> (host exposure stays `127.0.0.1`-only via the port mapping).
 
 ---
 
-## D. Recon (60 sec)
+## D. Scope it, then recon it (60 sec)
 
-Recon is about **discovering attack surface**. Real targets get the full
-`rhodawk/tools/recon_engine.sh` treatment (subdomain enum + URL crawl + tech
-fingerprint + nuclei sweep). For our localhost target there's no DNS to
-enumerate, so we go straight to the URL surface.
+Practice targets still need paperwork — even your own. Compile a scope
+manifest for the lab, then run fast recon with the `host:port` pinning:
 
 ```bash
-curl -s http://127.0.0.1:8080/robots.txt
+rhodawk scope-compile --domain '127.0.0.1' --handle agentscope-lab
+rhodawk recon 127.0.0.1:3028 --fast
 ```
 
-Output:
+`scope-compile` writes the manifest plus a SHA-256-verified mirror:
 
 ```
-User-agent: *
-Disallow: /admin
-Disallow: /backup/
-Disallow: /.env
-Disallow: /api/debug
+[+] manifest: ~/.rhodawk/recon/agentscope-lab/scope/compiled_scope.json
+[*] mirror:   ~/.rhodawk/scope/agentscope-lab_compiled_scope.json
+[*] sha256:   e16cbaf01f846750…
 ```
 
-That single file just leaked four interesting endpoints. Add `/search`
-(from the landing page form) and `/go`, `/fetch` (visible navigation) and
-you have your **attack surface**:
+`recon 127.0.0.1:3028 --fast` pins the hop-0 target (nmap treats `host:port`
+as the pinned service) and writes `recon_truth.json` under
+`~/.rhodawk/recon/127.0.0.1_3028/`. On an API target the OpenAPI spec IS the
+attack-surface map — no robots.txt folklore needed:
 
-```
-/search?q=
-/go?url=
-/fetch?url=
-/.env
-/admin
-/api/debug
+```bash
+curl -s http://127.0.0.1:3028/openapi.json | python3 -m json.tool | head -30
 ```
 
-> Pro tip: the real recon engine extracts the same list via `katana` + `gau`
-> + `waybackurls`. For real targets:
+AgentScope 2.0.13 documents ~97 API paths (sessions, agents, messages,
+knowledge bases, workspaces …) — exactly the inventory you would want in
+hand before touching a real authorized program.
+
+> Pro tip: for web (non-API) targets the recon engine extracts the same kind
+> of surface via `katana` + `gau` + `waybackurls`. For real targets:
 > ```bash
 > bash rhodawk/tools/recon_engine.sh target.com
 > ```
 
 ---
 
-## E. Hunt — find each bug (2 min)
+## E. See the fail-closed gates (30 sec)
 
-We'll probe each endpoint with a single `curl` and note the verdict. In a
-real engagement you'd run `bash rhodawk/tools/vuln_scanner.sh recon/target` instead
-of doing it by hand — that's the same probes, batched.
-
-### 1. Reflected XSS — `/search?q=`
-
-```bash
-curl -s "http://127.0.0.1:8080/search?q=<script>alert(1)</script>" | grep -i script
-```
-
-Expected:
-
-```html
-<h2>Results for: <script>alert(1)</script></h2>
-```
-
-The payload comes back inside the HTML body **unescaped**. That's reflected
-XSS, **High** severity.
-
-### 2. Open redirect — `/go?url=`
+The lab has **no planted bugs** — it is a real, hardened service. What it
+gives you is a safe place to watch Rhodawk's fail-closed containment behave
+exactly as it will on a real engagement. Try to hunt WITHOUT a scope
+manifest first:
 
 ```bash
-curl -s -o /dev/null -w "HTTP %{http_code}  Location: %{redirect_url}\n" \
-  "http://127.0.0.1:8080/go?url=https://evil.example"
+rhodawk hunt nonexistent.example --fast
 ```
 
-Expected:
+Expected — the scan does not start:
 
 ```
-HTTP 302  Location: https://evil.example/
+[-] SCOPE BLOCK: no scope authority for hunt — the vuln scanner requires a
+    compiled scope manifest, so the recon phase was NOT started
+    (0 packets sent, 0 tools executed).
 ```
 
-The server happily redirects to any external host — perfect phishing primitive,
-chain it into an OAuth flow and you have account takeover. **Medium** standalone,
-**Critical** when chained.
-
-### 3. SSRF — `/fetch?url=`
+Now with the lab manifest from step D in place:
 
 ```bash
-curl -s "http://127.0.0.1:8080/fetch?url=http://127.0.0.1:8080/.env" | head -3
+rhodawk hunt 127.0.0.1:3028 --fast
 ```
 
-Expected:
-
 ```
-APP_NAME=demo-lab.rhodawkai.test
-DB_HOST=db.internal.demo-lab.rhodawkai.test
-DB_USER=admin
+[*] Scope gate: compiled manifest verified (~/.rhodawk/recon/agentscope-lab/scope/compiled_scope.json)
 ```
 
-The server fetched a URL **on our behalf** with no allowlist. On AWS that's
-one request from stealing IAM creds:
+That contrast is the whole containment contract in two commands: **no
+manifest → zero packets; verified manifest → the scanner runs, rate-limited
+to the ceiling exported from the manifest**. The same gates hold everywhere —
+the SHA-256 scope manifest check, the loopback SSRF denylist, and the
+3-plane enclave containment are never weakened for the lab (or for anything
+else).
+
+## F. Validate a finding — the 4-gate checklist
+
+When your first real bug lands (from an authorized program — never from the
+lab; there is nothing planted to find there), the validator turns a raw
+finding into a submission-ready report:
 
 ```bash
-# What you'd run on a real AWS-hosted target:
-curl "http://target.com/fetch?url=http://169.254.169.254/latest/meta-data/iam/security-credentials/"
-```
-
-**Critical** in a cloud environment.
-
-### 4. Exposed secrets file — `/.env`
-
-```bash
-curl -s http://127.0.0.1:8080/.env
-```
-
-Expected:
-
-```
-APP_NAME=demo-lab.rhodawkai.test
-DB_PASSWORD=hunter2-super-secret
-AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE
-AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
-JWT_SIGNING_KEY=please-rotate-me-prod-2025
-```
-
-A live AWS key and the JWT signing secret. **This is the bug we'll
-validate and report** — the highest-impact one. **Critical**.
-
-### 5. Unauthed admin — `/admin`
-
-```bash
-curl -s -o /dev/null -w "HTTP %{http_code}\n" http://127.0.0.1:8080/admin
-```
-
-Expected: `HTTP 200`. No auth, no session, no CSRF token. **High**.
-
-### 6. Debug info disclosure — `/api/debug`
-
-```bash
-curl -s http://127.0.0.1:8080/api/debug | head -10
-```
-
-Expected JSON dump with version, host, port, env vars, and **feature flags**
-(`beta_admin: true` — a hint there's more admin surface to find). **Medium**.
-
----
-
-## F. Validate the .env leak (60 sec)
-
-Six findings is too many to report at once — pick the most-paid one. We'll
-run the validator against the .env exposure:
-
-```bash
-python3 rhodawk/tools/validate.py --program demo-lab
+python3 rhodawk/tools/validate.py --program agentscope-lab
 ```
 
 The validator walks you through the **4-gate checklist** and **CVSS 3.1**
-scoring. Sample answers for this bug:
+scoring. Honest answers or the report is trash:
 
-| Gate          | Answer                                                                 |
+| Gate          | Answer honestly                                                       |
 |---------------|------------------------------------------------------------------------|
-| Is it real?   | Yes — reproducible with one curl                                       |
-| In scope?     | Yes — main webapp, no exclusion                                        |
-| Exploitable?  | Yes — AWS key + JWT secret = immediate full compromise                 |
-| Not a dup?    | Confirmed by searching the program's Hacktivity (none for `/.env`)     |
-| Vuln type     | "Sensitive Information Disclosure"                                     |
-| Endpoint      | `/.env`                                                                |
+| Is it real?   | Reproduce it end-to-end before answering yes                           |
+| In scope?     | Check the program policy — main webapp vs. exclusions                  |
+| Exploitable?  | Impact beats mechanism: what can an attacker actually do?              |
+| Not a dup?    | Search the program's Hacktivity / disclosed reports first              |
+| Vuln type     | The program's taxonomy (e.g. "Sensitive Information Disclosure")       |
+| Endpoint      | Full URL + parameter                                                   |
 
 It writes a report skeleton (`findings/<vuln>-<endpoint>.md`) with CVSS
 metrics already filled in.
@@ -267,12 +212,17 @@ $EDITOR findings/sensitive-disclosure-env.md
 ## H. Tear down (5 sec)
 
 ```bash
-# In the server terminal:
+# In the lab terminal:
 Ctrl+C
+
+# (Docker variant)
+docker compose -f lab/agentscope/docker-compose.yml down
 ```
 
-That's it — nothing is persisted to disk. Re-run `python3 serve.py` any
-time you want to repeat the walkthrough.
+Lab state lives only under `lab/agentscope/data/` (gitignored — the SQLite db
+and agent workspaces). Remove it any time with `./uninstall_tools.sh` or
+`rm -rf lab/agentscope/data`; re-run `./lab/agentscope/start.sh` whenever you
+want to repeat the walkthrough.
 
 ---
 
@@ -292,7 +242,7 @@ Same banner, same workflow line, every step.
 ## Where to go next
 
 - `bash rhodawk/tools/external_arsenal.sh --install-hint <tool>` to add scanners
-  the demo skipped (nuclei, ffuf, dalfox — see the install table).
+  the lab walkthrough skipped (nuclei, ffuf, dalfox — see the install table).
 - `/scope-aggregate <program>` to pull every in-scope asset across H1,
   Bugcrowd, Intigriti, YWH, and Immunefi in one shot.
 - `skills/bb-methodology/SKILL.md` for the 5-phase hunting workflow
