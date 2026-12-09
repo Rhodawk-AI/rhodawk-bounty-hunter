@@ -198,6 +198,13 @@ def test_b2_server_version_resolves_in_plain_clone():
     """On a plain clone (no editable install), server.py must still resolve
     the real package version — the old _REPO off-by-one left `import
     rhodawk` dead and fell back to the stale "0.1.0"."""
+    # BUG-1 follow-up (PR #50 CI): server.py fails closed (SystemExit 2)
+    # without the OPTIONAL `mcp` SDK, and this probe strips the child env
+    # down to PATH/HOME — so an SDK exposed only via PYTHONPATH / user-site
+    # was invisible to the subprocess and the test FAILED instead of
+    # skipping. Skip on the same contract as the other MCP suites, and
+    # preserve PYTHONPATH below so a legitimately path-exposed SDK works.
+    pytest.importorskip("mcp.server")
     probe = (
         "import importlib.util, json, sys\n"
         f"spec = importlib.util.spec_from_file_location('b2srv', '{MCP_DIR / 'server.py'}')\n"
@@ -206,10 +213,17 @@ def test_b2_server_version_resolves_in_plain_clone():
         "sys.stdout.write(json.dumps({'v': m._SERVER_VERSION,\n"
         "                             'repo_ok': (m._REPO / 'pyproject.toml').is_file()}))\n"
     )
+    # Minimal env ALLOWLIST on purpose — never pass os.environ wholesale
+    # into a child process (it can carry tokens/keys). PYTHONPATH is the
+    # one deliberate addition: it is a module search path, not a secret,
+    # and dropping it broke SDK discovery for venv/user-site installs.
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+           "HOME": "/tmp"}
+    if os.environ.get("PYTHONPATH"):
+        env["PYTHONPATH"] = os.environ["PYTHONPATH"]
     proc = subprocess.run([sys.executable, "-c", probe], cwd=str(REPO),
                           capture_output=True, text=True, timeout=120,
-                          env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                               "HOME": "/tmp"})
+                          env=env)
     assert proc.returncode == 0, proc.stderr[-400:]
     data = json.loads(proc.stdout)
     assert data["repo_ok"], "_REPO must point at the repository root (B-2)"

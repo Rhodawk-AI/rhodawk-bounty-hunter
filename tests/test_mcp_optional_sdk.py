@@ -117,6 +117,25 @@ class TestCollectionSurvivesMissingMcpSdk:
         err = capsys.readouterr().err
         assert "pip install 'mcp>=2.2.0'" in err
 
+    def test_b2_plain_clone_probe_skips_without_sdk(self):
+        """PR #50 CI follow-up: the B-2 subprocess version probe in
+        tests/test_security_audit_hardening.py must guard itself with
+        pytest.importorskip('mcp.server') — its child env is a deliberate
+        allowlist, so a PYTHONPATH-exposed SDK used to be invisible to the
+        subprocess and the test failed instead of skipping. The allowlist
+        must stay (no wholesale os.environ pass-through: secrets), with
+        PYTHONPATH as the one preserved path variable."""
+        src = (REPO_ROOT / "tests" / "test_security_audit_hardening.py") \
+            .read_text(encoding="utf-8")
+        start = src.find("def test_b2_server_version_resolves_in_plain_clone")
+        assert start != -1
+        body = src[start:src.find("\ndef ", start + 1)]
+        assert 'pytest.importorskip("mcp.server")' in body, \
+            "b2 plain-clone probe lost its optional-SDK skip guard"
+        assert 'env["PYTHONPATH"] = os.environ["PYTHONPATH"]' in body
+        assert "env=os.environ" not in body, \
+            "probe must not leak the full parent environment (secrets) into the child"
+
 
 class TestDependencyDeclarationsConsistent:
     def test_requirements_txt_mirrors_pyproject_core_deps(self):
