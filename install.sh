@@ -27,7 +27,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # project the operator is IN ($INVOKED_CWD/.claude, .opencode, ...), never
 # to the repo checkout; when invoked from inside the repo, $INVOKED_CWD
 # already equals $SCRIPT_DIR, which is the documented fallback.
-INVOKED_CWD="$PWD"
+# v2.3.4 QA (Issue 4, Python 3.11 verification): use the `pwd` builtin rather
+# than the inherited $PWD env var — a stale/exported PWD (e.g. a parent shell
+# that `export PWD`'d an old dir, or `env -i` runs) used to anchor --project
+# installs to the wrong directory. `$(pwd)` always reflects the process's
+# actual working directory.
+INVOKED_CWD="$(pwd)"
 cd "$SCRIPT_DIR"
 
 # ── v2.0.0 data-directory migration: pre-2.0 home -> ~/.rhodawk ──────────

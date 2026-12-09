@@ -66,35 +66,39 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# ── Python >= 3.12 (the pinned lab SDK's floor) ──────────────────────────────
+# ── Locate the interpreter ───────────────────────────────────────────────────
 # v2.3.4 QA (Issue 3): the pinned SDK set pulls av==19.0.2 via aiortc, and
 # av/aiortc 19.x publishes wheels ONLY for Python >= 3.12 — on 3.11 the SDK
 # install fails with "No matching distribution found for av==19.0.2
-# (Requires-Python >=3.12)". Refuse older interpreters BEFORE any venv/pip
-# work so the operator gets this one-line reason instead of a pip traceback.
+# (Requires-Python >=3.12)". The version gate below refuses older interpreters
+# BEFORE any venv/pip work so the operator gets this one-line reason instead
+# of a pip traceback. $PY is located first because the stdlib-only pre-flight
+# right below needs an interpreter to run serve_lab.py.
 PY="$(command -v python3.13 || command -v python3.12 || command -v python3.11 || command -v python3 || true)"
 if [ -z "$PY" ]; then
   echo "[agentscope-lab] python3 not found on PATH — install Python 3.12+ first" >&2
   exit 1
 fi
+
+# ── Pre-flight bind/port validation (stdlib-only, BEFORE the version gate) ────
+# serve_lab.py --print-bind resolves and validates --port/--host (8080
+# reserved for `rhodawk proxy start`, loopback-only bind, 1-65535 range)
+# WITHOUT importing the SDK — so a bad port fails fast (exit 2) on EVERY
+# interpreter (3.11 and 3.12+ alike), before the version gate or any venv/pip
+# work. QA Issue 3 (Python 3.11 verification): the gate used to run first, so
+# `--port 8080` on 3.11 exited 1 with the SDK-floor message instead of the
+# reserved-port message. Skipped for --install-only (no server is started).
+if [ "$INSTALL_ONLY" = 0 ]; then
+  "$PY" "$SCRIPT_DIR/serve_lab.py" --print-bind "$@" >/dev/null || exit $?
+fi
+
+# ── Python >= 3.12 (the pinned lab SDK's floor) ──────────────────────────────
 if ! "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)'; then
   "$PY" --version >&2
   echo "[agentscope-lab] the pinned lab SDK (agentscope==2.0.13 -> av==19.0.2 via aiortc) requires Python >= 3.12" >&2
   echo "[agentscope-lab] (av/aiortc 19.x publishes no wheels for 3.11 or older — the SDK install fails there)." >&2
   echo "[agentscope-lab] Re-run with a 3.12+ interpreter (e.g. python3.12 / python3.13 on PATH)." >&2
   exit 1
-fi
-
-# ── Pre-flight bind/port validation (stdlib-only, BEFORE venv/pip work) ──────
-# serve_lab.py --print-bind resolves and validates --port/--host (8080
-# reserved for `rhodawk proxy start`, loopback-only bind, 1-65535 range)
-# WITHOUT importing the SDK — so a bad port fails fast (exit 2) before the
-# venv is created or any SDK pip install runs. QA Issue 3: the old ordering
-# attempted the (on 3.11 doomed) SDK install FIRST and only refused :8080 at
-# exec time. Skipped for --install-only (no server is started, so there is
-# nothing to validate).
-if [ "$INSTALL_ONLY" = 0 ]; then
-  "$PY" "$SCRIPT_DIR/serve_lab.py" --print-bind "$@" >/dev/null || exit $?
 fi
 
 # ── Isolated venv (PEP 668-safe: bare pip outside a venv fails on

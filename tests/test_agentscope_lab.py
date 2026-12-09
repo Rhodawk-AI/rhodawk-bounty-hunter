@@ -296,17 +296,20 @@ def test_start_sh_enforces_python_3_12_floor():
 
 def test_start_sh_preflight_runs_before_venv_and_pip_work():
     """Static ordering pin: the stdlib-only --print-bind validation sits
-    right after arg parsing, guarded for --install-only, and BEFORE both the
-    venv creation and the pinned-SDK pip install."""
+    right after arg parsing (guarded for --install-only) and ABOVE the
+    Python >= 3.12 version gate — so --port 8080 exits 2 with the
+    reserved-port message on 3.11 and 3.12+ alike, BEFORE the version gate
+    or any venv / pip work."""
     text = START_SH.read_text(encoding="utf-8")
     preflight = text.index('--print-bind "$@" >/dev/null || exit $?')
     guard = text.index('if [ "$INSTALL_ONLY" = 0 ]; then')
     floor = text.index("sys.version_info >= (3, 12)")
     venv = text.index('-m venv "$LAB_VENV"')
     pip = text.index("pip install --quiet")
-    assert guard < preflight < venv < pip, \
-        "the port validation must run BEFORE venv creation / SDK pip install"
-    assert floor < preflight, "the Python floor check precedes the pre-flight"
+    assert guard < preflight < floor < venv < pip, \
+        "the port validation must run BEFORE the version gate, venv creation and SDK pip install"
+    assert preflight < floor, \
+        "the pre-flight must precede the Python >= 3.12 floor check (3.11 still exits 2 on :8080)"
     # the validation is skipped when --install-only is set (no server started)
     assert text.index("INSTALL_ONLY=1") < guard
 
