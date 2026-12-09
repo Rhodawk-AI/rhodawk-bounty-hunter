@@ -35,6 +35,8 @@ Flags are forwarded to serve_lab.py (see: python3 lab/agentscope/serve_lab.py --
   --port N        TCP port (default 3028; AGENTSCOPE_PORT env also works)
   --host ADDR     loopback-only bind (127.0.0.1/localhost; default 127.0.0.1)
   --print-bind    resolve and print "host:port", then exit (no server)
+  --install-only  provision the venv + pinned SDK, then exit WITHOUT
+                  starting the server (install_tools.sh --agentscope-lab)
 
 Docker alternative:  docker compose -f lab/agentscope/docker-compose.yml up -d
                      (host exposure stays 127.0.0.1-only via the port mapping)

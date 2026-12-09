@@ -43,7 +43,7 @@ def _wait(host, port, timeout=8.0):
 
 def check_demo_hardened(host="127.0.0.1", port=8095) -> dict:
     # Boot the internal hardened fixture directly — self-contained stdlib
-    # script, so no PYTHONPATH seeding and no serve.py hop.
+    # script, so no PYTHONPATH seeding and no launcher hop.
     env = {**os.environ, "BENCH_FIXTURE_HOST": host, "BENCH_FIXTURE_PORT": str(port)}
     proc = subprocess.Popen(
         [sys.executable, os.path.join(_REPO, "tests", "benchmark", "_hardened_fixture.py")],
