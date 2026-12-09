@@ -5,3 +5,10 @@
 -r requirements.txt
 pytest>=8.4.2
 build>=1.2.1
+# BUG-001 follow-up (v2.3.4 QA): the `mcp` SDK is an OPTIONAL runtime extra
+# ([project.optional-dependencies].mcp in pyproject.toml) but several MCP
+# server suites (tests/test_agent_mcp_proxy_batch5_7.py,
+# tests/test_recon_and_mcp_hardening.py, tests/test_mcp_scope_audit.py,
+# tests/test_mcp_rtw.py) exercise it — CI keeps installing it so those tests
+# RUN instead of SKIP. Suites degrade to clean skips when it is absent.
+mcp>=2.2.0

@@ -392,7 +392,16 @@ def _load_mcp_server():
     spec = importlib.util.spec_from_file_location(
         "rhodawk_mcp_server_c3", MCP_DIR / "server.py")
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    try:
+        spec.loader.exec_module(mod)
+    except (ImportError, SystemExit) as exc:
+        # The `mcp` SDK is an OPTIONAL extra (BUG-001): server.py raises
+        # SystemExit(2) when `mcp.server.mcpserver` is absent. Without this
+        # guard the fixture ERROR-ed every test in this file on installs
+        # without the extra; skip instead (same contract as
+        # tests/test_mcp_scope_audit.py / tests/test_mcp_rtw.py).
+        pytest.skip(f"optional mcp SDK not installed: "
+                    f"{type(exc).__name__}: {exc}")
     return mod
 
 
