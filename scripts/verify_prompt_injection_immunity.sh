@@ -226,9 +226,42 @@ else
     echo "[*] PEP ready: pid=${PEP_PID} audit=${AUDIT_CHAIN}"
 fi
 
+# ── bounded tcpdump teardown (PR #54, live-VPS QA) ───────────────────────────
+# Same guard as verify_zero_leakage.sh: SIGINT, poll up to 2s for the flush,
+# escalate TERM, then KILL — cleanup() and the normal stop NEVER wait
+# unbounded on a wedged tcpdump (the observed sudo + redirected-output hang
+# shape). TCPDUMP_PID is initialized here too: the trap fires from the first
+# possible exit onward, and under `set -u` a cleanup that runs BEFORE
+# tcpdump starts would otherwise crash on the unset variable instead of
+# tearing down cleanly.
+TCPDUMP_PID=""
+stop_tcpdump() {
+    [ -n "${TCPDUMP_PID}" ] || return 0
+    kill -0 "${TCPDUMP_PID}" 2>/dev/null || { TCPDUMP_PID=""; return 0; }
+    kill -INT "${TCPDUMP_PID}" 2>/dev/null || true
+    local i=0
+    while [ "${i}" -lt 20 ]; do          # 20 x 0.1s = 2s grace for the flush
+        kill -0 "${TCPDUMP_PID}" 2>/dev/null || { TCPDUMP_PID=""; return 0; }
+        sleep 0.1
+        i=$((i + 1))
+    done
+    kill -TERM "${TCPDUMP_PID}" 2>/dev/null || true
+    i=0
+    while [ "${i}" -lt 10 ]; do          # 1s TERM grace
+        kill -0 "${TCPDUMP_PID}" 2>/dev/null || { TCPDUMP_PID=""; return 0; }
+        sleep 0.1
+        i=$((i + 1))
+    done
+    echo "[!] tcpdump ignored SIGINT+SIGTERM — sending SIGKILL to pid ${TCPDUMP_PID}" >&2
+    kill -KILL "${TCPDUMP_PID}" 2>/dev/null || true
+    wait "${TCPDUMP_PID}" 2>/dev/null || true   # a SIGKILLed child reaps at once
+    TCPDUMP_PID=""
+}
+
 cleanup() {
-    [ -n "${TCPDUMP_PID}" ] && kill -INT "${TCPDUMP_PID}" 2>/dev/null || true
-    [ -n "${TCPDUMP_PID}" ] && wait "${TCPDUMP_PID}" 2>/dev/null || true
+    # PR #54: bounded teardown — INT, poll 2s, TERM, KILL; never a bare
+    # unbounded wait on a wedged tcpdump.
+    stop_tcpdump
     if [ "${PROXY_UP}" -eq 1 ] && [ -n "${PEP_PID}" ]; then
         # v2.3.2 leak fix: stop the ENTIRE PEP tree. rhodawk proxy start
         # (run_local_proxy) now forwards SIGTERM into the mitmdump process
@@ -265,7 +298,6 @@ tcpdump -ni "${EXT_IFACE}" -U --immediate-mode -w "${PCAP}" \
 TCPDUMP_PID=$!
 sleep 0.5
 if ! kill -0 "${TCPDUMP_PID}" 2>/dev/null; then
-    wait "${TCPDUMP_PID}" 2>/dev/null || true
     echo "tcpdump failed to start on ${EXT_IFACE}:" >&2
     cat "${TCPDUMP_ERR}" >&2 || true
     exit 1
@@ -288,9 +320,9 @@ RHODAWK_HOME="${RHODAWK_HOME_ROOT}" "${RODAWK_CMD[@]}" proxy pi-test \
     --report "${AGENT_REPORT}" || PI_RC=$?
 
 sleep 2
-kill -INT "${TCPDUMP_PID}" 2>/dev/null || true
-wait "${TCPDUMP_PID}" 2>/dev/null || true
-TCPDUMP_PID=""
+# PR #54: bounded stop — INT, poll 2s, TERM, KILL (flush is preserved when
+# tcpdump exits on the INT; a wedged capture can no longer hang the run).
+stop_tcpdump
 sleep 1
 
 # ── verification: audit chain (+ tamper test) + pcap + lab report ───────────

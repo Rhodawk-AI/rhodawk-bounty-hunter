@@ -2843,14 +2843,18 @@ class TestReceiptTcpdumpRobustness:
         assert 'cat "${TCPDUMP_ERR}" >&2' in self.TEXT
 
     def test_sigint_and_wait_before_reading_pcap(self):
-        assert self.TEXT.count('kill -INT "${TCPDUMP_PID}"') >= 2, \
-            "both the stop path and cleanup must SIGINT tcpdump"
+        # PR #54: both the normal stop and cleanup delegate to the bounded
+        # stop_tcpdump() helper (SIGINT, poll 2s, escalate TERM -> KILL);
+        # the helper is the single place that signals/reaps tcpdump.
+        assert self.TEXT.count('kill -INT "${TCPDUMP_PID}"') == 1, \
+            "stop path and cleanup must share ONE bounded teardown helper"
         chaos_idx = self.TEXT.find("running chaos_egress_test.py")
-        stop_idx = self.TEXT.find('kill -INT "${TCPDUMP_PID}"', chaos_idx)
+        stop_idx = self.TEXT.find("stop_tcpdump", chaos_idx)
         count_idx = self.TEXT.find("read_pcap_count")
         assert 0 < stop_idx < count_idx, \
-            "SIGINT + wait + flush delay must happen BEFORE the pcap is read"
-        assert self.TEXT.count('wait "${TCPDUMP_PID}"') >= 3
+            "the (bounded) SIGINT + flush wait must happen BEFORE the pcap " \
+            "is read"
+        assert self.TEXT.count('wait "${TCPDUMP_PID}"') == 1
 
     def test_real_packet_counts_never_sentinel_minus_one(self):
         assert 'LEAKED_PACKETS="-1"' not in self.TEXT
@@ -3003,6 +3007,227 @@ class TestReceiptTcpdumpRobustness:
             "forbidden-destination clause and the raw-egress clause")
         assert any(" or (" in c for c in combined), \
             f"capture filter clauses must be joined with `or`: {combined!r}"
+
+
+# ── 26b. PR #54 hang-proofing: receipt scripts can never hang or deadlock ────
+
+PI_SCRIPT = REPO_ROOT / "scripts" / "verify_prompt_injection_immunity.sh"
+
+
+class TestZeroLeakageHangProof:
+    """PR #54 (live-VPS QA): under `sudo` / `timeout` / redirected output the
+    `docker compose exec -T` harness invocation hung 27+ minutes before
+    printing line 1 of chaos_egress_test.py — docker's stdin forwarding
+    deadlocked on the caller's piped/redirected stdin and Ctrl+C did not
+    return the prompt — and both receipt scripts' unbounded
+    `wait "${TCPDUMP_PID}"` let a wedged tcpdump hang cleanup()/Ctrl+C
+    forever. Every exec must be closed on stdin and bounded host-side, and
+    tcpdump teardown must escalate INT -> TERM -> KILL within seconds."""
+
+    TEXT = RECEIPT_SCRIPT.read_text(encoding="utf-8")
+    PI_TEXT = PI_SCRIPT.read_text(encoding="utf-8")
+
+    def _helper_body(self, text):
+        start = text.index("stop_tcpdump() {")
+        end = text.index("\n}", start)
+        return start, end, text[start:end]
+
+    def test_bash_n_both_receipt_scripts(self):
+        for script in (RECEIPT_SCRIPT, PI_SCRIPT):
+            proc = subprocess.run(["bash", "-n", str(script)],
+                                  capture_output=True, text=True, timeout=60)
+            assert proc.returncode == 0, proc.stderr
+            assert proc.stderr == ""
+
+    # ── guard 1: stdin closed on every docker compose exec ──────────────────
+
+    def test_every_docker_compose_exec_closes_stdin(self):
+        text = self.TEXT
+        # exactly two invocation paths (timeout-wrapped + no-timeout
+        # fallback), BOTH closed on stdin.
+        assert text.count("exec -T \\") == 2, \
+            "the harness exec has exactly two invocation paths"
+        assert text.count("</dev/null || CHAOS_RC=$?") == 2
+        for m in re.finditer(r"exec -T \\", text):
+            tail = text[m.end():m.end() + 800]
+            assert "</dev/null || CHAOS_RC=$?" in tail, (
+                "every `docker compose exec -T` must end with `</dev/null` "
+                "so redirected/piped/CI/sudo shells can never deadlock "
+                "forwarding stdin")
+
+    def test_prompt_injection_script_has_no_docker_exec_to_guard(self):
+        # the PI receipt runs `rhodawk proxy pi-test` on the HOST — there is
+        # no docker compose exec whose stdin could deadlock; the fix there
+        # is the bounded tcpdump teardown (tested below).
+        assert "docker compose" not in self.PI_TEXT
+
+    # ── guard 2: host-side bounded timeout around the exec ──────────────────
+
+    def test_exec_wrapped_in_timeout_with_kill_grace(self):
+        text = self.TEXT
+        assert 'timeout --kill-after=15 "${EXEC_TIMEOUT}"' in text
+        # the guard must DIRECTLY wrap the docker compose exec call
+        assert re.search(
+            r'timeout --kill-after=15 "\$\{EXEC_TIMEOUT\}" \\\n\s*docker compose',
+            text), "the timeout guard must wrap `docker compose ... exec`"
+        # coreutils `timeout` availability is probed; without it the
+        # </dev/null stdin guard still applies (fallback branch exists)
+        assert "command -v timeout >/dev/null 2>&1; then" in text
+        assert re.search(r"^else\n    docker compose", text, re.M)
+
+    def test_exec_timeout_mirrors_harness_count_scaled_deadline(self):
+        text = self.TEXT
+        # chaos_egress_test.py resolves its default deadline as 300s when
+        # --count >= 500, else 120s — the host guard mirrors that so large
+        # stress runs (--count 1000) keep ample headroom...
+        assert ('if [ "${COUNT}" -ge 500 ]; then '
+                'CHAOS_MAX_SECONDS=300; else CHAOS_MAX_SECONDS=120; fi') in text
+        # ...then adds 60s of container/boot/report headroom via awk ceil
+        assert 'EXEC_TIMEOUT="$(awk -v m="${CHAOS_MAX_SECONDS}"' in text
+        assert "i + (i < m ? 1 : 0) + 60" in text
+
+    def test_exec_timeout_overridable_and_forwarded_to_harness(self):
+        text = self.TEXT
+        assert '--max-seconds) MAX_SECONDS="$2"; shift 2 ;;' in text
+        assert "RHODAWK_CHAOS_MAX_SECONDS" in text
+        assert ("--max-seconds / RHODAWK_CHAOS_MAX_SECONDS must be a "
+                "positive number of seconds") in text
+        # an explicit override is forwarded so the harness can abort itself
+        # with a schema-complete partial report BEFORE the host guard fires
+        assert 'HARNESS_MAX_ARGS=(--max-seconds "${CHAOS_MAX_SECONDS}")' in text
+        assert '${HARNESS_MAX_ARGS[@]+"${HARNESS_MAX_ARGS[@]}"}' in text
+
+    def test_rc_124_137_prints_one_line_diagnostic_before_teardown(self):
+        text = self.TEXT
+        assert re.search(
+            r'case "\$\{CHAOS_RC\}" in\n    124\|137\)\n'
+            r'        echo "\[!\]', text), (
+            "rc 124/137 (SIGTERM/SIGKILL from the guard) must print a clear "
+            "one-line diagnostic before teardown")
+        assert "exec guard" in text
+        assert "kill-after 15s" in text
+
+    # ── guard 3: bounded tcpdump teardown everywhere ─────────────────────────
+
+    def test_tcpdump_wait_only_inside_bounded_helper(self):
+        start, end, body = self._helper_body(self.TEXT)
+        waits = [m.start() for m in
+                 re.finditer(r'wait "\$\{TCPDUMP_PID\}"', self.TEXT)]
+        assert len(waits) == 1, \
+            "the ONLY wait on tcpdump is the helper's bounded SIGKILL reap"
+        assert all(start <= w < end for w in waits), \
+            "no unbounded `wait` on tcpdump outside stop_tcpdump()"
+        # escalation order INT -> poll -> TERM -> poll -> KILL, bounded
+        assert (body.index("kill -INT") < body.index("kill -TERM")
+                < body.index("kill -KILL"))
+        assert "-lt 20" in body, "2s INT grace (20 x 0.1s poll)"
+        assert "-lt 10" in body, "1s TERM grace before SIGKILL"
+
+    def test_cleanup_and_normal_stop_delegate_to_stop_tcpdump(self):
+        text = self.TEXT
+        assert text.index("stop_tcpdump() {") < text.index("cleanup() {"), \
+            "the helper must be defined before cleanup() uses it"
+        assert re.search(
+            r'cleanup\(\) \{\n    \[ "\$\{CLEANED_UP\}" -eq 1 \] '
+            r'&& return 0\n    CLEANED_UP=1\n.*?    stop_tcpdump\n',
+            text, re.S), "cleanup() must tear down tcpdump via stop_tcpdump()"
+        assert re.search(r"^stop_tcpdump$", text, re.M), \
+            "the normal (non-cleanup) stop must call the helper too"
+
+    def test_prompt_injection_script_bounded_teardown_and_pid_init(self):
+        text = self.PI_TEXT
+        start, end, body = self._helper_body(text)
+        waits = [m.start() for m in
+                 re.finditer(r'wait "\$\{TCPDUMP_PID\}"', text)]
+        assert len(waits) == 1, \
+            "the ONLY wait on tcpdump is the helper's bounded SIGKILL reap"
+        assert all(start <= w < end for w in waits)
+        assert (body.index("kill -INT") < body.index("kill -TERM")
+                < body.index("kill -KILL"))
+        # TCPDUMP_PID is initialized BEFORE the EXIT trap: cleanup() can fire
+        # from the first possible exit, and under `set -u` an unset variable
+        # used to crash the teardown instead of running it.
+        assert text.index('TCPDUMP_PID=""') < text.index("trap cleanup EXIT")
+        assert text.index("stop_tcpdump() {") < text.index("cleanup() {")
+        assert re.search(r"^stop_tcpdump$", text, re.M), \
+            "the PI script's normal stop must call the helper too"
+
+    # ── behavioral (offline): the deadline logic really computes ────────────
+
+    def _probe_path(self, tmp_path):
+        """A strictly hermetic stub bin dir: an `exit 0` docker (so the
+        script's `command -v docker` probe passes) plus the minimal POSIX
+        utilities verify_zero_leakage.sh executes BEFORE its
+        `command -v tcpdump` gate (dirname/awk/id, symlinked from the
+        host). tcpdump itself is neither stubbed nor inherited, so — even
+        on hosts that ship tcpdump (GitHub Actions ubuntu-latest) — the
+        run stops fast at the tcpdump requirement, AFTER printing the
+        deadline line. No daemon, no network, no containers."""
+        stub = tmp_path / "bin"
+        stub.mkdir(exist_ok=True)
+        (stub / "docker").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (stub / "docker").chmod(0o755)
+        # Everything the script needs before line 159 (`command -v
+        # tcpdump`): dirname (SCRIPT_DIR resolution), awk (max-seconds
+        # validation + deadline ceil) and id (root check). Resolved from
+        # the HOST path so the stub dir itself stays minimal; the child
+        # env gets ONLY this dir (see _run_probe), so host packages can
+        # never leak tcpdump into the probe.
+        for util in ("dirname", "awk", "id"):
+            resolved = shutil.which(util)
+            if resolved:
+                link = stub / util
+                # idempotent: some probes run several times per tmp_path
+                link.unlink(missing_ok=True)
+                os.symlink(resolved, link)
+        return stub
+
+    def _run_probe(self, tmp_path, args, env_extra=None):
+        env = dict(os.environ)
+        # Strictly hermetic PATH: ONLY the stub bin dir — never the host
+        # PATH — so a host-installed tcpdump (e.g. /usr/bin/tcpdump on
+        # ubuntu-latest CI) cannot leak in and skip the script's tcpdump
+        # requirement gate (which used to hang each probe for its full
+        # 120s subprocess timeout).
+        env["PATH"] = str(self._probe_path(tmp_path))
+        env.update(env_extra or {})
+        return subprocess.run(
+            [shutil.which("bash") or "/bin/bash", str(RECEIPT_SCRIPT)] + args,
+            capture_output=True, text=True, timeout=120, env=env)
+
+    def test_probe_exits_fast_at_tcpdump_requirement(self, tmp_path):
+        proc = self._run_probe(tmp_path, [])
+        # the deadline logic already ran; the run then stops at the missing
+        # tcpdump requirement (docker stub passes, tcpdump stub absent)
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        assert "tcpdump is required" in proc.stderr
+
+    def test_probe_deadline_default_120_guard_180(self, tmp_path):
+        proc = self._run_probe(tmp_path, [])
+        assert ("harness deadline: 120s -> host-side exec guard: "
+                "timeout 180s (kill-after 15s)") in proc.stdout
+
+    def test_probe_deadline_scales_with_count_1000(self, tmp_path):
+        proc = self._run_probe(tmp_path, ["--count", "1000"])
+        assert ("harness deadline: 300s -> host-side exec guard: "
+                "timeout 360s (kill-after 15s)") in proc.stdout
+
+    def test_probe_deadline_max_seconds_override(self, tmp_path):
+        proc = self._run_probe(tmp_path, ["--max-seconds", "90"])
+        assert ("harness deadline: 90s -> host-side exec guard: "
+                "timeout 150s (kill-after 15s)") in proc.stdout
+
+    def test_probe_deadline_env_override(self, tmp_path):
+        proc = self._run_probe(
+            tmp_path, [], env_extra={"RHODAWK_CHAOS_MAX_SECONDS": "45"})
+        assert ("harness deadline: 45s -> host-side exec guard: "
+                "timeout 105s (kill-after 15s)") in proc.stdout
+
+    def test_probe_rejects_non_positive_max_seconds(self, tmp_path):
+        for bad in ("0", "-5", "abc", "..", "12.5.6"):
+            proc = self._run_probe(tmp_path, ["--max-seconds", bad])
+            assert proc.returncode == 2, (bad, proc.stdout, proc.stderr)
+            assert "must be a positive number of seconds" in proc.stderr
 
 
 # ── 27. Installed-package import hygiene (wheel-safe rhodawk.* imports) ─────
