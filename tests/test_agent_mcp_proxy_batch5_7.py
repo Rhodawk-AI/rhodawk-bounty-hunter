@@ -70,7 +70,21 @@ def _load_mcp_server():
                                                   str(target))
     mod = importlib.util.module_from_spec(spec)
     sys.modules["rhodawk_mcp_server_b57"] = mod
-    spec.loader.exec_module(mod)
+    try:
+        spec.loader.exec_module(mod)
+    except (ImportError, SystemExit) as exc:
+        # The `mcp` SDK is an OPTIONAL extra (pyproject [project.optional-
+        # dependencies].mcp since BUG-001): server.py raises SystemExit(2)
+        # when `mcp.server.mcpserver` is absent. Swallowing the failure here
+        # keeps pytest COLLECTION alive — executing server.py eagerly at
+        # module scope with the SDK missing previously aborted the whole
+        # suite with INTERNALERROR (SystemExit: 2). The MCP-dependent tests
+        # below skip via the module-level `mcp_server is None` mark.
+        sys.modules.pop("rhodawk_mcp_server_b57", None)
+        sys.modules.pop("server", None)
+        print(f"optional mcp SDK not installed — skipping MCP server tests "
+              f"({type(exc).__name__}: {exc})", file=sys.stderr)
+        return None
     return mod
 
 mcp_server = _load_mcp_server()
@@ -101,6 +115,8 @@ def _checker_for(manifest_path: Path):
 
 # ── B7-01: MCP honors exclude_patterns end-to-end ────────────────────────────
 
+@pytest.mark.skipif(mcp_server is None,
+                    reason="optional mcp SDK not installed")
 class TestB701McpExcludePatterns:
     def test_adapter_scope_check_with_manifest_checker_rejects_excluded(
             self, tmp_path):

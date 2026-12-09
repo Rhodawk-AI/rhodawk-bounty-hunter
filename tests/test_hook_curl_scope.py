@@ -39,12 +39,20 @@ def _manifest(tmp_path: Path, patterns: list[str]) -> str:
 
 def _run_hook(command: str, manifest: str | None = None, tool: str = "Bash"):
     payload = {"tool_name": tool, "tool_input": {"command": command}}
-    env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp",
-           "RHODAWK_HOME": "/tmp/hooktest-home"}
-    if manifest:
-        env["RHODAWK_SCOPE_MANIFEST"] = manifest
-    return subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload),
-                          capture_output=True, text=True, timeout=60, env=env)
+    # BUG-2 (v2.3.4 QA): RHODAWK_HOME previously pointed at the shared,
+    # never-cleaned /tmp/hooktest-home — every run of the suite leaked
+    # hook state into /tmp. A per-call TemporaryDirectory keeps the hook
+    # isolated and self-cleaning.
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="hooktest-home-") as home:
+        env = {"PATH": "/usr/bin:/bin", "HOME": home,
+               "RHODAWK_HOME": home}
+        if manifest:
+            env["RHODAWK_SCOPE_MANIFEST"] = manifest
+        return subprocess.run([sys.executable, str(HOOK)],
+                              input=json.dumps(payload),
+                              capture_output=True, text=True, timeout=60,
+                              env=env)
 
 
 @pytest.mark.parametrize("cmd", [
@@ -92,11 +100,15 @@ def test_no_manifest_loopback_fetch_still_allowed():
 
     env_cmd = "curl -s https://authorized-local-test.example.test/x"
     payload = {"tool_name": "Bash", "tool_input": {"command": env_cmd}}
-    env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp",
-           "RHODAWK_HOME": "/tmp/hooktest-home",
-           "RHODAWK_HOOK_ALLOW_UNSCOPED_FETCH": "1"}
-    proc2 = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload),
-                           capture_output=True, text=True, timeout=60, env=env)
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="hooktest-home-") as home:
+        env = {"PATH": "/usr/bin:/bin", "HOME": home,
+               "RHODAWK_HOME": home,
+               "RHODAWK_HOOK_ALLOW_UNSCOPED_FETCH": "1"}
+        proc2 = subprocess.run([sys.executable, str(HOOK)],
+                               input=json.dumps(payload),
+                               capture_output=True, text=True, timeout=60,
+                               env=env)
     assert proc2.returncode == 0, proc2.stderr[-300:]
 
 
