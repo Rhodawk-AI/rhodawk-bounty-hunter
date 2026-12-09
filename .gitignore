@@ -60,3 +60,6 @@ nmap-output/
 **/memory/leads/
 dist/
 build/
+
+# AgentScope lab runtime data (lab target db + agent workspaces)
+lab/agentscope/data/
