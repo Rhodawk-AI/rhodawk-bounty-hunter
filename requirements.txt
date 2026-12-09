@@ -1,2 +1,6 @@
+# Runtime requirements — MUST mirror [project].dependencies in pyproject.toml
+# (BUG-001, v2.3.3 QA: `mcp>=2.2.0` moved out of core deps into the optional
+# `[mcp]` extra; requirements.txt previously still pinned it as a hard
+# runtime dep, contradicting pyproject and dragging the SDK into every
+# install). Test-only dependencies live in requirements-dev.txt.
 requests>=2.34.2
-mcp>=2.2.0

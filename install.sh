@@ -483,11 +483,15 @@ install_claude() {
 
     echo ""
     echo "Start hunting:"
-    echo "  claude"
-    echo "  claude help"
-    echo "  claude recon target.com"
-    echo "  /recon target.com"
-    echo "  /hunt target.com"
+    # BUG-6 (v2.3.4 QA): the old hint printed 'claude recon target.com' /
+    # 'claude hunt target.com' — not valid Claude Code CLI subcommands.
+    # The recon/hunt entry points are SLASH COMMANDS inside a Claude Code
+    # session, or plain `rhodawk` invocations in the terminal.
+    echo "  claude          # launch Claude Code, then run inside it:"
+    echo "    /recon target.com"
+    echo "    /hunt target.com"
+    echo "  rhodawk recon target.com   # direct terminal usage (no Claude Code)"
+    echo "  rhodawk hunt target.com    # direct terminal usage (no Claude Code)"
 }
 
 install_opencode() {
@@ -1259,11 +1263,41 @@ if [ "$NONINTERACTIVE" != "1" ] && [ -t 0 ] && [ -t 1 ] \
     else
         _vault_display="$HOME/.rhodawk/.env"
     fi
-    echo "  Writes $_vault_display (chmod 600). Press Enter to skip a field;"
-    echo "  skipped keys are stored blank for later editing."
-    echo ""
-    python3 "$SCRIPT_DIR/rhodawk/tools/credentials.py" --setup \
-        || echo "[!] credential bootstrap failed — run later: rhodawk setup"
+    # BUG-5 (v2.3.4 QA): re-running ./install.sh --agent <target> forced the
+    # user through the full 22-field credential wizard on EVERY invocation
+    # even though the vault was already populated (standalone → claude
+    # --project → mcp = 3 identical wizard rounds back to back). With an
+    # existing non-empty vault, ask ONCE and default to No: the vault is
+    # preserved and `rhodawk setup` reconfigures at any time. Interactive
+    # TTY runs only — --yes / --non-interactive (both set NONINTERACTIVE=1)
+    # and non-TTY runs never reach this branch (guard above is unchanged).
+    _run_credential_wizard=1
+    if [ -s "$_vault_display" ]; then
+        echo "  Existing credential vault found: $_vault_display"
+        # EOF (Ctrl+D) must not abort the installer under set -e — default
+        # to No, same degradation as every other prompt guard here. This
+        # branch only runs when stdin IS a TTY (guard above), so reading
+        # stdin answers the prompt directly.
+        printf '  Reconfigure credentials now? (y/N): '
+        _reconfig_reply=""
+        read -r _reconfig_reply \
+            || _reconfig_reply=""
+        case "$_reconfig_reply" in
+            [yY]|[yY][eE][sS])
+                ;;
+            *)
+                _run_credential_wizard=0
+                echo "  Keeping existing credentials (reconfigure anytime: rhodawk setup)"
+                ;;
+        esac
+    fi
+    if [ "$_run_credential_wizard" = "1" ]; then
+        echo "  Writes $_vault_display (chmod 600). Press Enter to skip a field;"
+        echo "  skipped keys are stored blank for later editing."
+        echo ""
+        python3 "$SCRIPT_DIR/rhodawk/tools/credentials.py" --setup \
+            || echo "[!] credential bootstrap failed — run later: rhodawk setup"
+    fi
 fi
 
 # ── Final closing summary — always the LAST block printed ─────────────────────
@@ -1290,8 +1324,12 @@ if [ "${DONE_BANNER:-0}" = "1" ]; then
     elif [ "$AGENT" = "claude" ]; then
         echo "  Done. RhodawkAI Bounty Hunter is ready for Claude Code:"
         echo ""
-        echo "    claude recon target.com"
-        echo "    claude hunt target.com"
+        # BUG-6 (v2.3.4 QA): 'claude recon/hunt' are not valid Claude Code
+        # CLI subcommands — the skills are slash commands inside a session.
+        echo "    claude                       # then run inside the session:"
+        echo "      /recon target.com"
+        echo "      /hunt target.com"
+        echo "    rhodawk recon target.com     # direct terminal usage"
         echo "    rhodawk doctor"
     elif [ "$AGENT" = "all" ]; then
         echo "  Done. All targets installed:"

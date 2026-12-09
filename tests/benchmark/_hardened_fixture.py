@@ -26,6 +26,7 @@ free ports per run).
 
 from __future__ import annotations
 
+import errno
 import html
 import ipaddress
 import json
@@ -234,9 +235,34 @@ class HardenedFixtureHandler(BaseHTTPRequestHandler):
         return self._send(*_html("<h1>404</h1>", 404))
 
 
+def _find_free_port() -> int:
+    """Ask the kernel for a free TCP port on HOST (used only in the
+    EADDRINUSE hint, so the suggested command actually works)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((HOST, 0))
+        return int(s.getsockname()[1])
+
+
 def main() -> int:
+    # Bind BEFORE announcing: printing "serving on ..." before the socket
+    # bind made a busy port lie to the user and then crash with a raw
+    # unhandled OSError traceback. Ported from the retired demo app's BUG-3
+    # fix (same contract, fixture naming/env vars).
+    try:
+        httpd = ThreadingHTTPServer((HOST, PORT), HardenedFixtureHandler)
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            print(
+                f"  [!] Port {PORT} on {HOST} is already in use — "
+                f"nothing started.\n"
+                f"      Re-run with a free port:\n"
+                f"          BENCH_FIXTURE_PORT={_find_free_port()} "
+                f"python3 tests/benchmark/_hardened_fixture.py",
+                file=sys.stderr,
+            )
+            return 1
+        raise
     print(f"  bench-hardened-fixture serving on http://{HOST}:{PORT}  (Ctrl+C to stop)\n")
-    httpd = ThreadingHTTPServer((HOST, PORT), HardenedFixtureHandler)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

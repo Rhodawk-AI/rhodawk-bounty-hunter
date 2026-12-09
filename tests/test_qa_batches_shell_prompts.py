@@ -54,9 +54,14 @@ def repo_copy(tmp_path_factory):
 
 class TestInstallShNonTtyStdout:
     @staticmethod
-    def _run_with_pty_stdin(cmd, cwd, timeout=90):
+    def _run_with_pty_stdin(cmd, cwd, home, timeout=90):
         """Run cmd with stdin on a REAL PTY (QA topology: interactive SSH
-        session) while stdout AND stderr are redirected to files."""
+        session) while stdout AND stderr are redirected to files.
+
+        BUG-2 (v2.3.4 QA): `home` is mandatory and must live under the
+        caller's pytest tmp_path — the helper previously hardcoded a fixed
+        /tmp HOME with no cleanup, leaking a full install (~126MB) into
+        /tmp on every suite run until small containers hit ENOSPC."""
         master_fd, slave_fd = pty.openpty()
         out_f = os.open("/dev/null", os.O_WRONLY)
         # drain the master so the child never blocks on a full PTY buffer
@@ -66,8 +71,8 @@ class TestInstallShNonTtyStdout:
                 cmd, cwd=str(cwd),
                 stdin=slave_fd, stdout=out_f, stderr=out_f,
                 env={**os.environ,
-                     "HOME": "/tmp/rh-qa-install-home",
-                     "RHODAWK_HOME": "/tmp/rh-qa-install-home/.rhodawk"},
+                     "HOME": str(home),
+                     "RHODAWK_HOME": str(Path(home) / ".rhodawk")},
                 start_new_session=True)
             os.close(slave_fd)
             os.close(out_f)
@@ -102,38 +107,40 @@ class TestInstallShNonTtyStdout:
         ["--agent", "claude", "--project"],
     ])
     def test_install_with_pty_stdin_and_redirected_output_completes(
-            self, repo_copy, extra_args):
+            self, repo_copy, tmp_path, extra_args):
         """THE QA reproduction: rc=0 with no hang, no Burp prompt consumed.
         --project runs against a COPY so repo-local .claude installs stay
         out of the real working tree."""
         rc = self._run_with_pty_stdin(
             ["bash", str(repo_copy / "install.sh"),
              "--non-interactive", *extra_args],
-            cwd=repo_copy, timeout=300)
+            cwd=repo_copy, home=tmp_path / "home", timeout=300)
         assert rc == 0
 
-    def test_install_uses_safe_default_no_burp_prompt_hang(self, repo_copy):
+    def test_install_uses_safe_default_no_burp_prompt_hang(self, repo_copy,
+                                                           tmp_path):
         """Interactive-eligible run (PTY stdin + redirected stdout) must SKIP
         the prompt — SETUP_BURP degrades to "no", never blocks."""
         rc = self._run_with_pty_stdin(
             ["bash", str(repo_copy / "install.sh"), "--agent", "claude"],
-            cwd=repo_copy, timeout=300)
+            cwd=repo_copy, home=tmp_path / "home", timeout=300)
         assert rc == 0
 
-    def test_uninstall_fails_loudly_without_tty(self, repo_copy):
+    def test_uninstall_fails_loudly_without_tty(self, repo_copy, tmp_path):
         """uninstall.sh: redirected stdout + PTY stdin must NOT hang on the
         Continue? prompt — it exits 2 telling the operator to pass --yes."""
         rc = self._run_with_pty_stdin(
             ["bash", str(repo_copy / "uninstall.sh"), "--agent", "claude"],
-            cwd=repo_copy, timeout=60)
+            cwd=repo_copy, home=tmp_path / "home", timeout=60)
         assert rc == 2
 
-    def test_uninstall_tools_fails_loudly_without_tty(self, repo_copy):
+    def test_uninstall_tools_fails_loudly_without_tty(self, repo_copy,
+                                                      tmp_path):
         """uninstall_tools.sh had NO TTY guard at all (read hit EOF / hung);
         redirected stdout must abort with exit 2 before deleting anything."""
         rc = self._run_with_pty_stdin(
             ["bash", str(repo_copy / "uninstall_tools.sh")],
-            cwd=repo_copy, timeout=60)
+            cwd=repo_copy, home=tmp_path / "home", timeout=60)
         assert rc == 2
 
     def test_burp_prompt_guard_checks_stdout_too(self):

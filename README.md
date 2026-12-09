@@ -204,6 +204,12 @@ pipx install 'rhodawk-bounty-hunter[proxy]'
 # all cloud providers since v2.3.0 and does NOT need `pip install ollama`:
 pipx install 'rhodawk-bounty-hunter[agent]'
 
+# Adding [proxy], [mcp] or [agent] on top of an EXISTING pipx install
+# requires --force (pipx venvs are immutable after creation — a plain
+# `pipx install 'rhodawk-bounty-hunter[extra]'` errors with "already
+# installed"):
+pipx install --force 'rhodawk-bounty-hunter[mcp,proxy]'
+
 # npm — a thin wrapper that chains to the pipx/pip-installed `rhodawk`
 # binary (or falls back to `pipx run`); it does NOT bundle the tool itself.
 pipx install rhodawk-bounty-hunter      # install the real package first
@@ -268,6 +274,21 @@ rhodawk mcp doctor
 rhodawk mcp serve
 claude mcp add rhodawk -- rhodawk mcp serve
 ```
+
+#### `./install.sh` flags (all targets)
+
+| Flag | Behavior |
+|---|---|
+| `--non-interactive` | CI-safe mode: skip ALL prompts (Burp MCP setup + the end-of-install credential wizard) |
+| `--yes`, `-y` | Same as `--non-interactive`: skip all prompts and default safely to N (CI / piped / pseudo-TTY runs never block) |
+| `--no-burp` | Skip the Claude Code Burp MCP setup prompt (also skipped automatically when stdin or stdout is not a TTY) |
+| `--yes-burp` | Print the Claude Code Burp MCP setup instructions without prompting |
+| `--no-rtw` | Skip the reconFTW pinned fetch entirely (offline / air-gapped installs; also honored via `RHODAWK_SKIP_RTW=1`) — the gap-fill stays disabled, never fatal |
+
+> Re-running `./install.sh --agent <target>` when the credential vault
+> (`$RHODAWK_HOME/.env`) is already populated asks
+> `Reconfigure credentials now? (y/N):` once and defaults to **No** — the
+> existing vault is preserved. Reconfigure anytime with `rhodawk setup`.
 
 ### 🧹 Uninstall
 
