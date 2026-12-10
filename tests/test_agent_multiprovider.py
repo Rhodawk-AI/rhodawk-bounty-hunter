@@ -807,8 +807,10 @@ class TestScopeProxySandboxWiring:
         assert checker.is_in_scope("https://sub.target.com")
         assert not checker.is_in_scope("https://blog.target.com")
         assert checker.manifest_sha256  # attached by from_manifest
-        # manifest max_rps auto-populated for child scanners
-        assert os.environ.get("RHODAWK_RATE_LIMIT") == "2.5"
+        # manifest max_rps auto-populated for child scanners — PR #55: as an
+        # INTEGER ceiling (2.5 -> 3), because httpx -rate-limit / ffuf -rate
+        # are Go flag ints that reject float strings like "2.5"
+        assert os.environ.get("RHODAWK_RATE_LIMIT") == "3"
 
     def test_missing_manifest_refused_with_audit_row(self, tmp_path,
                                                      monkeypatch):

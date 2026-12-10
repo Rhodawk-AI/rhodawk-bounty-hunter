@@ -665,6 +665,34 @@ PYEOF
     . "$(dirname "$0")/_auth_helper.sh"
 fi
 
+# ── Live-QA fix (PR #55): RATE_LIMIT must be a positive INTEGER ──────────────
+# httpx (-rate-limit, twice below) and ffuf (-rate) are Go flag INTs: a float
+# value ("5.0" — what agent.py used to export from float manifest.max_rps)
+# fails with `invalid value "5.0" for flag -rate-limit: parse error` and
+# every scoped agent run probed 0 live hosts. Line 361 reads RATE_LIMIT
+# BEFORE the manifest block above can export its integer ceiling, and a
+# caller-set RHODAWK_RATE_LIMIT passes through that block uncoerced (caller
+# wins), so normalize HERE — after the manifest block: ceiling to the next
+# integer, minimum 1; non-numeric garbage falls back to the original 150
+# default. The coerced value is re-exported so child scanners reading
+# RHODAWK_RATE_LIMIT directly (zero_day_fuzzer, agent banner) see the same
+# integer.
+if [ -n "${RHODAWK_RATE_LIMIT:-}" ]; then
+    # Re-sync the line-361 snapshot: the manifest block above may have
+    # exported RHODAWK_RATE_LIMIT from manifest.max_rps AFTER RATE_LIMIT was
+    # snapshotted (line 361 runs before that block), so without this the
+    # manifest ceiling would be silently replaced by the pre-export default.
+    RATE_LIMIT="${RHODAWK_RATE_LIMIT}"
+fi
+case "${RATE_LIMIT}" in
+    ''|*[!0-9.]*) RATE_LIMIT="150" ;;
+esac
+RATE_LIMIT="$(awk -v r="${RATE_LIMIT}" \
+    'BEGIN { i = int(r); if (i < r) i += 1; if (i < 1) i = 1; printf "%d", i }')"
+export RATE_LIMIT
+export RHODAWK_RATE_LIMIT="$RATE_LIMIT"
+log_info "Rate limit: RATE_LIMIT=${RATE_LIMIT}/s (positive integer — float/garbage inputs coerced)"
+
 # For IP/CIDR/local: always scope-lock — no subdomain enum needed
 if [ "$TARGET_TYPE" = "ip" ] || [ "$TARGET_TYPE" = "cidr" ] || [ "$TARGET_TYPE" = "local" ]; then
     SCOPE_LOCK=1
@@ -747,7 +775,12 @@ if [ -d "$RECON_DIR" ] && [ -n "$(ls -A "$RECON_DIR" 2>/dev/null)" ]; then
     # survive the wipe. Excluding scope/ here also prevents the run from
     # destroying its own scope authority mid-run when --scope-manifest points
     # into $RECON_DIR.
+    # Live-QA fix (PR #55): sessions/ holds the RUNNING agent's session
+    # (agent_trace.jsonl, agent_bump.txt, evidence.jsonl, agent_session.json)
+    # — wiping it mid-run destroyed the live trace of the very agent that
+    # invoked run_recon. Preserved alongside scope/ and .prev_run/.
     find "$RECON_DIR" -mindepth 1 -maxdepth 1 -not -name '.prev_run' -not -name 'scope' \
+        -not -name 'sessions' \
         -exec rm -rf {} + 2>/dev/null || true
 fi
 

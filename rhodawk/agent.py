@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -1512,6 +1513,17 @@ class ToolDispatcher:
         recon_dir = h._resolve_recon_dir(domain)
         lines = [f"run_recon: {'OK' if ok else 'PARTIAL'}"]
 
+        # Live-QA fix (PR #55): surface the fused recon_truth verdict FIRST,
+        # on one line, so the LLM immediately sees what recon produced
+        # (status / live hosts / urls / open ports) instead of guessing and
+        # re-running the sweep with jittered args hoping for different output.
+        try:
+            truth_line = _recon_truth_one_liner(domain)
+        except Exception:  # noqa: BLE001 — summary must never crash the tool return
+            truth_line = None
+        if truth_line:
+            lines.append(truth_line)
+
         # Count live hosts
         for fn in ("live/httpx_full.txt", "httpx_full.txt"):
             fp = os.path.join(recon_dir, fn)
@@ -1772,32 +1784,60 @@ class LoopDetector:
     Sliding window of last 12 tool signatures.
     Warn at 3 repetitions, force direction change at 5.
     Signature = tool_name + first 300 chars of serialised args.
+
+    Live-QA fix (PR #55): heavyweight sweep tools are ALSO tracked per-tool,
+    ignoring args. Re-invoking the same multi-minute sweep with jittered
+    args (`max_urls=100` vs `200`, `scope_lock=true`) defeated the exact-
+    signature counter and burned 7+ minutes re-running recon. Per-tool
+    warn at 2, must_break at 3 within the window — forcing the agent on to
+    analysis/probing tools. Lightweight tools keep the exact-signature
+    ceilings (per-tool tracking alone never trips for them).
     """
     WINDOW = 12
     WARN_AT  = 3
     BREAK_AT = 5
+    # Heavyweight sweep tools: args-agnostic per-tool ceilings apply.
+    SWEEP_TOOLS = frozenset({"run_recon"})
+    SWEEP_WARN_AT = 2
+    SWEEP_BREAK_AT = 3
 
     def __init__(self):
         self._history: list[str] = []
         self._counts:  dict[str, int] = {}
+        self._tool_counts: dict[str, int] = {}
 
     def record(self, tool: str, args: dict) -> tuple[bool, bool]:
         """
         Record a tool call. Returns (warn, must_break).
-        warn=True at WARN_AT repeats; must_break=True at BREAK_AT.
+        warn=True at WARN_AT repeats (SWEEP_WARN_AT for sweep tools);
+        must_break=True at BREAK_AT (SWEEP_BREAK_AT for sweep tools).
         """
         sig = tool + ":" + json.dumps(args, sort_keys=True)[:300]
         self._history.append(sig)
         if len(self._history) > self.WINDOW:
             evicted = self._history.pop(0)
             self._counts[evicted] = max(0, self._counts.get(evicted, 0) - 1)
+            # per-tool sliding window mirrors the signature eviction
+            evicted_tool = evicted.split(":", 1)[0]
+            self._tool_counts[evicted_tool] = max(
+                0, self._tool_counts.get(evicted_tool, 0) - 1)
         self._counts[sig] = self._counts.get(sig, 0) + 1
         n = self._counts[sig]
-        return n >= self.WARN_AT, n >= self.BREAK_AT
+        warn, must_break = n >= self.WARN_AT, n >= self.BREAK_AT
+        # Args-agnostic ceilings for heavyweight sweep tools: a NEW sweep
+        # invocation with different args must still count against the same
+        # tool's budget (arg jitter is itself the loop signal).
+        if tool in self.SWEEP_TOOLS:
+            t = self._tool_counts.get(tool, 0) + 1
+            self._tool_counts[tool] = t
+            warn = warn or t >= self.SWEEP_WARN_AT
+            must_break = must_break or t >= self.SWEEP_BREAK_AT
+        return warn, must_break
 
     def reset(self) -> None:
         self._history.clear()
         self._counts.clear()
+        self._tool_counts.clear()
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -2285,7 +2325,9 @@ class ReActAgent:
                         self.tracer.loop_break(name, self.memory.step_count)
                     self.loop_detector.reset()
                     results.append(
-                        f"[SYSTEM] Loop detected: '{name}' called 5+ times with identical args. "
+                        f"[SYSTEM] Loop detected: '{name}' repeated too many times "
+                        f"(5+ identical calls, or 3+ calls of a heavyweight sweep "
+                        f"tool even with jittered args). "
                         f"You MUST switch strategy. Try a completely different tool or angle. "
                         f"What have you NOT tried yet?"
                     )
@@ -2294,7 +2336,12 @@ class ReActAgent:
                     print(f"{YELLOW}[Agent] Loop warning: '{name}' repeated — consider switching{NC}",
                           flush=True)
                     if self.tracer:
-                        self.tracer.loop_warn(name, LoopDetector.WARN_AT, self.memory.step_count)
+                        self.tracer.loop_warn(
+                            name,
+                            (LoopDetector.SWEEP_WARN_AT
+                             if name in LoopDetector.SWEEP_TOOLS
+                             else LoopDetector.WARN_AT),
+                            self.memory.step_count)
 
                 safe_args = AgentTracer.redact_args(args)
                 print(f"{MAGENTA}[Agent] Tool: {BOLD}{name}{NC}{MAGENTA}  args={json.dumps(safe_args)}{NC}",
@@ -2530,6 +2577,27 @@ def _load_recon_truth(domain: str) -> dict | None:
     except Exception:  # noqa: BLE001
         return None
     return None
+
+
+def _recon_truth_one_liner(domain: str) -> str | None:
+    """Compact one-line recon_truth.json summary for the run_recon tool
+    return (PR #55): `recon_truth: status=… live_hosts=… urls=…
+    open_ports=…`. The old `run_recon: OK` return forced the LLM to guess
+    whether the sweep had produced anything usable, which it answered by
+    re-running the multi-minute sweep with jittered args. Returns None when
+    no truth document exists (recon not run yet / older layout)."""
+    truth = _load_recon_truth(domain)
+    if not isinstance(truth, dict):
+        return None
+    counts = truth.get("counts")
+    if not isinstance(counts, dict):
+        counts = {}
+    return (
+        "recon_truth: status={} live_hosts={} urls={} open_ports={}".format(
+            truth.get("status") or "unknown",
+            counts.get("live_hosts", 0),
+            counts.get("unique_urls", 0),
+            counts.get("open_ports", 0)))
 
 
 class EphemeralEndpointWorker:
@@ -3143,7 +3211,15 @@ def _load_scope_from_manifest(scope_value: str, target: str):
             f"target {target} resolves to a cloud-metadata / link-local address "
             f"({', '.join(_METADATA_HOSTS[:2])}, fe80::/10, ...) — refused")
     # Auto-populate max_rps from the manifest for every child scanner.
-    os.environ.setdefault("RHODAWK_RATE_LIMIT", str(manifest.max_rps))
+    # Live-QA fix (PR #55): ProjectDiscovery httpx -rate-limit and ffuf -rate
+    # are Go flag INTS — a float string ("5.0", str(manifest.max_rps)) failed
+    # with `invalid value "5.0" for flag -rate-limit: parse error` and zeroed
+    # the live-host count of every scoped agent run. Export an integer
+    # ceiling (>= 1); the float precision stays on manifest.max_rps for
+    # Python-internal limiters that read it directly.
+    os.environ.setdefault(
+        "RHODAWK_RATE_LIMIT",
+        str(max(1, int(math.ceil(float(manifest.max_rps))))))
     return checker, manifest_path
 
 
