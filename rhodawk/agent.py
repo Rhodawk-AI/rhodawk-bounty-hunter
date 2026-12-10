@@ -1665,6 +1665,16 @@ class ToolDispatcher:
                 wrapped = delimit_untrusted(f"recon:{fn}", "\n".join(sample))
                 parts.append(f"=== {label} ({count} total) ===\n{wrapped}")
 
+        # Native OpenAPI/Swagger surface (feat/openapi-surface-ingestion):
+        # spec URL(s) + prioritized API routes so the agent immediately
+        # probes the real API surface instead of hitting the 404-stub root.
+        try:
+            openapi_section = _openapi_surface_section(recon_dir)
+        except Exception:  # noqa: BLE001 — summary must never crash a read
+            openapi_section = ""
+        if openapi_section:
+            parts.append(openapi_section)
+
         return "\n\n".join(parts) if parts else "No recon data found. Run run_recon first."
 
     def _read_findings_files(self, domain: str) -> str:
@@ -2582,22 +2592,102 @@ def _load_recon_truth(domain: str) -> dict | None:
 def _recon_truth_one_liner(domain: str) -> str | None:
     """Compact one-line recon_truth.json summary for the run_recon tool
     return (PR #55): `recon_truth: status=… live_hosts=… urls=…
-    open_ports=…`. The old `run_recon: OK` return forced the LLM to guess
-    whether the sweep had produced anything usable, which it answered by
-    re-running the multi-minute sweep with jittered args. Returns None when
-    no truth document exists (recon not run yet / older layout)."""
+    api_endpoints=… open_ports=…`. The old `run_recon: OK` return forced the
+    LLM to guess whether the sweep had produced anything usable, which it
+    answered by re-running the multi-minute sweep with jittered args.
+    api_endpoints (feat/openapi-surface-ingestion) appears only when > 0 so
+    a 404-stub-root API server with a published OpenAPI doc is visible in
+    the same glance. Returns None when no truth document exists (recon not
+    run yet / older layout)."""
     truth = _load_recon_truth(domain)
     if not isinstance(truth, dict):
         return None
     counts = truth.get("counts")
     if not isinstance(counts, dict):
         counts = {}
-    return (
-        "recon_truth: status={} live_hosts={} urls={} open_ports={}".format(
-            truth.get("status") or "unknown",
-            counts.get("live_hosts", 0),
-            counts.get("unique_urls", 0),
-            counts.get("open_ports", 0)))
+    line = "recon_truth: status={} live_hosts={} urls={}".format(
+        truth.get("status") or "unknown",
+        counts.get("live_hosts", 0),
+        counts.get("unique_urls", 0))
+    api_endpoints = counts.get("api_endpoints") or 0
+    if api_endpoints:
+        line += " api_endpoints={}".format(api_endpoints)
+    line += " open_ports={}".format(counts.get("open_ports", 0))
+    return line
+
+
+def _openapi_route_score(ep: dict) -> int:
+    """Hunt-value score for one OpenAPI-ingested endpoint row (the
+    read_recon_summary surface section): mutating operations first, then
+    ``{id}`` IDOR candidates, auth/admin/file/exec routes, body carriers,
+    query-param routes. Mirrors the ephemeral-worker scoring in
+    skills_loader.prioritized_endpoints."""
+    url = str((ep or {}).get("url") or "").lower()
+    method = str((ep or {}).get("method") or "GET").upper()
+    score = 0
+    if method in ("POST", "PUT", "DELETE", "PATCH"):
+        score += 5
+    if ep.get("path_params") or "{" in url:
+        score += 4
+    if ep.get("auth_required"):
+        score += 3
+    if any(k in url for k in ("admin", "exec", "upload", "file",
+                              "internal", "debug")):
+        score += 3
+    if ep.get("has_body"):
+        score += 2
+    if ep.get("query_params"):
+        score += 1
+    return score
+
+
+def _openapi_surface_section(recon_dir: str) -> str:
+    """read_recon_summary section surfacing the discovered OpenAPI/Swagger
+    spec URL(s) + prioritized API routes (feat/openapi-surface-ingestion),
+    so the agent probes high-value API routes instead of blind-hitting a
+    404-stub root. Empty string when no spec document exists."""
+    fp = os.path.join(recon_dir, "urls", "openapi_endpoints.json")
+    if not os.path.isfile(fp):
+        return ""
+    try:
+        with open(fp, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(doc, dict):
+        return ""
+    specs = [str(s.get("url")) for s in (doc.get("specs") or [])
+             if isinstance(s, dict) and s.get("url")]
+    endpoints = [e for e in (doc.get("endpoints") or [])
+                 if isinstance(e, dict) and e.get("url")]
+    if not endpoints:
+        return ""
+    ranked = sorted(endpoints, key=_openapi_route_score, reverse=True)
+    lines = []
+    if specs:
+        lines.append("Specs discovered: " + ", ".join(specs[:5]))
+    lines.append("Prioritized API routes (mutating / {id} IDOR / "
+                 "auth-admin-file-exec first):")
+    for ep in ranked[:25]:
+        method = str(ep.get("method") or "GET").upper()
+        flags = []
+        if method in ("POST", "PUT", "DELETE", "PATCH"):
+            flags.append("mutating")
+        if ep.get("path_params"):
+            flags.append("idor-candidate")
+        if ep.get("auth_required"):
+            flags.append("auth")
+        if ep.get("has_body"):
+            flags.append("body")
+        qparams = [str(q) for q in (ep.get("query_params") or [])
+                   if str(q).strip()]
+        flag_s = (" [" + ",".join(flags) + "]") if flags else ""
+        query_s = ("?" + "&".join(f"{q}=1" for q in qparams)) if qparams else ""
+        lines.append(f"- {method} {ep.get('url')}{query_s}{flag_s}")
+    wrapped = delimit_untrusted("recon:urls/openapi_endpoints.json",
+                                "\n".join(lines))
+    return (f"=== OpenAPI surface ({len(endpoints)} endpoints, "
+            f"{len(specs)} spec(s)) ===\n{wrapped}")
 
 
 class EphemeralEndpointWorker:

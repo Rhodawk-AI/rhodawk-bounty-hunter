@@ -30,6 +30,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 # Byte budgets (hard caps — the ephemeral-worker contract).
 SKILL_SLICE_MAX_BYTES = 2048
@@ -194,9 +195,23 @@ def endpoint_signals(endpoint: dict) -> str:
         " ".join(str(t) for t in (row.get("tech") or [])),
         str(row.get("title") or ""),
         " ".join(str(p) for p in (row.get("parameters") or [])),
+        " ".join(str(p) for p in (row.get("path_params") or [])),
         str(row.get("auth") or ""),
+        str(row.get("summary") or ""),
     ]
     return " ".join(parts).lower()
+
+
+def _route_host(route: str) -> str:
+    """Host part of an endpoint route — full URL rows (http://host:port/x)
+    need a real netloc parse; bare path rows fall back to the old split."""
+    route = str(route or "")
+    if "://" in route:
+        try:
+            return urlsplit(route).netloc.lower()
+        except ValueError:
+            return ""
+    return route.split("/")[0].split(":")[0].lower()
 
 
 def endpoint_slice_from_truth(
@@ -210,11 +225,13 @@ def endpoint_slice_from_truth(
     Fields: route, method, status_code, title, tech fingerprint, parameters,
     auth markers, asset class / CDN flag, and cleaned high-signal snippets.
     Minified noise is stripped; the cap is deterministic (head preserved +
-    truncation marker)."""
+    truncation marker). OpenAPI-ingested rows additionally carry
+    path_params / has_body / auth_required / summary."""
     row = dict(endpoint or {})
     route = str(row.get("route") or row.get("url") or row.get("endpoint") or "")
     method = str(row.get("method") or "GET")
     params = [str(p) for p in (row.get("parameters") or [])][:12]
+    path_params = [str(p) for p in (row.get("path_params") or [])][:8]
     tech = [str(t) for t in (row.get("tech") or [])][:8]
     snippet_lines = [ln for ln in str(row.get("snippet") or "").splitlines()
                      if _clean_line(ln)][:10]
@@ -225,6 +242,10 @@ def endpoint_slice_from_truth(
         "title": str(row.get("title") or "")[:120],
         "tech": tech,
         "parameters": params,
+        "path_params": path_params,
+        "has_body": bool(row.get("has_body")),
+        "auth_required": bool(row.get("auth_required")),
+        "summary": str(row.get("summary") or "")[:160],
         "auth": str(row.get("auth") or "")[:80],
         "asset_class": row.get("asset_class"),
         "cdn_provider": row.get("cdn_provider"),
@@ -250,8 +271,13 @@ def prioritized_endpoints(truth: dict[str, Any] | None,
     """Prioritized endpoint list from a fused ``recon_truth.json`` dict.
 
     Priority: parameterized routes > auth-ish routes > API/GraphQL routes >
-    non-CDN origin hosts > plain URLs. Every row carries the fields the
-    ephemeral worker needs. Returns at most ``limit`` rows."""
+    non-CDN origin hosts > plain URLs. Structured OpenAPI/Swagger rows
+    (truth["api_endpoints"], feat/openapi-surface-ingestion) rank FIRST:
+    mutating POST/PUT/DELETE/PATCH operations, ``{id}``-style IDOR
+    candidates and auth/admin/file/exec routes are exactly what an
+    ephemeral worker should probe before blindly hitting ``/``. Every row
+    carries the fields the ephemeral worker needs. Returns at most
+    ``limit`` rows."""
     if not truth or not isinstance(truth, dict):
         return []
     endpoints: list[dict] = []
@@ -265,6 +291,21 @@ def prioritized_endpoints(truth: dict[str, Any] | None,
         ep = str(row.get("endpoint") or "")
         if ep:
             endpoints.append({"route": ep, "method": "GET", "js": True})
+    for row in truth.get("api_endpoints") or []:
+        url = str(row.get("url") or "")
+        if not url:
+            continue
+        endpoints.append({
+            "route": url,
+            "method": str(row.get("method") or "GET").upper(),
+            "parameters": [str(p) for p in (row.get("query_params") or [])],
+            "path_params": [str(p) for p in (row.get("path_params") or [])],
+            "has_body": bool(row.get("has_body")),
+            "auth_required": bool(row.get("auth_required")),
+            "summary": str(row.get("summary") or "")[:200],
+            "api_spec": True,
+            "discovered_by": ["urls/openapi_endpoints.json"],
+        })
     # Enrich with host-level truth (status/tech/asset class) where possible.
     host_index: dict[str, dict] = {}
     for host in truth.get("hosts") or []:
@@ -280,7 +321,25 @@ def prioritized_endpoints(truth: dict[str, Any] | None,
             s += 4
         if any(k in route for k in ("api", "graphql", "gql", "/v1", "/v2", "/v3")):
             s += 3
-        host = route.split("/")[0].split(":")[0]
+        # OpenAPI/Swagger structured rows (feat/openapi-surface-ingestion):
+        # mutating operations, {id}-style IDOR candidates and auth / admin /
+        # file / exec markers are the high-value routes a worker must hit
+        # before wasting turns on the 404-stub root.
+        if ep.get("api_spec"):
+            s += 6
+        if str(ep.get("method") or "").upper() in ("POST", "PUT",
+                                                   "DELETE", "PATCH"):
+            s += 5
+        if ep.get("path_params") or "{" in route:
+            s += 4
+        if ep.get("auth_required"):
+            s += 3
+        if ep.get("has_body"):
+            s += 2
+        if any(k in route for k in ("admin", "exec", "upload", "file",
+                                    "internal", "debug")):
+            s += 3
+        host = _route_host(ep.get("route") or "")
         hinfo = host_index.get(host) or {}
         if hinfo.get("asset_class") == "FIRST_PARTY_ORIGIN":
             s += 2
@@ -292,8 +351,7 @@ def prioritized_endpoints(truth: dict[str, Any] | None,
     endpoints.sort(key=_score, reverse=True)
     out = []
     for ep in endpoints[:limit]:
-        host = str(ep.get("route") or "").split("/")[0].split(":")[0].lower()
-        hinfo = host_index.get(host) or {}
+        hinfo = host_index.get(_route_host(ep.get("route") or "")) or {}
         ep.setdefault("status_code", hinfo.get("status_code"))
         ep.setdefault("title", hinfo.get("title"))
         ep.setdefault("tech", hinfo.get("tech") or [])
