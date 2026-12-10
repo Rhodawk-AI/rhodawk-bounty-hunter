@@ -458,6 +458,21 @@ def data_home() -> Path:
     return Path.home() / ".rhodawk"
 
 
+def _integrity_state(raw: bytes) -> str:
+    """Classify raw input-file bytes: "empty" / "unparseable" (not valid
+    UTF-8 or contains NUL bytes — binary garbage, truncation, encoding
+    tricks) / "ok"."""
+    if not raw.strip():
+        return "empty"
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "unparseable"
+    if b"\x00" in raw:
+        return "unparseable"
+    return "ok"
+
+
 def input_integrity(recon_dir: Path) -> Dict[str, str]:
     """Per-input-file integrity for the fusion pass (B7): "ok" / "empty" /
     "missing" / "unparseable". Unparseable = present with content that is not
@@ -470,24 +485,75 @@ def input_integrity(recon_dir: Path) -> Dict[str, str]:
         except OSError:
             out[rel] = "missing"
             continue
-        if not raw.strip():
-            out[rel] = "empty"
-            continue
+        out[rel] = _integrity_state(raw)
+    # OpenAPI/Swagger surface ingestion (feat/openapi-surface-ingestion):
+    # tracked only when the phase actually produced the file — absence is a
+    # normal outcome (no spec published), not a broken input, so it never
+    # surfaces as "missing" noise. Optional input: an unparseable spec
+    # document does NOT degrade the whole truth.
+    openapi_rel = "urls/openapi_endpoints.json"
+    if (recon_dir / openapi_rel).is_file():
         try:
-            raw.decode("utf-8")
-        except UnicodeDecodeError:
-            out[rel] = "unparseable"
-            continue
-        if b"\x00" in raw:
-            out[rel] = "unparseable"
-            continue
-        out[rel] = "ok"
+            raw = (recon_dir / openapi_rel).read_bytes()
+        except OSError:
+            raw = b""
+        out[openapi_rel] = _integrity_state(raw)
     return out
 
 
 def _host_key(target: str) -> str:
     s = _strip_host(target)
     return s or "unknown"
+
+
+# Structured OpenAPI/Swagger surface (feat/openapi-surface-ingestion):
+# urls/openapi_endpoints.json rows fused into truth["api_endpoints"] and
+# counts.api_endpoints. Capped defensively so a runaway spec document can
+# never bloat recon_truth.json beyond usefulness.
+_OPENAPI_ENDPOINTS_REL = "urls/openapi_endpoints.json"
+_API_ENDPOINTS_CAP = 2000
+
+
+def _load_api_endpoints(recon_dir: Path) -> List[dict]:
+    """Load + validate the OpenAPI ingestion output. Malformed rows are
+    skipped; the (url, method) pair is the dedup key. Never raises."""
+    try:
+        doc = json.loads((recon_dir / _OPENAPI_ENDPOINTS_REL)
+                         .read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(doc, dict):
+        return []
+    rows = doc.get("endpoints")
+    if not isinstance(rows, list):
+        return []
+    out: List[dict] = []
+    seen: Set[Tuple[str, str]] = set()
+    for row in rows:
+        if len(out) >= _API_ENDPOINTS_CAP:
+            break
+        if not isinstance(row, dict):
+            continue
+        url = str(row.get("url") or "").strip()
+        method = str(row.get("method") or "GET").strip().upper() or "GET"
+        if not url or (url, method) in seen:
+            continue
+        seen.add((url, method))
+        out.append({
+            "url": url,
+            "path": str(row.get("path") or "")[:512],
+            "method": method,
+            "path_params": [str(p)[:64] for p in
+                            (row.get("path_params") or [])
+                            if str(p).strip()][:32],
+            "query_params": [str(p)[:64] for p in
+                             (row.get("query_params") or [])
+                             if str(p).strip()][:32],
+            "has_body": bool(row.get("has_body")),
+            "auth_required": bool(row.get("auth_required")),
+            "summary": str(row.get("summary") or "")[:200],
+        })
+    return out
 
 
 def _is_ip_literal(text: str) -> bool:
@@ -826,6 +892,12 @@ def build_truth(recon_dir: Path, target: str,
         js_rows.append({"endpoint": path_form,
                         "discovered_by": ["js_crawl/endpoints.txt"]})
     js_rows.sort(key=lambda r: r["endpoint"])
+    # Native OpenAPI/Swagger surface (feat/openapi-surface-ingestion):
+    # structured operations extracted from specs published at well-known
+    # paths, fused as truth["api_endpoints"] + counts.api_endpoints so the
+    # agent sees the real API surface (FastAPI /users/{id}, /agents...) even
+    # when the root / is a 404 stub and katana crawled nothing.
+    api_endpoints = _load_api_endpoints(recon_dir)
     ports = parse_nmap_greppable(
         _read_lines(recon_dir / "ports" / "nmap_greppable.txt"))
     if not ports:
@@ -977,6 +1049,7 @@ def build_truth(recon_dir: Path, target: str,
         "open_ports": len(port_rows),
         "unique_urls": len(url_rows),
         "js_endpoints": len(js_rows),
+        "api_endpoints": len(api_endpoints),
         "scope_dropped": scope_dropped,
     }
     return {
@@ -993,6 +1066,7 @@ def build_truth(recon_dir: Path, target: str,
         "hosts": hosts,
         "urls": url_rows,
         "js_endpoints": js_rows,
+        "api_endpoints": api_endpoints,
         "ports": port_rows,
         "unattributed_ports": unattributed_rows,
     }

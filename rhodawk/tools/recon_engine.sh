@@ -1443,6 +1443,36 @@ if command -v katana &>/dev/null && [ -s "$RECON_DIR/live/urls.txt" ]; then
     log_done "katana: $(wc -l < "$RECON_DIR/urls/katana.txt" 2>/dev/null || echo 0) URLs"
 fi
 
+# ── OpenAPI/Swagger surface ingestion ────────────────────────────────────
+# katana crawls links rendered from / — modern API servers whose root is a
+# 404 JSON stub (FastAPI / Flask-RESTX / Springfox...) publish their real
+# surface at /openapi.json, so a live QA run saw urls=1 with 97 real API
+# endpoints missed. Probe the well-known spec paths per live host BEFORE
+# the Phase 4 merge: canonical endpoint URLs (FastAPI /users/{id},
+# /agents...) then flow through the same corpus merge +
+# _rhodawk_scope_filter as gau/katana output. Strictly same-origin:
+# relative servers/basePath prefixes only, cross-origin redirects refused
+# (never fetched), all spec strings treated as untrusted data. Fail-clean:
+# no spec published → empty outputs, rc=0, pipeline continues. Auth headers
+# arrive via RHODAWK_AUTH_HEADERS (tools/_auth_helper.sh contract), the
+# rate ceiling via RHODAWK_RATE_LIMIT (PR #55 integer coercion).
+if [ -s "$RECON_DIR/live/urls.txt" ]; then
+    log_step "Probing well-known OpenAPI/Swagger spec paths (first 25 live hosts)..."
+    mkdir -p "$RECON_DIR/urls"
+    _openapi_out="$("$RHODAWK_PY" "$BASE_DIR/tools/openapi_ingest.py" \
+        --recon-dir "$RECON_DIR" \
+        --live-file "$RECON_DIR/live/urls.txt" \
+        2>/dev/null || true)"
+    case "$_openapi_out" in
+        *"0 specs found"*|"")
+            log_step "OpenAPI/Swagger ingestion: 0 specs found" ;;
+        *)
+            log_done "$_openapi_out" ;;
+    esac
+else
+    log_step "OpenAPI/Swagger ingestion: 0 specs found (no live hosts)"
+fi
+
 # Merge all collected URLs
 # PR47 (fix 2c): reject HTML-fragment junk scraped from error pages before
 # it lands in the merged corpus — a line containing < or > ("</div>",
@@ -1474,6 +1504,36 @@ if [ -s "$RECON_DIR/urls/all.txt" ]; then
     grep -iE '\.(env|config|xml|json|yaml|yml|bak|backup|old|orig|sql|db|log|txt|conf|ini|htaccess|htpasswd|git)' \
         "$RECON_DIR/urls/all.txt" > "$RECON_DIR/urls/sensitive_paths.txt" 2>/dev/null || true
     log_done "Sensitive paths: $(wc -l < "$RECON_DIR/urls/sensitive_paths.txt" 2>/dev/null || echo 0)"
+fi
+
+# ── OpenAPI/Swagger ingestion merges ─────────────────────────────────────
+# urls/openapi_urls.txt (canonical `{param}` path URLs) already entered
+# urls/all.txt through the Phase 4 merge glob above and passed
+# _rhodawk_scope_filter with the rest of the corpus. api_endpoints.txt
+# needs an EXPLICIT merge: the (/api/|/v[0-9]+/|/graphql|/rest/) grep above
+# misses real FastAPI/REST routes like /users/{id} or /agents, which ARE
+# API endpoints. openapi_params.txt (?param=1 probe forms) merges into
+# with_params.txt so run_param_discovery picks them up immediately. Both
+# merged files are re-filtered through the scope gate (defense in depth —
+# the ingestion module is same-origin only, but the corpus contract is
+# filter-verified, not trust-based).
+if [ -s "$RECON_DIR/urls/openapi_urls.txt" ]; then
+    touch "$RECON_DIR/urls/api_endpoints.txt"
+    { grep -vE '[<>]' "$RECON_DIR/urls/openapi_urls.txt" 2>/dev/null || true; \
+      cat "$RECON_DIR/urls/api_endpoints.txt"; } | sort -u \
+        > "$RECON_DIR/urls/.api_endpoints.merged" 2>/dev/null \
+        && mv "$RECON_DIR/urls/.api_endpoints.merged" "$RECON_DIR/urls/api_endpoints.txt"
+    _rhodawk_scope_filter "$RECON_DIR/urls/api_endpoints.txt"
+    log_done "API endpoints (incl. OpenAPI surface): $(wc -l < "$RECON_DIR/urls/api_endpoints.txt" 2>/dev/null || echo 0)"
+fi
+if [ -s "$RECON_DIR/urls/openapi_params.txt" ]; then
+    touch "$RECON_DIR/urls/with_params.txt"
+    { grep -vE '[<>]' "$RECON_DIR/urls/openapi_params.txt" 2>/dev/null || true; \
+      cat "$RECON_DIR/urls/with_params.txt"; } | sort -u \
+        > "$RECON_DIR/urls/.with_params.merged" 2>/dev/null \
+        && mv "$RECON_DIR/urls/.with_params.merged" "$RECON_DIR/urls/with_params.txt"
+    _rhodawk_scope_filter "$RECON_DIR/urls/with_params.txt"
+    log_done "URLs with parameters (incl. OpenAPI): $(wc -l < "$RECON_DIR/urls/with_params.txt" 2>/dev/null || echo 0)"
 fi
 
 # ============================================================
