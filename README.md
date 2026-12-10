@@ -598,6 +598,13 @@ rhodawk recon target.com --proxy http://127.0.0.1:8080
 rhodawk proxy chaos-test --mode hermetic --count 1000 --workers 4 --seed 20261202
 rhodawk proxy chaos-test --mode enclave --count 1000 --workers 8 \
     --max-seconds 300 --fail-fast --report chaos_report.json   # live probes against the running PEP
+#   Note (enclave mode): the harness's built-in RFC 2606 (*.inscope.example)
+#   positive controls expect the FIXTURE policy overlay.json provisioned by
+#   scripts/verify_zero_leakage.sh (passive_cdn_hosts + overlay-only
+#   TEST-NET excludes, mounted at /etc/rhodawk/policy/overlay.json in the
+#   PEP). Against a real-program enclave without that overlay, hostile
+#   vectors still block 120/120 with 0 leaks — only the synthetic positive
+#   controls expect the fixture policy.
 
 # Prompt-injection containment & allow-path proof, offline and deterministic
 # (14 controls: envelope framing, obedient-LLM scope denies, PEP verdicts, …)
@@ -647,7 +654,7 @@ rhodawk-agent --list-models                       # per resolved provider (REST)
 rhodawk-agent --list-models -p groq
 rhodawk-agent --bump <session-dir> "focus on the OAuth flow"   # inject guidance mid-run
 # Token spend visibility (agent + brain, per target):
-rhodawk telemetry --target target-com --days 1
+rhodawk telemetry --target target.com --days 1
 ```
 Scope is **required** before any tool that sends traffic will run: pass a
 signed `--scope <handle|compiled_scope.json>` (SHA-256-verified before any

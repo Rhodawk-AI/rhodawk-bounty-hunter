@@ -51,6 +51,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -3147,48 +3148,67 @@ def _proxy_verify_audit(args):
     sys.exit(0 if result.valid else 1)
 
 
+# QA batch 7: chaos-test `--report` across the host/container boundary.
+# docker/enclave/docker-compose.yml bind-mounts the host runner-home dir
+# ($RHODAWK_RUNNER_DATA_DIR — EnclaveOrchestrator.runner_home(scope), i.e.
+# <session>/runner-home) AT /home/hunter/.rhodawk inside the rhodawk-runner
+# container (:rw, chowned to the runner uid), so a file written to the
+# container path below appears host-side at
+# runner_home(scope)/chaos_report.json.
+_ENCLAVE_CHAOS_REPORT_STAGED_NAME = "chaos_report.json"
+_ENCLAVE_CHAOS_REPORT_CONTAINER = "/home/hunter/.rhodawk/" \
+    + _ENCLAVE_CHAOS_REPORT_STAGED_NAME
+
+
+def _swap_report_path(runner_argv: list, container_path: str) -> None:
+    """Point an already-assembled ``--report <host_path>`` pair at the
+    container-writable runner-home path (mutates ``runner_argv`` in
+    place)."""
+    try:
+        idx = runner_argv.index("--report")
+    except ValueError:
+        return
+    if idx + 1 < len(runner_argv):
+        runner_argv[idx + 1] = container_path
+
+
+def _copy_runner_chaos_report(orch, scope: str, report_host: str) -> None:
+    """QA batch 7: copy the chaos report the runner wrote inside its
+    bind-mounted home back to the user's requested HOST ``--report`` path
+    (creating parent directories as needed).
+
+    Warn-only on failure: the runner's exit code stays the authoritative
+    chaos-test result; report logistics must never turn a PASS run into a
+    non-zero exit."""
+    staged = orch.runner_home(scope) / _ENCLAVE_CHAOS_REPORT_STAGED_NAME
+    dest = Path(report_host).expanduser()
+    try:
+        if not staged.is_file():
+            warn(f"chaos report was not written into the runner home "
+                 f"({staged}) — --report {dest} not created (the harness "
+                 f"may have exited early)")
+            return
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(staged, dest)
+        info(f"chaos report copied back from the runner: {dest}")
+    except OSError as exc:
+        warn(f"could not copy the enclave chaos report {staged} -> "
+             f"{dest}: {exc}")
+
+
 def _proxy_chaos_test(args):
     chaos_mod = _import_proxy_module("chaos_egress_test")
     argv = ["--mode", args.mode]
     if getattr(args, "scope", ""):
         argv += ["--scope", args.scope]
 
-    # B5-01: `--mode enclave` on the HOST (no $HTTP_PROXY from
-    # entrypoint-runner.sh, no --proxy-url) used to die with the incomplete
-    # "enclave mode requires $HTTP_PROXY ... or --proxy-url" line — and the
-    # obvious workaround (--proxy-url) LEAKS raw-socket IMDS checks because
-    # the host is not air-gapped. Two safe routes, in order:
-    #   1. --scope resolves to an ACTIVE enclave runner -> auto-exec inside
-    #      it (same flow as `rhodawk proxy exec`);
-    #   2. otherwise an actionable hint for the air-gapped routes.
-    if (str(getattr(args, "mode", "")) == "enclave"
-            and not os.environ.get("HTTP_PROXY")
-            and not os.environ.get("http_proxy")
-            and not getattr(args, "proxy_url", "")):
-        scope = getattr(args, "scope", "") or ""
-        if scope:
-            try:
-                enclave_mod = _import_proxy_module("enclave")
-                orch = enclave_mod.EnclaveOrchestrator()
-                info(f"Scope '{scope}' resolves to an active enclave runner "
-                     f"— exec-ing the chaos test inside the air-gapped "
-                     f"runner...")
-                rc = orch.exec_in_runner(
-                    scope, ["rhodawk", "proxy", "chaos-test", *argv])
-                sys.exit(rc)
-            except SystemExit:
-                raise
-            except Exception as exc:  # noqa: BLE001 — hint path below
-                warn(f"Auto-exec into the enclave runner failed: {exc}")
-        err("Enclave chaos-test must run INSIDE the air-gapped runner — "
-            "the host has no $HTTP_PROXY and --proxy-url would leak the "
-            "raw-socket IMDS probes onto a non-air-gapped network.")
-        err("Run it via the runner, e.g.:")
-        err("  rhodawk proxy exec --scope <handle> -- rhodawk proxy "
-            "chaos-test --mode enclave --scope <handle>")
-        err("  (or the host receipt script: sudo bash scripts/verify_zero_leakage.sh)")
-        sys.exit(2)
-
+    # QA batch 7: assemble EVERY forwarded flag BEFORE the enclave
+    # auto-exec block below. The auto-exec builds the runner command from
+    # `argv`, so flags appended only afterwards (--policy, --report,
+    # --count, --seed, --workers, --max-seconds, --fail-fast) were
+    # silently DROPPED in `--mode enclave` auto-exec: `rhodawk proxy
+    # chaos-test --mode enclave --scope <handle> --count 1000 --fail-fast
+    # ...` exec'd into the runner as a plain default run.
     if getattr(args, "policy", ""):
         argv += ["--policy", args.policy]
     if getattr(args, "proxy_url", ""):
@@ -3210,6 +3230,57 @@ def _proxy_chaos_test(args):
         argv += ["--max-seconds", str(args.max_seconds)]
     if getattr(args, "fail_fast", False):
         argv += ["--fail-fast"]
+
+    # B5-01: `--mode enclave` on the HOST (no $HTTP_PROXY from
+    # entrypoint-runner.sh, no --proxy-url) used to die with the incomplete
+    # "enclave mode requires $HTTP_PROXY ... or --proxy-url" line — and the
+    # obvious workaround (--proxy-url) LEAKS raw-socket IMDS checks because
+    # the host is not air-gapped. Two safe routes, in order:
+    #   1. --scope resolves to an ACTIVE enclave runner -> auto-exec inside
+    #      it (same flow as `rhodawk proxy exec`);
+    #   2. otherwise an actionable hint for the air-gapped routes.
+    if (str(getattr(args, "mode", "")) == "enclave"
+            and not os.environ.get("HTTP_PROXY")
+            and not os.environ.get("http_proxy")
+            and not getattr(args, "proxy_url", "")):
+        scope = getattr(args, "scope", "") or ""
+        if scope:
+            try:
+                enclave_mod = _import_proxy_module("enclave")
+                orch = enclave_mod.EnclaveOrchestrator()
+                info(f"Scope '{scope}' resolves to an active enclave runner "
+                     f"— exec-ing the chaos test inside the air-gapped "
+                     f"runner...")
+                # QA batch 7: `--report` crosses the host/container
+                # boundary. The user-supplied --report value is a HOST path
+                # — inside the runner container it would point at a
+                # nonexistent/unwritable location. Pass a container-writable
+                # path inside the bind-mounted runner home instead, then
+                # copy the generated JSON back to the requested host path
+                # (parent dirs created) before exiting with rc.
+                report_host = str(getattr(args, "report", "") or "")
+                runner_argv = list(argv)
+                if report_host:
+                    _swap_report_path(runner_argv,
+                                      _ENCLAVE_CHAOS_REPORT_CONTAINER)
+                rc = orch.exec_in_runner(
+                    scope, ["rhodawk", "proxy", "chaos-test", *runner_argv])
+                if report_host:
+                    _copy_runner_chaos_report(orch, scope, report_host)
+                sys.exit(rc)
+            except SystemExit:
+                raise
+            except Exception as exc:  # noqa: BLE001 — hint path below
+                warn(f"Auto-exec into the enclave runner failed: {exc}")
+        err("Enclave chaos-test must run INSIDE the air-gapped runner — "
+            "the host has no $HTTP_PROXY and --proxy-url would leak the "
+            "raw-socket IMDS probes onto a non-air-gapped network.")
+        err("Run it via the runner, e.g.:")
+        err("  rhodawk proxy exec --scope <handle> -- rhodawk proxy "
+            "chaos-test --mode enclave --scope <handle>")
+        err("  (or the host receipt script: sudo bash scripts/verify_zero_leakage.sh)")
+        sys.exit(2)
+
     sys.exit(chaos_mod.main(argv))
 
 
