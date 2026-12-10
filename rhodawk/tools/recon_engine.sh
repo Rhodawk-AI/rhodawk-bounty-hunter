@@ -50,6 +50,35 @@ if [ -z "$RHODAWK_PY" ] || [ ! -x "$RHODAWK_PY" ]; then
     unset _venv_py
 fi
 
+# ── QA batch 8 (Finding 1): Phase 5.75 playwright interpreter probe ───────────
+# RHODAWK_PY (above) is the right interpreter for the Rhodawk-owned tool
+# subprocesses in general, but it is NOT guaranteed to carry playwright:
+# engine.py exports RHODAWK_PYTHON=sys.executable (the interpreter running
+# rhodawk itself — a pipx/standalone venv WITHOUT playwright), while
+# install_tools.sh --browser provisions playwright into the MANAGED VENV or
+# the system python3. The day-0 walkthrough hit exactly that split: doctor
+# reported Managed Chromium [PASS], yet every `--js-crawl` run degraded to
+# "[!] Headless JS crawl skipped: playwright not installed" because
+# js_crawl.py ran under the playwright-less RHODAWK_PY. Probe
+# `import playwright` in a FIXED order — $RHODAWK_PYTHON, then the
+# managed-venv python, then system python3 — and print the first interpreter
+# that can actually import playwright. Phase 5.75 runs js_crawl.py with that
+# interpreter; every other phase keeps using RHODAWK_PY unchanged.
+_select_js_crawl_python() {
+    local cand
+    for cand in "${RHODAWK_PYTHON:-}" \
+                "${RHODAWK_HOME:-$HOME/.rhodawk}/venv/bin/python" \
+                "python3"; do
+        [ -n "$cand" ] || continue
+        if { [ -x "$cand" ] || command -v "$cand" >/dev/null 2>&1; } \
+           && "$cand" -c "import playwright" >/dev/null 2>&1; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
@@ -1675,7 +1704,15 @@ if [ "$JS_CRAWL" = "1" ]; then
                 [ -n "$_js_seed_url" ] || continue
                 _js_crawl_args+=("--url" "$_js_seed_url")
             done < "$_js_seeds"
-            if "$RHODAWK_PY" "$BASE_DIR/tools/js_crawl.py" \
+            # QA batch 8 (Finding 1): run the crawl with the first
+            # interpreter that ACTUALLY has playwright (probe order:
+            # $RHODAWK_PYTHON → managed venv → system python3). No candidate
+            # has it → warn + skip, exactly like the old playwright-less
+            # degradation but with an actionable fix hint.
+            _js_py="$(_select_js_crawl_python || true)"
+            if [ -z "$_js_py" ]; then
+                log_warn "Headless JS crawl skipped: playwright not installed (fix: bash install_tools.sh --browser)"
+            elif "$_js_py" "$BASE_DIR/tools/js_crawl.py" \
                     ${_js_crawl_args[@]+"${_js_crawl_args[@]}"} \
                     --recon-dir "$RECON_DIR" \
                     ${_js_crawl_scope_args[@]+"${_js_crawl_scope_args[@]}"} \

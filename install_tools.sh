@@ -183,6 +183,24 @@ install_managed_browser() {
         fi
     fi
 
+    # QA batch 8 (Finding 1): venv parity — Backend 1 above can satisfy the
+    # CHROMIUM resolution from the host interpreter and then skip Backend 2
+    # entirely, which left a pre-existing standalone $RHODAWK_HOME/venv
+    # (created by install.sh or an earlier run) WITHOUT playwright. Every
+    # standalone consumer (recon_engine.sh Phase 5.75, js_crawl.py,
+    # dom_xss_harness.py, verifiers/xss.py) runs inside that managed venv, so
+    # when it exists, ensure playwright is bootstrapped into it too —
+    # regardless of which interpreter Backend 1 used. Idempotent: Backend 2
+    # already bootstrapped the venv → this probe passes and the block no-ops.
+    if [ -x "$venv_py" ] && ! "$venv_py" -c "import playwright" >/dev/null 2>&1; then
+        echo "    [*] Bootstrapping playwright into the managed venv as well (standalone-consumer parity)..."
+        if _bootstrap_venv_playwright; then
+            "$venv_py" -m playwright install chromium >/dev/null 2>&1 || true
+        else
+            log_warn "could not bootstrap playwright into the managed venv — venv-side consumers may skip the headless JS crawl"
+        fi
+    fi
+
     # Backend 3: a system Chromium, symlinked into the single managed path.
     if [ -z "$resolved" ] || [ ! -x "$resolved" ]; then
         for cand in chromium chromium-browser google-chrome google-chrome-stable; do

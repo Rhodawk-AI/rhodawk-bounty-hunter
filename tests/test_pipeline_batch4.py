@@ -200,7 +200,12 @@ class TestB402JsCrawlInterpreter:
     def test_js_crawl_no_longer_runs_under_bare_python3(self):
         src = RECON_ENGINE.read_text(encoding="utf-8")
         assert 'python3 "$BASE_DIR/tools/js_crawl.py"' not in src
-        assert '"$RHODAWK_PY" "$BASE_DIR/tools/js_crawl.py"' in src
+        # QA batch 8 Finding 1: B4-02's "run under RHODAWK_PY" is refined —
+        # Phase 5.75 now binds js_crawl.py to $_js_py, the first interpreter
+        # (RHODAWK_PYTHON → managed venv → python3) that can actually import
+        # playwright, so it can never degrade to a playwright-less
+        # interpreter. A bare hardcoded python3 call is still forbidden.
+        assert '"$_js_py" "$BASE_DIR/tools/js_crawl.py"' in src
         # the other tool subprocesses share the interpreter
         assert 'python3 "$RTW_ADAPTER"' not in src
         assert 'python3 "$BASE_DIR/tools/scope_checker.py"' not in src
