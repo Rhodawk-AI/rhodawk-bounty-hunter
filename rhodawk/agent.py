@@ -58,6 +58,14 @@ except ImportError:
     from tools.prompt_safety import delimit_untrusted
 
 # ── LangGraph optional import ──────────────────────────────────────────────────
+# QA batch 7: catch Exception, not just ImportError. Version-skewed system
+# langgraph / langchain-core installs can raise TypeError or AttributeError
+# AT IMPORT TIME (compiled against a newer pydantic/langchain-core than the
+# one installed), which used to crash `import rhodawk.agent` even when
+# --langgraph was never requested. Any import failure now degrades cleanly
+# to the built-in ReAct loop: _LANGGRAPH_OK = False and every langgraph /
+# langchain name reset to None (callers guard on _LANGGRAPH_OK and the
+# LangGraph runner re-imports these locally inside the guard).
 try:
     from langgraph.graph import StateGraph, END
     from langgraph.graph.message import add_messages
@@ -67,13 +75,16 @@ try:
     try:
         from langchain_ollama import ChatOllama
         _LANGGRAPH_OK = True
-    except ImportError:
+    except Exception:  # noqa: BLE001 — optional dep, fall back to community
         from langchain_community.chat_models import ChatOllama
         _LANGGRAPH_OK = True
-except ImportError:
+except Exception:  # noqa: BLE001 — optional dep, degrade to REST path
     _LANGGRAPH_OK = False
     StateGraph = END = None
     add_messages = None
+    ToolNode = tools_condition = None
+    HumanMessage = SystemMessage = AIMessage = ToolMessage = None
+    lc_tool = None
 
 # ── Ollama native tool calling (fallback / always available) ───────────────────
 try:
