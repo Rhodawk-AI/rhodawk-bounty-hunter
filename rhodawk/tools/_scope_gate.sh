@@ -69,6 +69,19 @@ _rhodawk_scope_audit_block() {
 
 rhodawk_scope_gate_init() {
     _SCOPE_GATE_TARGET="${2:-}"
+    # Worker-scope seam (live ephemeral-worker fix): list-mode invocations
+    # (param_discovery.sh -l <file>, secrets_hunter.sh --js-bundle <dir>,
+    # cve_scan.sh pass "" as the target) previously resolved NOTHING and the
+    # gate fail-closed with `target '<none>'` even though the parent
+    # (rhodawk-agent / engine.py) had verified a compiled manifest. Fall back
+    # to the normalized run target the parent exports as RHODAWK_TARGET
+    # (flows through safe_scanner_env()). No security change: the target only
+    # feeds the SAME resolution paths 3-4 and the forbidden-target check, and
+    # a manifest must still verify (SHA-256) and cover every probe; with no
+    # manifest resolvable the gate still fails closed.
+    if [ -z "$_SCOPE_GATE_TARGET" ] && [ -n "${RHODAWK_TARGET:-}" ]; then
+        _SCOPE_GATE_TARGET="$RHODAWK_TARGET"
+    fi
     _SCOPE_GATE_MANIFEST="${RHODAWK_SCOPE_MANIFEST:-}"
     _SCOPE_GATE_ACTIVE=0
 

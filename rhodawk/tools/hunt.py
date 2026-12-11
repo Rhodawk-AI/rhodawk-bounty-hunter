@@ -951,6 +951,11 @@ def run_secret_hunt(domain) -> bool:
     out_dir = os.path.join(FINDINGS_DIR, domain, "secrets", ts)
     child_env = _scan_env()
     child_env["SECRETS_OUT_DIR"] = out_dir
+    # Worker-scope seam: secrets_hunter.sh calls the scope gate with an empty
+    # target (it only knows the --js-bundle recon dir); propagate the run
+    # target so the gate resolves the operator's compiled manifest instead of
+    # failing closed with `target '<none>'` on scoped agent runs.
+    child_env.setdefault("RHODAWK_TARGET", domain)
     script = os.path.join(TOOLS_DIR, "secrets_hunter.sh")
     proc = subprocess.Popen(["bash", script, "--js-bundle", recon_dir],
                             shell=False, cwd=BASE_DIR, env=child_env,
@@ -998,6 +1003,11 @@ def run_param_discovery(domain) -> bool:
     out_dir = os.path.join(FINDINGS_DIR, domain, "params", ts)
     child_env = _scan_env()
     child_env["PARAM_OUT_DIR"] = out_dir
+    # Worker-scope seam: list-mode (-l <file>) runs pass NO target argument to
+    # param_discovery.sh, whose scope gate used to fail closed with
+    # `target '<none>'` on every scoped ephemeral-worker sweep. Propagate the
+    # normalized run target so the gate resolves the verified manifest.
+    child_env.setdefault("RHODAWK_TARGET", domain)
     script = os.path.join(TOOLS_DIR, "param_discovery.sh")
     proc = subprocess.Popen(["bash", script, "-l", urls_file],
                             shell=False, cwd=BASE_DIR, env=child_env,
@@ -1056,6 +1066,9 @@ def run_post_param_discovery(domain, cookies="") -> bool:
     out_dir = os.path.join(FINDINGS_DIR, domain, "params", f"post_{ts}")
     child_env = _scan_env(f"Cookie: {cookies}" if cookies else None)
     child_env["PARAM_OUT_DIR"] = out_dir
+    # Worker-scope seam (see run_param_discovery): list-mode runs pass no
+    # target argument — propagate the run target for the scope gate.
+    child_env.setdefault("RHODAWK_TARGET", domain)
     script = os.path.join(TOOLS_DIR, "param_discovery.sh")
     proc = subprocess.Popen(["bash", script, "-l", urls_file],
                             shell=False, cwd=BASE_DIR, env=child_env,

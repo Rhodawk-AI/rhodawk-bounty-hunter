@@ -1773,6 +1773,47 @@ class ToolDispatcher:
         ("xss", "MEDIUM", "hunt-xss"),
     ]
 
+    # Worker-sweep lead hygiene (live fix): negative-result banners, clean
+    # status lines and artifact section headers are NOT findings — they used
+    # to be filed as leads (`[+] added lb-... hunt-misc No HIGH/CRITICAL
+    # findings...`, `hunt-cors cors: OK`, `hunt-cors === cors_summary.txt ===`)
+    # and re-triggered `[!] lead already exists` noise on every
+    # re-classification. Only lines carrying an actual finding indicator
+    # create leads now.
+    _SECTION_HEADER_RE = re.compile(r"^\s*={2,}[^=]*={2,}\s*$")
+    # dispatch() appends "[<tool> completed in 12s]" (and the sandbox path
+    # "[<tool> completed in enclave in 12s]") — run_cors_check's footer
+    # contains the tool name, i.e. the "cors" keyword, so it used to be
+    # picked as the lead summary line when everything else was filtered.
+    _TOOL_FOOTER_RE = re.compile(
+        r"^\[\S+ completed (?:in (?:enclave in )?\S+s)\]\s*$")
+    _CLEAN_STATUS_RE = re.compile(
+        r"^[a-z0-9_.\- ]{1,40}:\s*"
+        r"(?:ok|okay|none|clean|pass(?:ed)?|safe|secure|healthy|empty"
+        r"|not\s+detect(?:ed|able)|no\s+(?:hits?|findings?|issues?|vulns?))\s*[.!]?\s*$",
+        re.IGNORECASE)
+    _NEGATIVE_RESULT_RE = re.compile(
+        r"\bno\s+(?:high|critical|medium|low|sev\w*|findings?|hits?|issues?"
+        r"|vulns?\w*|injections?\w*|results?|leads?|candidates?|misconfig\w*)\b"
+        r"|\b(?:0|zero)\s+(?:findings?|hits?|issues?|vulns?\w*|results?|leads?)\b"
+        r"|\bnothing\s+(?:found|suspicious|anomalous|notable)\b"
+        r"|\bfound\s+no\b|\bnot\s+vulnerable\b|\ball\s+clear\b",
+        re.IGNORECASE)
+
+    @classmethod
+    def _is_negative_or_structural_line(cls, line: str) -> bool:
+        """True for banner/header/status lines that must never become leads."""
+        s = str(line or "").strip()
+        if not s:
+            return True
+        if cls._SECTION_HEADER_RE.match(s):
+            return True
+        if cls._TOOL_FOOTER_RE.match(s):
+            return True
+        if cls._CLEAN_STATUS_RE.match(s):
+            return True
+        return bool(cls._NEGATIVE_RESULT_RE.search(s))
+
     def _classify_obs(self, tool: str, obs: str) -> None:
         """Route severity-keyword hits in tool output to CANDIDATE leads.
 
@@ -1787,6 +1828,14 @@ class ToolDispatcher:
         framing line itself used to be filed as a hunt-rce lead
         (`[+] added lb-... hunt-rce <untrusted_target_data source="...">`)
         whenever run_recon / read_recon_summary output was classified.
+
+        Worker-sweep lead hygiene: negative-result banners ("No HIGH/CRITICAL
+        findings in artifacts..."), clean-status lines ("cors: OK") and
+        artifact section headers ("=== cors_summary.txt ===") are skipped as
+        summary lines. When nothing positive remains, NO candidate and NO
+        lead-board row is created — the old flow filed those banners as
+        hunt-misc / hunt-cors leads and then re-printed
+        "[!] lead already exists (same skill+evidence)" on every worker turn.
         """
         envelope_line_re = re.compile(r"</?untrusted_target_data\b",
                                       re.IGNORECASE)
@@ -1804,10 +1853,13 @@ class ToolDispatcher:
         sev_hint, skill = matched
         summary = ""
         for ln in content_lines:
-            if any(kw in ln.lower() for kw in
+            stripped = ln.strip()
+            if self._is_negative_or_structural_line(stripped):
+                continue
+            if any(kw in stripped.lower() for kw in
                    ("critical", "high", "injectable", "rce", "exposed", "found",
                     "medium", "sql", "ssrf", "idor", "xss", "cors", "redirect")):
-                summary = ln.strip()[:300]
+                summary = stripped[:300]
                 break
         if not summary:
             return
@@ -1820,13 +1872,16 @@ class ToolDispatcher:
         )
         # Push to the lead board so the candidate is never forgotten and the
         # verifier/swarm can pick it up. Best-effort — never break the agent.
+        # quiet=True: duplicate suppression stays silent — a 20-worker sweep
+        # re-observing the same evidence must not print
+        # "[!] lead already exists (same skill+evidence)" once per turn.
         try:
             import importlib
             lb = importlib.import_module("tools.lead_board")
             prio = {"CRITICAL": "high", "HIGH": "high",
                     "MEDIUM": "med", "LOW": "low"}.get(sev_hint, "low")
             lb.add(self.domain, skill, summary[:200],
-                   f"{tool} candidate", prio)
+                   f"{tool} candidate", prio, quiet=True)
         except Exception:  # noqa: BLE001
             pass
 
@@ -3519,6 +3574,20 @@ def _load_scope_from_manifest(scope_value: str, target: str):
     # the live-host count of every scoped agent run. Export an integer
     # ceiling (>= 1); the float precision stays on manifest.max_rps for
     # Python-internal limiters that read it directly.
+    # Worker-scope seam (live ephemeral-worker fix): the manifest was verified
+    # IN-PROCESS only, so every scanner subprocess spawned via
+    # safe_scanner_env() (a copy of os.environ) resolved no manifest and the
+    # shell gate fail-closed with `no compiled scope manifest resolved for
+    # target '<none>'` (list-mode calls like `param_discovery.sh -l` pass an
+    # empty target too). Export the VERIFIED path — the verified authority
+    # outranks any inherited env value, the same contract engine.py uses for
+    # its children (`child_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path`) —
+    # plus the normalized run target so _scope_gate.sh resolution and audit
+    # rows never operate on an empty target. No security change: the path
+    # exported here is the one that already passed SHA-256 + membership +
+    # metadata checks above.
+    os.environ["RHODAWK_SCOPE_MANIFEST"] = str(manifest_path)
+    os.environ.setdefault("RHODAWK_TARGET", str(target or "").strip())
     os.environ.setdefault(
         "RHODAWK_RATE_LIMIT",
         str(max(1, int(math.ceil(float(manifest.max_rps))))))
@@ -4063,6 +4132,15 @@ Token budget:
         # scope-manifest failures; the agent matches that contract).
         print(f"{RED}[Agent] SCOPE REFUSED: {exc}{NC}")
         sys.exit(3)
+
+    # Worker-scope seam: the run target is propagated to every scanner child
+    # (RHODAWK_TARGET flows through safe_scanner_env()) so _scope_gate.sh in
+    # list-mode scripts (`param_discovery.sh -l`, `secrets_hunter.sh
+    # --js-bundle`) resolves manifests against the real target instead of an
+    # empty one ('<none>'). setdefault: an operator-provided RHODAWK_TARGET
+    # wins. Exported only AFTER the scope gates above passed, so a refused
+    # target can never leak into a child environment.
+    os.environ.setdefault("RHODAWK_TARGET", str(args.target or "").strip())
 
     # v2.1.4 Bug #10 (backend probe now AFTER the security gates): check the
     # LLM backend BEFORE creating any session state — startup failures print

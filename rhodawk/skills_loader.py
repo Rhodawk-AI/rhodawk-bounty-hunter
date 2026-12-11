@@ -42,6 +42,130 @@ _NOISE_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# ── Worker-sweep URL hygiene (live ephemeral-worker fix) ─────────────────────
+# katana / js-crawl over SPA targets capture JS template EXPRESSIONS that the
+# running app resolved into request paths — `{{href}}` became
+# /%7B%7Bhref%7D%7D/socket.io/main.js, `+_(i[8])+` became /%60+_%28i%5B8%5D%29
+# +... and escaped backslashes produced /%5C/assets/... — plus non-interactive
+# static bundles (styles.css, chunk-<hash>.js, logos). Fanning ephemeral
+# workers out on these burned every worker slot on non-endpoint paths
+# ([js-crawl] status=ok pages=0 endpoints=1 repeated 20+ times). The sanitizer
+# below drops them BEFORE worker fan-out (prioritized_endpoints is the single
+# dispatch point); the raw corpus stays untouched on disk for jsmax /
+# run_js_analysis mining.
+#
+# 1. Template-expression artifacts: encoded/ literal {{ }} braces, encoded
+#    backticks (` %60), encoded backslashes (%5C) and ${...} interpolations.
+_TEMPLATE_EXPR_RE = re.compile(
+    r"%7b|%7d|\{\{|\}\}|%60|`|%5c|\$\{", re.IGNORECASE)
+# 2. Non-interactive static assets (never an endpoint a worker can hunt).
+#    NOTE: .map is deliberately NOT here — source maps are a source-leak
+#    signal (hunt-source-leak) and are still fanned out.
+_STATIC_ASSET_EXT_RE = re.compile(
+    r"\.(?:css|png|jpe?g|gif|bmp|webp|tiff?|svg|ico|woff2?|ttf|otf|eot"
+    r"|mp[34]|webm|wav|ogg|flv|mov|avi)(?:$|[?#])",
+    re.IGNORECASE)
+# 3. Framework bundle files: chunk-<hash>.js, main/runtime/polyfills/vendor/
+#    styles [.-<hash>].js, *.chunk.js — static code, not hunt targets.
+_FRAMEWORK_BUNDLE_RE = re.compile(
+    r"(?:^|/)(?:[\w.@~-]+-)?"
+    r"(?:chunk|main|runtime|polyfills?|vendor|common|styles|bootstrap|lazy)"
+    r"(?:[-.~][\w.~-]+)?\.(?:js|mjs)$",
+    re.IGNORECASE)
+
+
+def is_worker_noise_url(url: str) -> bool:
+    """True when a captured URL is template-literal junk or a non-interactive
+    static asset — never dispatched to ephemeral workers.
+
+    Checks run against the PATH component only: a real endpoint such as
+    /redirect?to=/x.png (open-redirect candidate) or /search?q={{7*7}}
+    (SSTI probe candidate) must survive even though its QUERY string ends
+    with an asset extension or contains template braces."""
+    u = str(url or "").strip()
+    if not u:
+        return True
+    if "://" in u:
+        try:
+            path = urlsplit(u).path or "/"
+        except ValueError:
+            path = u.split("?", 1)[0].split("#", 1)[0]
+    else:
+        path = u.split("?", 1)[0].split("#", 1)[0]
+    if not path:
+        return True
+    if _TEMPLATE_EXPR_RE.search(path):
+        return True
+    if _STATIC_ASSET_EXT_RE.search(path):
+        return True
+    return bool(_FRAMEWORK_BUNDLE_RE.search(path))
+
+
+def _fanout_origin(truth: dict[str, Any] | None) -> str:
+    """Most common URL origin among the fused rows (lowercased netloc).
+
+    Bare-path rows (js extraction writes routes like ``/rest/user/whoami``)
+    are deduplicated against this origin so ``/rest/x`` and
+    ``https://host:port/rest/x`` collapse onto one worker endpoint. Falls
+    back to the first first-party origin host, then to "" (no cross-form
+    merge — keys stay path-only)."""
+    from collections import Counter
+    c: Counter = Counter()
+    for row in (truth or {}).get("urls") or []:
+        u = str(row.get("url") or "")
+        if "://" in u:
+            try:
+                c[urlsplit(u).netloc.lower()] += 1
+            except ValueError:
+                pass
+    if c:
+        return c.most_common(1)[0][0]
+    for h in (truth or {}).get("hosts") or []:
+        if h.get("asset_class") == "FIRST_PARTY_ORIGIN":
+            return str(h.get("host") or "").lower()
+    return ""
+
+
+def _dedupe_key(route: str, origin: str = "") -> str:
+    """Normalized endpoint-path identity for worker fan-out dedupe.
+
+    origin+path (lowercased, query/fragment dropped, trailing / collapsed)
+    — /rest/products/search, /rest/products/search?q=x and
+    https://host:port/rest/products/search are ONE endpoint for a worker;
+    duplicate chunk-<hash>.js bundles collapse the same way. Bare-path rows
+    are keyed against ``origin`` (the run's dominant origin) so relative and
+    absolute rows of the same route merge; a row that carries its own host
+    always keys on that host (cross-host paths never merge)."""
+    s = str(route or "").strip().lower()
+    if not s:
+        return ""
+    if "://" in s or s.startswith("//"):
+        try:
+            sp = urlsplit(s if "://" in s else f"http:{s}")
+            host, path = sp.netloc.lower(), sp.path or "/"
+        except ValueError:
+            host, path = "", s.split("?", 1)[0].split("#", 1)[0]
+    else:
+        host, path = "", s.split("?", 1)[0].split("#", 1)[0]
+    path = path.rstrip("/") or "/"
+    if not host and origin:
+        host = origin
+    return f"{host}{path}"
+
+
+def _row_richness(ep: dict) -> int:
+    """Rank parallel rows sharing one normalized path — richer rows win."""
+    s = 0
+    if ep.get("api_spec"):
+        s += 8
+    if str(ep.get("method") or "GET").upper() not in ("GET", ""):
+        s += 4
+    if ep.get("parameters") or ep.get("path_params"):
+        s += 2
+    if ep.get("has_body") or ep.get("auth_required"):
+        s += 1
+    return s
+
 # ── Signal → skill routing table ─────────────────────────────────────────────
 # Ordered by specificity: first match wins. Each row is
 # (skill_name, signal keywords that justify the playbook).
@@ -277,23 +401,32 @@ def prioritized_endpoints(truth: dict[str, Any] | None,
     candidates and auth/admin/file/exec routes are exactly what an
     ephemeral worker should probe before blindly hitting ``/``. Every row
     carries the fields the ephemeral worker needs. Returns at most
-    ``limit`` rows."""
+    ``limit`` rows.
+
+    Worker-sweep URL hygiene: template-expression artifacts (%7B%7B…,
+    %60…, %5C/…), non-interactive static assets (.css/.png/.svg/.woff*/.ico)
+    and framework bundle files (chunk-*.js, main/runtime/vendor bundles) are
+    dropped, and the remaining rows are deduplicated on their normalized
+    endpoint path BEFORE fan-out — a katana crawl over an Angular SPA used to
+    burn every worker slot on /%7B%7Bhref%7D%7D/socket.io/main.js-style
+    non-endpoints."""
     if not truth or not isinstance(truth, dict):
         return []
     endpoints: list[dict] = []
     for row in truth.get("urls") or []:
         url = str(row.get("url") or "")
-        if not url:
+        if not url or is_worker_noise_url(url):
             continue
         endpoints.append({"route": url, "method": "GET",
                           "discovered_by": row.get("discovered_by") or []})
     for row in truth.get("js_endpoints") or []:
         ep = str(row.get("endpoint") or "")
-        if ep:
-            endpoints.append({"route": ep, "method": "GET", "js": True})
+        if ep and not is_worker_noise_url(ep):
+            endpoints.append({"route": ep, "method": "GET", "js": True,
+                              "discovered_by": row.get("discovered_by") or []})
     for row in truth.get("api_endpoints") or []:
         url = str(row.get("url") or "")
-        if not url:
+        if not url or is_worker_noise_url(url):
             continue
         endpoints.append({
             "route": url,
@@ -306,6 +439,30 @@ def prioritized_endpoints(truth: dict[str, Any] | None,
             "api_spec": True,
             "discovered_by": ["urls/openapi_endpoints.json"],
         })
+    # Deduplicate normalized endpoint paths BEFORE scoring/fan-out. Parallel
+    # rows (plain URL vs js-extracted vs OpenAPI) collapse onto the richer
+    # row, so a structured api_spec row wins over its plain-URL twin.
+    origin = _fanout_origin(truth)
+    dedup: dict[str, dict] = {}
+    for ep in endpoints:
+        key = _dedupe_key(ep.get("route") or "", origin)
+        if not key:
+            continue
+        cur = dedup.get(key)
+        if cur is None:
+            dedup[key] = ep
+        elif _row_richness(ep) > _row_richness(cur):
+            # Keep the original discovery provenance alongside the richer row.
+            merged_by = set(cur.get("discovered_by") or []) | \
+                set(ep.get("discovered_by") or [])
+            ep = dict(ep)
+            ep["discovered_by"] = sorted(merged_by)
+            dedup[key] = ep
+        else:
+            cur["discovered_by"] = sorted(
+                set(cur.get("discovered_by") or [])
+                | set(ep.get("discovered_by") or []))
+    endpoints = list(dedup.values())
     # Enrich with host-level truth (status/tech/asset class) where possible.
     host_index: dict[str, dict] = {}
     for host in truth.get("hosts") or []:

@@ -436,25 +436,38 @@ def touch(target, lead_id, status, note, finding_id=None):
     print(f"[+] {lead_id} -> {hit['status']}" + (f"  ({hit['note']})" if hit.get("note") else ""))
 
 
-def add(target, skill, evidence, signal, priority, finding_id=None):
+def add(target, skill, evidence, signal, priority, finding_id=None, quiet=False):
+    """Add one lead (deduped by skill+evidence).
+
+    quiet=True suppresses the duplicate/rejection chatter (`[!] lead already
+    exists (same skill+evidence)` / `[!] lead rejected by adjudication: ...`).
+    The ephemeral-worker path (agent._classify_obs) passes quiet=True so a
+    20-worker sweep that re-observes the same evidence stays silent instead
+    of printing the same warning line once per worker turn; genuine NEW leads
+    still announce with `[+] added lb-...`. Returns the new lead id, or None
+    when the lead was a duplicate / rejected.
+    """
     with ledger_lock(target):
         leads = load_ledger(target)
         if any(dedup_key(l["skill"], l["evidence"]) == dedup_key(skill, evidence) for l in leads):
-            print("[!] lead already exists (same skill+evidence)")
-            return
+            if not quiet:
+                print("[!] lead already exists (same skill+evidence)")
+            return None
         ld = {"id": "lb-" + secrets.token_hex(3), "target": target, "skill": skill,
               "priority": priority, "signal": signal or "manual", "why": "manually added",
               "evidence": norm_evidence(evidence), "source": "manual", "status": "new",
               "note": "", "created": now_iso(), "last_seen": now_iso(), "seen_count": 1}
         ok, reason = adjudicate(ld)
         if not ok:
-            print(f"[!] lead rejected by adjudication: {reason}")
-            return
+            if not quiet:
+                print(f"[!] lead rejected by adjudication: {reason}")
+            return None
         if finding_id:
             ld["finding_id"] = finding_id
         leads.append(ld)
         save_ledger(target, leads)
     print(f"[+] added {ld['id']}  {skill}  {evidence}")
+    return ld["id"]
 
 
 def main():
