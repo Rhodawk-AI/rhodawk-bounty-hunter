@@ -196,8 +196,11 @@ class TestLiveHostIngest:
         assert hosts["extra.example.com"]["asset_class"] == rf.CLASS_ORIGIN
         assert "live/live_hosts.txt" in hosts["extra.example.com"]["discovered_by"]
         # The only resolved IP (76.76.21.21) belongs to the CDN edge; the
-        # first-party rows here carry no resolved A records.
-        assert truth["counts"]["origin_ips"] == 0
+        # first-party rows here carry no resolved A records. Pipeline bug 5
+        # fix: origins are identified by `ip or host` — origin rows without
+        # DNS evidence still count by their host name (Phase 2.5 said
+        # "N first-party origin(s)"; the fusion must not contradict it).
+        assert truth["counts"]["origin_ips"] == 2
 
     def test_parse_httpx_line_both_column_orders(self):
         a = rf.parse_httpx_line(
@@ -303,7 +306,7 @@ class TestFuse:
         # one cluster; cdn differs → second cluster.
         assert c["unique_host_clusters"] == 2
         assert c["cdn_edges"] == 1
-        assert c["origin_ips"] == 1          # t.example.com -> 93.184.216.34
+        assert c["origin_ips"] == 2          # t.example.com -> 93.184.216.34 (ip) + host-fallback origin
         assert c["open_ports"] == 2
         assert c["js_endpoints"] == 2
         # URL canonicalization: utm stripped; page=2 vs page=3 collapse on the

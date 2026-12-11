@@ -798,6 +798,21 @@ if [ -d "$RECON_DIR" ] && [ -n "$(ls -A "$RECON_DIR" 2>/dev/null)" ]; then
     fi
     [ -f "$RECON_DIR/recon_truth.json" ] && \
         mv -f "$RECON_DIR/recon_truth.json" "$RECON_DIR/.prev_run/recon_truth.json"
+    # Live-QA fix (pipeline bug 1): a scanner subprocess that fails mid-run
+    # (httpx flag parse error, binary crash) used to leave live/+urls/ empty
+    # and the canonical fusion wrote a zeroed recon_truth.json OVER the last
+    # good one — the operator lost the only copy of the prior corpus. Archive
+    # the previous run's live/ and urls/ evidence alongside the truth so the
+    # failed-scanner restore below can put it back.
+    rm -rf "$RECON_DIR/.prev_run/live" "$RECON_DIR/.prev_run/urls"
+    [ -d "$RECON_DIR/live" ] && cp -r "$RECON_DIR/live" "$RECON_DIR/.prev_run/live" 2>/dev/null || true
+    [ -d "$RECON_DIR/urls" ] && cp -r "$RECON_DIR/urls" "$RECON_DIR/.prev_run/urls" 2>/dev/null || true
+    # Live-QA fix (pipeline bug 6): Phase 9 nuclei findings were the ONLY run
+    # artifact destroyed without archive on a re-run — a follow-up recon (the
+    # agent re-runs the sweep) erased High/Medium hits before the Phase 2
+    # consolidation or the report could ever read them. Archive like truth.
+    rm -rf "$RECON_DIR/.prev_run/nuclei"
+    [ -d "$RECON_DIR/nuclei" ] && cp -r "$RECON_DIR/nuclei" "$RECON_DIR/.prev_run/nuclei" 2>/dev/null || true
     # Commit 3: the scope/ directory is STANDING AUTHORIZATION STATE, not a
     # stale run artifact — compiled_scope.json (auto-detected by the gate on
     # the next run) and the cumulative dropped_oos.txt quarantine log must
@@ -1019,6 +1034,7 @@ if [ "$TARGET_TYPE" = "ip" ] || [ "$TARGET_TYPE" = "local" ] \
         || [ "$TARGET_TYPE" = "cidr" ]; then
     log_step "Phase 1.5 skipped: DNS/ASN/CDN gap-fill is domain-only (target type: $TARGET_TYPE)"
 elif _rtw_ready; then
+    RTW_RAN_THIS_RUN=1
     if [ "$SCOPE_OPT_OUT" = "1" ]; then
         log_warn "reconFTW gap-fill running UNSCOPED (--no-scope-check) — demo/testing only"
     elif [ ${#SCOPE_DOMAIN_ARGS[@]} -eq 0 ]; then
@@ -1189,6 +1205,12 @@ if [ -x "$HTTPX_BIN" ] && [ -s "$RECON_DIR/subdomains/all.txt" ]; then
         HTTPX_REDIRECT_ARGS=()
         log_info "Scope enforcement on: httpx redirect-following disabled (no off-scope hops)"
     fi
+    # Live-QA fix (pipeline bug 1): capture httpx's exit status. A Go flag
+    # parse error (`invalid value "5.0" for flag -rate-limit`), a crashed
+    # binary or a SIGTERM all used to vanish behind `|| true` and the run
+    # fused a zeroed recon_truth.json over the previous good one.
+    HTTPX_RAN_OK=0
+    _httpx_rc=0
     "$HTTPX_BIN" -l "$RECON_DIR/subdomains/all.txt" \
         -silent \
         -status-code \
@@ -1199,13 +1221,42 @@ if [ -x "$HTTPX_BIN" ] && [ -s "$RECON_DIR/subdomains/all.txt" ]; then
         -threads "$THREADS" \
         -rate-limit "$RATE_LIMIT" \
         ${RHODAWK_AUTH_ARGS[@]+"${RHODAWK_AUTH_ARGS[@]}"} \
-        -o "$RECON_DIR/live/httpx_full.txt" 2>/dev/null || true
+        -o "$RECON_DIR/live/httpx_full.txt" 2>/dev/null || _httpx_rc=$?
+    [ "$_httpx_rc" -eq 0 ] && HTTPX_RAN_OK=1
+    if [ "$_httpx_rc" -ne 0 ]; then
+        log_warn "httpx exited non-zero (rc=$_httpx_rc) — scanner failure recorded (live/.scanner_failure)"
+        printf 'scanner=httpx rc=%s date=%s\n' "$_httpx_rc" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            > "$RECON_DIR/live/.scanner_failure" 2>/dev/null || true
+    fi
 
     # Extract just the URLs for other tools
     awk '{print $1}' "$RECON_DIR/live/httpx_full.txt" > "$RECON_DIR/live/urls.txt" 2>/dev/null || true
     # v2.3.2 (fix 13): pin the live corpus to the explicitly targeted port —
     # ffuf / nuclei / config-exposure all consume urls.txt.
     _rhodawk_pin_target_port "$RECON_DIR/live/urls.txt" "url"
+
+    # Live-QA fix (pipeline bug 1): when the httpx scanner subprocess FAILED
+    # (non-zero exit — flag parse error, crash, kill) and the current run has
+    # NO live evidence, restore the previous run's live/+urls/ corpus from the
+    # .prev_run archive instead of letting a failed probe zero out the run.
+    # A scanner that FAILED must never be indistinguishable from a target
+    # that is legitimately dead: the restore keeps downstream phases
+    # (katana/nuclei/ports/fusion) working from the last known-good corpus,
+    # and recon_truth.json is no longer clobbered with empty results. An
+    # httpx that exited 0 with zero live hosts is a REAL all-dead result and
+    # is intentionally NOT restored.
+    if [ "$HTTPX_RAN_OK" -eq 0 ] && [ ! -s "$RECON_DIR/live/urls.txt" ] \
+       && [ -s "$RECON_DIR/.prev_run/live/urls.txt" ]; then
+        log_warn "httpx failed and produced 0 live hosts — restoring prior run's live/+urls/ evidence from .prev_run (clobber guard)"
+        cp -r "$RECON_DIR/.prev_run/live/." "$RECON_DIR/live/" 2>/dev/null || true
+        rm -rf "$RECON_DIR/urls"
+        if [ -d "$RECON_DIR/.prev_run/urls" ]; then
+            cp -r "$RECON_DIR/.prev_run/urls" "$RECON_DIR/urls" 2>/dev/null || true
+        fi
+        printf 'restored_from=.prev_run reason=httpx_failure date=%s\n' \
+            "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            > "$RECON_DIR/live/.restored_from_prev_run" 2>/dev/null || true
+    fi
 
     LIVE_COUNT=$(wc -l 2>/dev/null < "$RECON_DIR/live/urls.txt" || echo 0)
     log_done "Live hosts: $LIVE_COUNT"
@@ -1283,6 +1334,11 @@ if [ -x "$HTTPX_BIN" ] && [ -s "$RECON_DIR/subdomains/all.txt" ]; then
 else
     if ! [ -x "$HTTPX_BIN" ]; then
         warn_missing httpx "HTTP probing"
+        # Pipeline bug 1 note: a MISSING httpx binary keeps the B5 run-
+        # isolation semantics (fresh run, prior truth archived under
+        # .prev_run, Summary counts this run only — a dead probe must never
+        # masquerade as run-1 data). Only a scanner that RAN and FAILED
+        # (rc != 0, above) triggers the clobber-guard restore.
     else
         log_warn "No hosts to probe (empty subdomains/all.txt) — skipping HTTP probing"
     fi
@@ -1460,7 +1516,19 @@ CHROMIUM_PATH="$(_rhodawk_chromium_path)"
 KATANA_BROWSER_ARGS=()
 if [ -n "$CHROMIUM_PATH" ] && [ -x "$CHROMIUM_PATH" ]; then
     export CHROME_BIN="$CHROMIUM_PATH" CHROME_PATH="$CHROMIUM_PATH"
-    KATANA_BROWSER_ARGS=(-headless -system-chrome)
+    # Live-QA fix (pipeline bug 2): `-system-chrome` alone made go-rod search
+    # well-known chrome names — a managed binary at ~/.rhodawk/browser/chromium
+    # is NOT one of them — so headless mode silently failed (0 URLs / 0 JS
+    # files on SPA targets). `-scp` (-system-chrome-path) hands katana the
+    # EXACT managed binary. `-nos` (-no-sandbox) is required whenever the run
+    # executes as root or inside a container/VPS sandbox: stock Chromium
+    # refuses to launch its sandbox there and katana died before rendering.
+    KATANA_BROWSER_ARGS=(-headless -system-chrome -scp "$CHROMIUM_PATH")
+    if [ "$(id -u 2>/dev/null || echo 1)" = "0" ] || [ -f /.dockerenv ] \
+       || [ -n "${RHODAWK_KATANA_NO_SANDBOX:-}" ]; then
+        KATANA_BROWSER_ARGS+=(-nos)
+        log_step "Sandboxed/root environment detected — katana headless chrome gets --no-sandbox"
+    fi
     log_step "Managed Chromium: $CHROMIUM_PATH — katana headless SPA mode (JS chunk extraction)"
 fi
 
@@ -1470,14 +1538,29 @@ if command -v katana &>/dev/null && [ -s "$RECON_DIR/live/urls.txt" ]; then
         log_info "Tip: bash install_tools.sh --browser enables headless SPA crawling"
     fi
     head -50 "$RECON_DIR/live/urls.txt" > "$RECON_DIR/urls/katana_targets.txt"
+    # Live-QA fix (pipeline bug 2): stderr was discarded (`2>/dev/null || true`),
+    # so a browser-launch failure (missing chrome, root sandbox crash, offline
+    # rod download) silently rendered as "katana: 0 URLs". Keep the error log
+    # on disk, surface the exit status, and WARN when a target list was
+    # crawled but nothing was discovered.
+    _katana_rc=0
     timeout 300 katana \
         -list "$RECON_DIR/urls/katana_targets.txt" \
         -d 3 -jc -kf all -silent \
         -c 50 -p 20 \
+        -elog "$RECON_DIR/urls/katana_errors.log" \
         ${KATANA_BROWSER_ARGS[@]+"${KATANA_BROWSER_ARGS[@]}"} \
         ${RHODAWK_AUTH_ARGS[@]+"${RHODAWK_AUTH_ARGS[@]}"} \
-        -o "$RECON_DIR/urls/katana.txt" 2>/dev/null || true
-    log_done "katana: $(wc -l < "$RECON_DIR/urls/katana.txt" 2>/dev/null || echo 0) URLs"
+        -o "$RECON_DIR/urls/katana.txt" 2>"$RECON_DIR/urls/katana.stderr.log" || _katana_rc=$?
+    KATANA_URLS=$(wc -l < "$RECON_DIR/urls/katana.txt" 2>/dev/null || echo 0)
+    if [ "$_katana_rc" -ne 0 ]; then
+        log_warn "katana exited non-zero (rc=$_katana_rc; 124 = 5min cap) — see urls/katana.stderr.log"
+    fi
+    if [ "$KATANA_URLS" -eq 0 ]; then
+        _katana_targets=$(wc -l < "$RECON_DIR/urls/katana_targets.txt" 2>/dev/null || echo 0)
+        log_warn "katana discovered 0 URLs on ${_katana_targets} target(s) — headless browser failure? Inspect urls/katana.stderr.log (and \`katana -health-check\`)"
+    fi
+    log_done "katana: $KATANA_URLS URLs"
 fi
 
 # ── OpenAPI/Swagger surface ingestion ────────────────────────────────────
@@ -1629,6 +1712,7 @@ if [ "$TARGET_TYPE" = "ip" ] || [ "$TARGET_TYPE" = "local" ] \
         || [ "$TARGET_TYPE" = "cidr" ]; then
     log_step "Phase 5.5 skipped: virtualhosts/JS/TLS gap-fill is domain-only (target type: $TARGET_TYPE)"
 elif _rtw_ready; then
+    RTW_RAN_THIS_RUN=1
     _rtw_run_phase "5.5" || log_step "reconFTW Phase 5.5 reported failures — continuing native pipeline"
     mkdir -p "$RECON_DIR/urls"
     touch "$RECON_DIR/urls/all.txt"
@@ -2019,6 +2103,10 @@ fi
 # ============================================================
 echo ""
 log_info "Canonical Fusion (recon_truth.json)"
+# Live-QA fix (pipeline bug 7): let recon_fusion.py know whether reconFTW
+# actually ran this run, so stale rtw_manifest.json entries from previous
+# runs are never mirrored into recon_truth.json tool_health.
+export RTW_RAN_THIS_RUN="${RTW_RAN_THIS_RUN:-0}"
 if command -v python3 &>/dev/null && [ -f "$BASE_DIR/tools/recon_fusion.py" ]; then
     if python3 "$BASE_DIR/tools/recon_fusion.py" fuse --recon-dir "$RECON_DIR" --target "$TARGET" \
         ${RTW_SCOPE_ARGS[@]+"${RTW_SCOPE_ARGS[@]}"} ; then
@@ -2090,13 +2178,28 @@ fi
 
 # Step 1B: honest per-capability health table for the reconFTW delegation —
 # a 0.1s silent no-op can never hide behind rc=0.
-if [ -f "$RTW_ADAPTER" ] && command -v python3 &>/dev/null; then
+# Live-QA fix (pipeline bug 7): the table is a projection of the PERSISTENT
+# rtw_manifest.json — without a current-run gate, a local/IP run that skips
+# Phases 1.5/5.5 re-printed stale CAP_* rows (including a DEGRADED
+# "_is_behind_nat: command not found" line) from an unrelated earlier run.
+# The table now renders ONLY when reconFTW actually executed this run; a
+# skipped local run prints an explicit SKIPPED line instead of stale rows.
+case "$(printf '%s' "${TARGET_TYPE:-}" | tr -d '[:space:]')" in
+    ip|local|cidr) _is_local_target=1 ;;
+    *)             _is_local_target=0 ;;
+esac
+if [ "${RTW_RAN_THIS_RUN:-0}" = "1" ] && [ -f "$RTW_ADAPTER" ] \
+        && command -v python3 &>/dev/null; then
     RTW_HEALTH="$("$RHODAWK_PY" "$RTW_ADAPTER" health-table --target "$TARGET" 2>/dev/null || true)"
     if [ -n "$RTW_HEALTH" ]; then
         echo ""
         echo "$RTW_HEALTH"
         echo ""
     fi
+elif [ "$_is_local_target" -eq 1 ]; then
+    echo ""
+    echo "  reconFTW capability gap-fill: SKIPPED (local target — Phases 1.5/5.5 are domain-only)"
+    echo ""
 fi
 
 echo ""
