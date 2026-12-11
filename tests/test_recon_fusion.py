@@ -517,7 +517,68 @@ class TestPortAttribution:
         assert len(truth["unattributed_ports"]) == 1
         row = truth["unattributed_ports"][0]
         assert row["port"] == 80 and row["source_host"] == "127.0.0.1"
-        assert truth["counts"]["open_ports"] == 0
+        # QA batch 8 (Finding 5): the E9 guard still keeps the shared-IP row
+        # out of the per-host port list, but counts.open_ports is now the
+        # DISCOVERED total (attributed + unattributed) — a shared-IP run
+        # never silently reports ports=0 again. The unattributed share is
+        # surfaced separately.
+        assert truth["counts"]["open_ports"] == 1
+        assert truth["counts"]["open_ports_unattributed"] == 1
+
+    def test_ip_literal_single_host_self_resolves(self, tmp_path):
+        """QA batch 8 (Finding 5): the engine's Phase 2.5 self-resolution
+        writes `127.0.0.1<TAB>127.0.0.1<TAB>` — the literal IS the address.
+        Fusion must then attribute the nmap rows to that host: a single-host
+        IP-literal run reports origin_ips=1 and open_ports=1 (not ports=0)."""
+        rd = self._dir(
+            tmp_path,
+            "Host: 127.0.0.1 () Ports: 8080/open/tcp//http//stub-tech/\n",
+            resolution="127.0.0.1\t127.0.0.1\t\n")
+        (rd / "live" / "httpx_full.txt").write_text(
+            "https://127.0.0.1:3028 [200] [Stub API] [] [512]\n")
+        truth, _ = rf.fuse(rd, "127.0.0.1")
+        assert truth["counts"]["origin_ips"] == 1
+        assert truth["counts"]["open_ports"] == 1
+        assert truth["counts"]["open_ports_unattributed"] == 0
+        assert truth["ports"] == [{
+            "host": "127.0.0.1", "port": 8080, "protocol": "tcp",
+            "service": "http", "nmap_host": "127.0.0.1",
+            "discovered_by": ["ports/nmap_greppable.txt"]}]
+        assert truth["unattributed_ports"] == []
+        origin_host = next(h for h in truth["hosts"]
+                           if h["host"] == "127.0.0.1")
+        assert origin_host["ips"] == ["127.0.0.1"]
+        assert origin_host["asset_class"] == "FIRST_PARTY_ORIGIN"
+
+    def test_summary_print_surfaces_unattributed_share(self, tmp_path,
+                                                       isolated_home,
+                                                       capsys):
+        """The fuse summary line must show the unattributed share when one
+        exists and stay clean when it doesn't — a shared-IP run can never
+        silently print ports=0 again."""
+        rd = self._dir(
+            tmp_path,
+            "Host: 127.0.0.1 () Ports: 80/open/tcp//http//stub-tech/\n",
+            resolution="app.t.example.com\t127.0.0.1\t\n"
+                       "oos.example.test\t127.0.0.1\t\n")
+        rc = rf.main(["fuse", "--recon-dir", str(rd),
+                      "--target", "t.example.com"])
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "ports=1" in out
+        assert "1 unattributed" in out
+
+        # clean run: no unattributed share → no note
+        rd2 = self._dir(
+            tmp_path,
+            "Host: 10.0.0.15 () Ports: 80/open/tcp//http//stub-tech/\n",
+            resolution="app.t.example.com\t10.0.0.15\t\n")
+        rc = rf.main(["fuse", "--recon-dir", str(rd2),
+                      "--target", "t.example.com"])
+        assert rc == 0
+        out2 = capsys.readouterr().out
+        assert "ports=1" in out2
+        assert "unattributed" not in out2
 
     def test_hostless_open_ports_fallback_is_unattributed(self, tmp_path):
         rd = self._dir(tmp_path, greppable="", open_ports="80/open\n")

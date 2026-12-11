@@ -8,6 +8,15 @@ SCOPE="global"
 ASSUME_YES="no"
 PURGE_CONFIG="no"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# QA batch 8 (Finding 4): mirror install.sh:35 — --project must anchor to
+# the directory the operator is IN ($INVOKED_CWD/.claude, .opencode, .pi,
+# .codex, .agents), never to the repo checkout that holds uninstall.sh.
+# The old $SCRIPT_DIR anchoring made `cd ~/myproj && bash
+# /path/to/repo/uninstall.sh --project` inspect the repo's own dot-dirs
+# instead of the project's, so project-local artifacts survived every
+# uninstall. When invoked from inside the repo, $INVOKED_CWD == $SCRIPT_DIR
+# and both scopes coincide (in-repo fallback preserved).
+INVOKED_CWD="$(pwd)"
 
 usage() {
     cat <<'EOF'
@@ -220,7 +229,7 @@ PY
 uninstall_claude() {
     local root="${1:-}"
     if [ -z "$root" ]; then
-        if [ "$SCOPE" = "project" ]; then root="$SCRIPT_DIR/.claude"; else root="$HOME/.claude"; fi
+        if [ "$SCOPE" = "project" ]; then root="$INVOKED_CWD/.claude"; else root="$HOME/.claude"; fi
     fi
     remove_tree_items "$SCRIPT_DIR/skills/*" "$root/skills" "Claude skill"
     remove_files "$SCRIPT_DIR/commands/*.md" "$root/commands" "Claude command"
@@ -348,7 +357,7 @@ PY
 uninstall_opencode() {
     local root
     if [ "$SCOPE" = "project" ]; then
-        root="$SCRIPT_DIR/.opencode"
+        root="$INVOKED_CWD/.opencode"
     else
         root="${OPENCODE_CONFIG_DIR:-$HOME/.config/opencode}"
     fi
@@ -382,28 +391,28 @@ uninstall_opencode() {
 
 uninstall_pi() {
     local root
-    if [ "$SCOPE" = "project" ]; then root="$SCRIPT_DIR/.pi"; else root="$HOME/.pi/agent"; fi
+    if [ "$SCOPE" = "project" ]; then root="$INVOKED_CWD/.pi"; else root="$HOME/.pi/agent"; fi
     remove_tree_items "$SCRIPT_DIR/skills/*" "$root/skills" "Pi skill"
     remove_files "$SCRIPT_DIR/commands/*.md" "$root/prompts" "Pi prompt"
 }
 
 uninstall_codex() {
     local root
-    if [ "$SCOPE" = "project" ]; then root="$SCRIPT_DIR/.codex"; else root="${CODEX_HOME:-$HOME/.codex}"; fi
+    if [ "$SCOPE" = "project" ]; then root="$INVOKED_CWD/.codex"; else root="${CODEX_HOME:-$HOME/.codex}"; fi
     remove_tree_items "$SCRIPT_DIR/skills/*" "$root/skills" "Codex skill"
     remove_files "$SCRIPT_DIR/commands/*.md" "$root/commands" "Codex command"
 }
 
 uninstall_agents() {
     local root
-    if [ "$SCOPE" = "project" ]; then root="$SCRIPT_DIR/.agents"; else root="$HOME/.agents"; fi
+    if [ "$SCOPE" = "project" ]; then root="$INVOKED_CWD/.agents"; else root="$HOME/.agents"; fi
     remove_tree_items "$SCRIPT_DIR/skills/*" "$root/skills" "shared skill"
 }
 
 uninstall_antigravity() {
     local root
     if [ "$SCOPE" = "project" ]; then
-        root="$SCRIPT_DIR/.agents"
+        root="$INVOKED_CWD/.agents"
     else
         root="${ANTIGRAVITY_CONFIG_DIR:-$HOME/.gemini/config}"
     fi
@@ -610,11 +619,19 @@ case "$AGENT" in
         # OpenCode MCP config when present) and the installer's .bak residue.
         # CLI links and the venv are untouched (install --agent mcp never
         # created them).
+        # QA batch 8 (Finding 4): --project anchors to the invocation dir —
+        # install.sh --agent mcp --client opencode --project merged into
+        # $INVOKED_CWD/opencode.json, so THAT is the file to clean; the
+        # global $OPENCODE_CONFIG_DIR/opencode.json stays untouched.
         uninstall_mcp_entries "$HOME/.claude/settings.json"
-        _oc_root="${OPENCODE_CONFIG_DIR:-$HOME/.config/opencode}"
-        for _oc_cfg in "$_oc_root/opencode.json" "$_oc_root/config.json"; do
-            uninstall_mcp_entries "$_oc_cfg"
-        done
+        if [ "$SCOPE" = "project" ]; then
+            uninstall_mcp_entries "$INVOKED_CWD/opencode.json"
+        else
+            _oc_root="${OPENCODE_CONFIG_DIR:-$HOME/.config/opencode}"
+            for _oc_cfg in "$_oc_root/opencode.json" "$_oc_root/config.json"; do
+                uninstall_mcp_entries "$_oc_cfg"
+            done
+        fi
         ;;
     all)
         uninstall_claude

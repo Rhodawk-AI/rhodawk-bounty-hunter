@@ -206,6 +206,11 @@ class TestZeroGhostTools:
             # module owns the signature; excluded from the hunt check here.
             "run_rtw_capability": ("skip", ""),
         }
+        # QA batch 8 (Finding 3): schema kwargs consumed by
+        # ToolDispatcher.dispatch() itself — never forwarded to the hunt
+        # backing callable. run_recon's `force` bypasses the freshness gate
+        # before h.run_recon(...) is (or isn't) called.
+        dispatcher_consumed_kwargs = {"run_recon": {"force"}}
         # Local (no-traffic) tools backed by ToolDispatcher methods.
         local_tools = {"record_finding_candidate", "read_recon_summary",
                        "read_findings_summary", "update_working_memory",
@@ -237,6 +242,8 @@ class TestZeroGhostTools:
                              for p in sig.parameters.values())
             params = set(sig.parameters)
             for kw in fn_spec["parameters"].get("properties", {}):
+                if kw in dispatcher_consumed_kwargs.get(name, set()):
+                    continue
                 if kw not in params and not has_kwargs:
                     problems.append(
                         f"{name}: hunt.{backing} does not accept '{kw}' "

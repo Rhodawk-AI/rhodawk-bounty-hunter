@@ -323,6 +323,8 @@ TOOLS: list[dict] = [
             "description": (
                 "Run full subdomain enumeration + live host discovery on the target domain. "
                 "This MUST be the first step if recon data does not exist. "
+                "If recon data is already fresh (<6h old) the call is refused — read the "
+                "existing summary instead, or pass force=true to deliberately re-run. "
                 "Returns: number of live hosts found, key tech stacks detected."
             ),
             "parameters": {
@@ -335,8 +337,21 @@ TOOLS: list[dict] = [
                     },
                     "max_urls": {
                         "type": "integer",
-                        "description": "Max URLs to collect (default 100, use 200+ for thorough recon).",
+                        "description": (
+                            "Max URLs to collect (default 100). Hard-capped by the CLI "
+                            "--max-urls value the agent was launched with — a larger "
+                            "value here is clamped back down, never escalated."
+                        ),
                         "default": 100,
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": (
+                            "Re-run the sweep even when recon_truth.json is still fresh "
+                            "(<6h old). Default false — only set when the operator asked "
+                            "for a deliberate re-scan."
+                        ),
+                        "default": False,
                     },
                 },
                 "required": [],
@@ -1149,10 +1164,35 @@ class ToolDispatcher:
 
         try:
             if name == "run_recon":
+                # QA batch 8 (Finding 3): freshness gate — a multi-minute
+                # sweep must not re-run while recon_truth.json is still
+                # fresh (6h default TTL, $RHODAWK_RECON_TRUTH_TTL_S
+                # override). force=true (tool schema) bypasses the gate for
+                # deliberate re-runs. The short-circuit points the model at
+                # the existing summary instead of burning the sweep budget.
+                if not bool(args.get("force", False)):
+                    truth, age = _load_recon_truth_with_age(domain)
+                    if truth is not None and age is not None \
+                            and age < _recon_truth_env_ttl():
+                        one_liner = _recon_truth_one_liner(domain) \
+                            or "recon_truth.json present"
+                        obs = (f"recon data already fresh ({one_liner}) — "
+                               f"call read_recon_summary instead; pass "
+                               f"force=true to re-run")
+                        self._record(kind="action", tool=name,
+                                     status="recon_fresh_skipped",
+                                     observation=obs)
+                        return obs
+                # QA batch 8 (Finding 3): hard --max-urls ceiling — the CLI
+                # value passed at launch caps whatever the model asks for,
+                # so a hallucinated {"max_urls": 100000} can no longer blow
+                # the sweep budget.
+                max_urls = min(int(args.get("max_urls", self.max_urls)),
+                               self.max_urls)
                 ok = h.run_recon(
                     domain,
                     scope_lock=args.get("scope_lock", self.scope_lock),
-                    max_urls=int(args.get("max_urls", self.max_urls)),
+                    max_urls=max_urls,
                 )
                 obs = self._summarize_recon(domain, ok)
 
@@ -2568,36 +2608,73 @@ def _target_fs_slug(target: str) -> str:
     return _ledger_target_slug(target)
 
 
-def _load_recon_truth(domain: str) -> dict | None:
-    """Best-effort load of recon_truth.json for a target (session dir first,
-    then the fused mirror at $RHODAWK_HOME/recon/<slug>/recon_truth.json)."""
+# QA batch 8 (Finding 3): a finished recon sweep stays trustworthy for this
+# long — run_recon short-circuits while the truth document is fresher than
+# this TTL ($RHODAWK_RECON_TRUTH_TTL_S override, 0 disables the gate).
+RECON_TRUTH_FRESH_TTL_S = 6 * 3600
+
+
+def _recon_truth_env_ttl() -> int:
+    """Freshness TTL for run_recon's gate: $RHODAWK_RECON_TRUTH_TTL_S
+    (seconds, >= 0; invalid values fall back to the 6h default)."""
+    raw = os.environ.get("RHODAWK_RECON_TRUTH_TTL_S", "").strip()
+    if raw:
+        try:
+            value = int(float(raw))
+        except (TypeError, ValueError):
+            value = RECON_TRUTH_FRESH_TTL_S
+        if value >= 0:
+            return value
+    return RECON_TRUTH_FRESH_TTL_S
+
+
+def _load_recon_truth_with_age(domain: str) -> tuple[dict | None, float | None]:
+    """Load recon_truth.json for a target and report its age in seconds.
+
+    Same resolution order the one-liner consumers expect: the session recon
+    dir first, then the fused mirror at
+    $RHODAWK_HOME/recon/<slug>/recon_truth.json. Returns
+    (truth_dict, age_seconds); age is None whenever no loadable document
+    exists, so a missing truth can never look "fresh"."""
     h = _h()
+    candidates: list[str] = []
     try:
         recon_dir = h._resolve_recon_dir(domain)
+        candidates.append(os.path.join(recon_dir, "recon_truth.json"))
+    except Exception:  # noqa: BLE001 - fall through to the slug fallback
+        pass
+    candidates.append(os.path.join(
+        os.environ.get("RHODAWK_HOME", os.path.expanduser("~/.rhodawk")),
+        "recon", _target_fs_slug(domain), "recon_truth.json"))
+    try:
+        from rhodawk.tools.recon_fusion import data_home  # noqa: PLC0415
+        candidates.append(os.path.join(str(data_home()), "recon",
+                                       _target_fs_slug(domain),
+                                       "recon_truth.json"))
     except Exception:  # noqa: BLE001
-        recon_dir = os.path.join(os.environ.get("RHODAWK_HOME",
-                                  os.path.expanduser("~/.rhodawk")),
-                                  "recon", _target_fs_slug(domain))
-    for candidate in (os.path.join(recon_dir, "recon_truth.json"),):
+        pass
+    seen: set[str] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
         try:
             if os.path.isfile(candidate):
                 with open(candidate, encoding="utf-8") as fh:
                     data = json.load(fh)
                 if isinstance(data, dict):
-                    return data
+                    age = max(0.0, time.time() - os.path.getmtime(candidate))
+                    return data, age
         except (OSError, ValueError):
             continue
-    try:
-        from rhodawk.tools.recon_fusion import data_home  # noqa: PLC0415
-        mirror = os.path.join(str(data_home()), "recon",
-                              _target_fs_slug(domain), "recon_truth.json")
-        if os.path.isfile(mirror):
-            with open(mirror, encoding="utf-8") as fh:
-                data = json.load(fh)
-            return data if isinstance(data, dict) else None
-    except Exception:  # noqa: BLE001
-        return None
-    return None
+    return None, None
+
+
+def _load_recon_truth(domain: str) -> dict | None:
+    """Best-effort load of recon_truth.json for a target (session dir first,
+    then the fused mirror at $RHODAWK_HOME/recon/<slug>/recon_truth.json)."""
+    truth, _age = _load_recon_truth_with_age(domain)
+    return truth
 
 
 def _recon_truth_one_liner(domain: str) -> str | None:
@@ -2701,6 +2778,23 @@ def _openapi_surface_section(recon_dir: str) -> str:
             f"{len(specs)} spec(s)) ===\n{wrapped}")
 
 
+# QA batch 8 (Finding 3): ephemeral workers hunt ONE pre-discovered
+# endpoint each. They must never launch another multi-minute sweep —
+# run_recon / run_vuln_scan / run_rtw_capability are main-agent tools (a
+# nested sweep also re-enters dispatch's scope gates with fresh jittered
+# args, which is exactly how the PR #55 loop-debounce wound up here). The
+# worker's chat tool list is filtered to exclude them AND the worker loop
+# defensively refuses them, so neither a schema gap nor a hallucinated
+# tool name can trigger a nested sweep.
+WORKER_EXCLUDED_TOOLS = {"run_recon", "run_vuln_scan", "run_rtw_capability"}
+
+
+def _worker_tools() -> list[dict]:
+    """TOOLS minus the sweep-class tools (see WORKER_EXCLUDED_TOOLS)."""
+    return [t for t in TOOLS
+            if t.get("function", {}).get("name") not in WORKER_EXCLUDED_TOOLS]
+
+
 class EphemeralEndpointWorker:
     """One worker per endpoint — a FRESH message history that never sees
     another endpoint's raw output.
@@ -2767,7 +2861,7 @@ class EphemeralEndpointWorker:
             for _turn in range(self.endpoint_budget):
                 try:
                     self.agent._assert_budget()
-                    resp = client.chat(messages, tools=TOOLS, temperature=0.1,
+                    resp = client.chat(messages, tools=_worker_tools(), temperature=0.1,
                                        max_tokens=768)
                 except BudgetExceededError:
                     raise
@@ -2786,7 +2880,29 @@ class EphemeralEndpointWorker:
                     for tc in resp.tool_calls:
                         name = tc.get("name", "")
                         args = tc.get("arguments", {}) or {}
-                        obs = dispatcher.dispatch(name, args)
+                        # QA batch 8 (Finding 3): sweep-class tools are
+                        # main-agent only — a worker asking for one gets a
+                        # refusal observation instead of a nested
+                        # multi-minute scan; every worker tool call/result
+                        # lands in the session trace exactly like the
+                        # main-agent loop does.
+                        _t_w = time.time()
+                        if name in WORKER_EXCLUDED_TOOLS:
+                            obs = (f"BLOCKED: {name} is not available to "
+                                   f"endpoint workers — sweep/recon tools are "
+                                   f"main-agent only. Hunt THIS endpoint with "
+                                   f"the per-endpoint tools.")
+                        else:
+                            obs = dispatcher.dispatch(name, args)
+                        if self.agent.tracer:
+                            self.agent.tracer.tool_call(
+                                name, args, self.log.step_count)
+                            self.agent.tracer.tool_result(
+                                name, obs, round(time.time() - _t_w, 1),
+                                self.log.step_count,
+                                evidence_id=getattr(dispatcher,
+                                                    "last_evidence_id", None),
+                            )
                         messages.append({"role": "tool", "tool_call_id": tc.get("id", name),
                                          "name": name, "content": obs})
                         if name == "finish":
