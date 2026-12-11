@@ -737,6 +737,15 @@ def load_resolution(recon_dir: Path) -> Dict[str, dict]:
     return out
 
 
+def _is_ip_literal_text(text: str) -> bool:
+    """True when the text parses as an IPv4/IPv6 address literal."""
+    try:
+        ipaddress.ip_address(str(text or "").strip())
+        return True
+    except ValueError:
+        return False
+
+
 def load_host_classes(recon_dir: Path) -> Dict[str, dict]:
     """hosts/host_classes.txt written by the `classify` subcommand:
     `host<TAB>ip<TAB>class<TAB>provider`."""
@@ -822,9 +831,25 @@ def build_truth(recon_dir: Path, target: str,
             asset_class, provider = classify_host(host, res.get("cname", ""),
                                                   " ".join(rec["raw"]))
         discovered = set(rec["sources"]) | sub_provenance.get(host, set())
+        # Live-QA fix (pipeline bug 5): the fusion counted origins strictly
+        # from hosts/resolution.txt — on local/port-pinned runs where dig is
+        # absent or DNS fails (hosts(5)-only lab names), the ip column is
+        # empty and the origin table fused origins=0 although Phase 2.5 had
+        # just classified "1 first-party origin(s)". Fall back to the
+        # classifier's own ip column (host_classes.txt col 2), then to the
+        # host itself when it IS an IP literal (self-resolving, no dig
+        # needed) — mirroring the origin_targets.txt `ip or host` semantics
+        # Phase 2.5 and Phase 3 (nmap -iL) already share.
+        ip_evidence: List[str] = []
+        if res.get("ip"):
+            ip_evidence.append(res["ip"])
+        elif cls and cls.get("ip"):
+            ip_evidence.append(cls["ip"])
+        if not ip_evidence and _is_ip_literal_text(host):
+            ip_evidence.append(host)
         hosts.append({
             "host": host,
-            "ips": [res["ip"]] if res.get("ip") else [],
+            "ips": ip_evidence[:1],
             "asset_class": asset_class,
             "cdn_provider": provider,
             "status_code": rec["status_code"],
@@ -914,18 +939,23 @@ def build_truth(recon_dir: Path, target: str,
     # CDN edge) is ambiguous and must never silently borrow port rows (the E9
     # defect put port 80 on oos.example.test via the shared lab loopback).
     # Everything unjoinable is reported under truth['unattributed_ports'].
+    # Live-QA fix (pipeline bug 5): a host whose OWN name is an IP literal
+    # (port-pinned local lab targets, e.g. RECON_DIR 127.0.0.1_3028) now
+    # self-joins — Phase 2.5/3 scan `origin_targets.txt` (`ip or host`), so
+    # nmap's Host: 127.0.0.1 row previously fell into unattributed_ports even
+    # though exactly one host carried that address. Hosts still only join
+    # through a UNIQUE address: two hosts resolving to the same IP keep the
+    # E9 shared-IP ambiguity guard (unattributed, never borrowed).
     ip_to_hosts: Dict[str, Set[str]] = {}
     for _h, _res in resolution.items():
         _ip = (_res or {}).get("ip", "")
         if _ip:
             ip_to_hosts.setdefault(_ip, set()).add(_h)
+        elif _is_ip_literal_text(_h):
+            ip_to_hosts.setdefault(_h, set()).add(_h)
 
     def _is_ip_literal(text: str) -> bool:
-        try:
-            ipaddress.ip_address(text)
-            return True
-        except ValueError:
-            return False
+        return _is_ip_literal_text(text)
 
     seen_ports: Set[Tuple] = set()
     port_rows: List[dict] = []
@@ -962,39 +992,97 @@ def build_truth(recon_dir: Path, target: str,
     unattributed_rows.sort(key=lambda r: (r["source_host"], r["port"]))
 
     # Tool health — the honest per-capability accounting from rtw_manifest.json.
+    # Live-QA fix (pipeline bug 7): the manifest is PERSISTENT state — without a
+    # current-run gate, a local/IP run that skipped Phases 1.5/5.5 mirrored
+    # stale CAP_* rows (e.g. a DEGRADED `_is_behind_nat: command not found`
+    # entry from an unrelated earlier run) into recon_truth.json. The engine
+    # exports RTW_RAN_THIS_RUN=1 only when reconFTW actually executed this
+    # run; anything else renders a single SKIPPED marker instead of stale rows.
     tool_health: List[dict] = []
     manifest_path = data_home() / "recon" / _host_key(target) / "rtw_manifest.json"
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        manifest = {}
-    latest: Dict[str, dict] = {}
-    for entry in manifest.get("entries", []):
-        cid = entry.get("capability_id")
-        if cid:
-            latest[cid] = entry
-    for cid in sorted(latest):
-        e = latest[cid]
-        status = e.get("status", "")
-        reason = e.get("reason", "")
-        if not reason and status in (RESULT_FAILED, RESULT_SKIPPED_SILENT):
-            # Live-run fix: the truth doc must keep the failure reason
-            # visible — fall back to the last non-empty stderr line the
-            # manifest entry stored.
-            tail = [ln.strip() for ln in str(e.get("stderr_tail", "")).splitlines()
-                    if ln.strip()]
-            reason = tail[-1] if tail else ""
+    # Engine contract: recon_engine.sh ALWAYS exports RTW_RAN_THIS_RUN before
+    # invoking fuse ("1" when Phases 1.5/5.5 executed, "0" otherwise). An
+    # explicit "0" suppresses stale manifest rows; unset (standalone CLI fuse)
+    # keeps the legacy behavior so ad-hoc fusion runs still mirror the table.
+    _rtw_env = os.environ.get("RTW_RAN_THIS_RUN")
+    rtw_ran_this_run = _rtw_env is None or str(_rtw_env).strip() == "1"
+    scanner_failure_seen = False
+    if rtw_ran_this_run:
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = {}
+        latest: Dict[str, dict] = {}
+        for entry in manifest.get("entries", []):
+            cid = entry.get("capability_id")
+            if cid:
+                latest[cid] = entry
+        for cid in sorted(latest):
+            e = latest[cid]
+            status = e.get("status", "")
+            reason = e.get("reason", "")
+            if not reason and status in (RESULT_FAILED, RESULT_SKIPPED_SILENT):
+                # Live-run fix: the truth doc must keep the failure reason
+                # visible — fall back to the last non-empty stderr line the
+                # manifest entry stored.
+                tail = [ln.strip() for ln in str(e.get("stderr_tail", "")).splitlines()
+                        if ln.strip()]
+                reason = tail[-1] if tail else ""
+            tool_health.append({
+                "capability_id": cid,
+                "rtw_function": e.get("rtw_function", ""),
+                "status": status,
+                "duration_secs": e.get("duration_secs"),
+                "net_new_count": e.get("net_new_count"),
+                "reason": reason,
+            })
+    else:
         tool_health.append({
-            "capability_id": cid,
-            "rtw_function": e.get("rtw_function", ""),
-            "status": status,
-            "duration_secs": e.get("duration_secs"),
-            "net_new_count": e.get("net_new_count"),
-            "reason": reason,
+            "capability_id": "RTW_GAPFILL",
+            "rtw_function": "recon_engine.sh:1.5+5.5",
+            "status": "SKIPPED",
+            "duration_secs": None,
+            "net_new_count": None,
+            "reason": "reconFTW gap-fill did not run this run "
+                      "(local target or RTW unconfigured) — stale manifest "
+                      "rows suppressed (pipeline bug 7)",
         })
 
-    origin_ips = {ip for h in hosts if h["asset_class"] == CLASS_ORIGIN
-                  for ip in h["ips"] if ip}
+    # Live-QA fix (pipeline bug 1): a failed scanner subprocess must stay
+    # visible in the truth document — recon_engine.sh writes live/.scanner_failure
+    # when httpx exits non-zero and live/.restored_from_prev_run when the
+    # previous run's corpus was restored by the clobber guard.
+    for marker, cap_id, note in (
+            ("live/.scanner_failure", "SCANNER_FAILURE",
+             "scanner subprocess exited non-zero during this run"),
+            ("live/.restored_from_prev_run", "EVIDENCE_RESTORED",
+             "prior run's live/+urls/ evidence restored by the clobber guard"),
+            ):
+        marker_path = recon_dir / marker
+        try:
+            marker_text = marker_path.read_text(encoding="utf-8",
+                                                errors="replace").strip()
+        except OSError:
+            marker_text = ""
+        if marker_text:
+            tool_health.append({
+                "capability_id": cap_id,
+                "rtw_function": f"recon_engine.sh:{marker}",
+                "status": "DEGRADED" if cap_id == "SCANNER_FAILURE" else "RESTORED",
+                "duration_secs": None,
+                "net_new_count": None,
+                "reason": marker_text.splitlines()[0] if marker_text else note,
+            })
+            if cap_id == "SCANNER_FAILURE":
+                scanner_failure_seen = True
+
+    # Live-QA fix (pipeline bug 5): an origin is identified by its resolved
+    # IP — or by the host itself when no IP evidence exists (dig absent /
+    # DNS-failed lab names, IP-literal self-resolution). Counting strictly
+    # from the resolution table fused origins=0 while Phase 2.5 logged
+    # "1 first-party origin(s)" on exactly those local/port-pinned runs.
+    origin_ips = {(h["ips"][0] if h["ips"] else h["host"])
+                  for h in hosts if h["asset_class"] == CLASS_ORIGIN}
     # B3: every line the post-enumeration scope filter dropped is quarantined
     # in scope/dropped_oos.txt ("<relpath>\t<line>"); surface the count.
     scope_dropped = len(_read_lines(recon_dir / "scope" / "dropped_oos.txt"))
@@ -1018,6 +1106,11 @@ def build_truth(recon_dir: Path, target: str,
                       "its phase produced no data (run ./install_tools.sh)",
         })
     if missing_core:
+        status = STATUS_DEGRADED
+    # Live-QA fix (pipeline bug 1): a failed scanner subprocess degrades the
+    # truth exactly like a missing core binary — a zeroed probe layer must
+    # never read as a healthy OK.
+    if scanner_failure_seen:
         status = STATUS_DEGRADED
     # v2.2.2 (E2E audit P1-2): a run that enumerated candidates but fused
     # ZERO live HTTP hosts AND zero unique URLs is a vacuous surface — the

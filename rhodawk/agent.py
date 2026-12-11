@@ -1895,6 +1895,23 @@ class LoopDetector:
             must_break = must_break or t >= self.SWEEP_BREAK_AT
         return warn, must_break
 
+    def consecutive_identical(self) -> tuple[str, int]:
+        """Live-QA fix (pipeline bug 4): length of the trailing run of
+        IDENTICAL tool signatures. Returns (tool_name, run_length); ("", 0)
+        on empty history. This is the token-burn detector: an agent that
+        answers every step with the same no-op call (update_working_memory
+        repeats after a blocked finish) has no actionable work left, and the
+        run must terminate gracefully instead of spinning to max_steps."""
+        if not self._history:
+            return "", 0
+        last = self._history[-1]
+        run = 0
+        for sig in reversed(self._history):
+            if sig != last:
+                break
+            run += 1
+        return last.split(":", 1)[0], run
+
     def reset(self) -> None:
         self._history.clear()
         self._counts.clear()
@@ -2067,6 +2084,13 @@ class ReActAgent:
     """
 
     MIN_STEPS_BEFORE_FINISH = 6  # persistence: must run at least N tools before finish allowed
+    # Live-QA fix (pipeline bug 4): no-op bookkeeping tools can NEVER produce
+    # new evidence — an agent that keeps re-sending the identical call has
+    # run out of actionable targets/tools (every scanner blocked or no
+    # endpoints exist) and is only burning tokens until max_steps.
+    NOOP_TOOLS = frozenset({"update_working_memory"})
+    NOOP_EARLY_EXIT_AT = 3      # consecutive identical no-op calls -> graceful stop
+    MAX_FINISH_BLOCKS = 3       # blocked finish attempts before graceful stop
 
     def __init__(self, domain: str, memory: HuntMemory,
                  dispatcher: ToolDispatcher,
@@ -2089,8 +2113,12 @@ class ReActAgent:
         self.time_budget_secs = time_budget_hours * 3600
         self.done       = False
         self.verdict    = ""
-        # "running" | "budget_halted" — surfaced in the hunt result + exit code
+        # "running" | "budget_halted" | "early_exit_loop" |
+        # "early_exit_no_actionable_targets" — surfaced in the hunt result
         self.status     = "running"
+        # Live-QA fix (pipeline bug 4): blocked-finish bookkeeping for the
+        # graceful early-termination paths.
+        self._finish_block_count = 0
         self._run_cost  = 0.0
         # Fix 5 (v2.3.0): the REAL rolling 24h spend + budget limit captured
         # from BudgetExceededError when the breaker fires (None otherwise).
@@ -2366,7 +2394,39 @@ class ReActAgent:
                         args = {}
 
                 # ── Persistence enforcement: block early finish ──────────
+                # Live-QA fix (pipeline bug 4): the floor stays, BUT a
+                # spin-loop must never burn tokens to max_steps. The finish
+                # is ALLOWED (graceful early exit) when the agent has
+                # demonstrably run out of actionable work since a previous
+                # blocked finish: consecutive identical no-op calls
+                # (update_working_memory repeats), or MAX_FINISH_BLOCKS
+                # blocked finish attempts in a row.
                 if name == "finish" and self.memory.step_count < self.MIN_STEPS_BEFORE_FINISH:
+                    noop_tool, noop_run = self.loop_detector.consecutive_identical()
+                    spinning = noop_tool in self.NOOP_TOOLS and noop_run >= 2
+                    if (self._finish_block_count >= 1 and spinning) \
+                            or self._finish_block_count >= self.MAX_FINISH_BLOCKS:
+                        self.done = True
+                        self.status = "early_exit_no_actionable_targets"
+                        self.verdict = (
+                            "Early termination: no actionable targets/tools "
+                            "remained (finish requested at step "
+                            f"{self.memory.step_count}, all follow-up work "
+                            "was blocked or identical no-op calls).")
+                        print(f"{YELLOW}[Agent] Early termination: no actionable "
+                              f"targets/tools remain (finish at step "
+                              f"{self.memory.step_count}; {self._finish_block_count} "
+                              f"prior blocked attempt(s)) — stopping cleanly.{NC}",
+                              flush=True)
+                        if self.tracer:
+                            self.tracer.finish(self.verdict,
+                                               self.memory.step_count,
+                                               round((time.time() - self.time_start) / 60, 1))
+                        results.append(
+                            f"[SYSTEM] Finish accepted early (graceful "
+                            f"termination): {self.verdict}")
+                        return "\n\n---\n\n".join(results)
+                    self._finish_block_count += 1
                     remaining_needed = self.MIN_STEPS_BEFORE_FINISH - self.memory.step_count
                     print(f"{YELLOW}[Agent] Finish blocked — only {self.memory.step_count} steps done, "
                           f"need {remaining_needed} more. Continuing...{NC}", flush=True)
@@ -2374,11 +2434,36 @@ class ReActAgent:
                         f"[SYSTEM] Too early to finish. You have only run "
                         f"{self.memory.step_count} tools. Run at least "
                         f"{remaining_needed} more high-impact tools before concluding."
+                        f" If NO actionable targets or tools remain, just call "
+                        f"finish again — the run terminates gracefully once the "
+                        f"loop is confirmed."
                     )
                     continue
 
                 # ── Loop detection ───────────────────────────────────────
                 warn, must_break = self.loop_detector.record(name, args)
+                # Live-QA fix (pipeline bug 4): a no-op tool repeated with the
+                # IDENTICAL args is a token-burning spin-loop, not a direction
+                # problem — terminate the run gracefully instead of nudging
+                # the model toward tools that have nothing to work on.
+                if must_break and name in self.NOOP_TOOLS:
+                    _noop_tool, _noop_run = self.loop_detector.consecutive_identical()
+                    if _noop_run >= self.NOOP_EARLY_EXIT_AT:
+                        self.done = True
+                        self.status = "early_exit_loop"
+                        self.verdict = (
+                            "Early termination: consecutive identical no-op "
+                            f"calls ({name} x{_noop_run}) — no actionable "
+                            "targets/tools remain.")
+                        print(f"{RED}[Agent] No-op spin-loop detected on '{name}' "
+                              f"(x{_noop_run} identical calls) — terminating "
+                              f"gracefully to save tokens.{NC}", flush=True)
+                        if self.tracer:
+                            self.tracer.loop_break(name, self.memory.step_count)
+                        return (
+                            f"[SYSTEM] Graceful early termination: '{name}' was "
+                            f"called {_noop_run}x with identical arguments and no "
+                            f"actionable targets/tools remain. The hunt ends here.")
                 if must_break:
                     print(f"{RED}[Agent] Loop detected on '{name}' — forcing direction change{NC}",
                           flush=True)

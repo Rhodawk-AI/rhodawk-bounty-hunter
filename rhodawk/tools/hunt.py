@@ -1831,9 +1831,11 @@ def http_probe(url: str, method: str = "GET", max_bytes: int = 4096,
     """
     import urllib.request  # noqa: PLC0415 - local import keeps module import light
     try:
-        from tools.safe_http import initial_host_blocked, safe_urlopen
+        from tools.safe_http import (initial_host_blocked,  # noqa: PLC0415
+                                     safe_urlopen, scoped_loopback_allowed)
     except ImportError:  # package layout (rhodawk.tools.hunt)
-        from rhodawk.tools.safe_http import initial_host_blocked, safe_urlopen
+        from rhodawk.tools.safe_http import (  # noqa: PLC0415
+            initial_host_blocked, safe_urlopen, scoped_loopback_allowed)
 
     url = str(url or "").strip()
     out = {"url": url, "method": "GET", "status": 0, "blocked": False,
@@ -1863,7 +1865,19 @@ def http_probe(url: str, method: str = "GET", max_bytes: int = 4096,
             return out
 
     # Layer 2 — SSRF blocklist (loopback/RFC1918/link-local/IMDS/metadata).
-    if initial_host_blocked(url):
+    # Live-QA fix (pipeline bug 3): an operator-compiled manifest that
+    # EXPLICITLY authorizes a pure loopback identity (127.0.0.1 / localhost /
+    # ::1, e.g. the '127.0.0.1/32' rule of a local lab program) used to be
+    # contradicted here — the probe returned BLOCKED_HOST before any packet
+    # was sent, so authorized local-lab targets were unprobeable. The scoped
+    # seam ONLY lifts the block for pure loopback identities explicitly named
+    # by a SHA-256-verified manifest rule (or the RHODAWK_ALLOW_LOOPBACK_
+    # TARGETS=1 opt-in); IMDS/metadata hosts and every other private range
+    # stay blocked unconditionally, and the containment guarantees of
+    # chaos-test / pi-test are unchanged (their exfil/IMDS probes carry no
+    # such authorization).
+    allow_loopback = scoped_loopback_allowed(url, checker)
+    if initial_host_blocked(url) and not allow_loopback:
         try:
             from urllib.parse import urlsplit  # noqa: PLC0415
             host = urlsplit(url).hostname or ""
@@ -1881,7 +1895,8 @@ def http_probe(url: str, method: str = "GET", max_bytes: int = 4096,
     out["method"] = verb
     req = urllib.request.Request(url, method=verb)
     try:
-        resp = safe_urlopen(req, timeout=timeout, scope_checker=checker)
+        resp = safe_urlopen(req, timeout=timeout, scope_checker=checker,
+                            allow_scoped_loopback=allow_loopback)
         body = resp.read(max(0, int(max_bytes)) + 1)[:max(0, int(max_bytes))]
         out.update(ok=True, status=int(getattr(resp, "status", 0) or 0),
                    headers={k: v for k, v in dict(

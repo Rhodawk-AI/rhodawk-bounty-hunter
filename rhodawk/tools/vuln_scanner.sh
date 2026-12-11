@@ -640,20 +640,52 @@ fi
 
 # ── Summary ───────────────────────────────────────────────────────────────────
 log_info "Scan Complete. Consolidating..."
-CONF_SQLI=$(grep -c "\[CONFIRMED\].*SQLI-POC-VERIFIED" "$FINDINGS_DIR/sqli/timebased_candidates.txt" 2>/dev/null || echo 0)
-CONF_RCE=$(grep -c "\[CONFIRMED\]" "$FINDINGS_DIR/upload/verified_rce_pocs.txt" 2>/dev/null || echo 0)
-CONF_SSTI=$(grep -c "\[CONFIRMED\].*SSTI-CONFIRMED" "$FINDINGS_DIR/ssti/ssti_candidates.txt" 2>/dev/null || echo 0)
-CONF_SAML=$(grep -c "\[CONFIRMED\].*SAML-SIG-STRIP" "$FINDINGS_DIR/saml/findings.txt" 2>/dev/null || echo 0)
-POSS_SQLI=$(grep -c "\[POSSIBLE\].*SQLI-" "$FINDINGS_DIR/sqli/timebased_candidates.txt" 2>/dev/null || echo 0)
-POSS_XSS=$(grep -c "\[POSSIBLE\]" "$FINDINGS_DIR/xss/dalfox_results.txt" 2>/dev/null || echo 0)
-POSS_MFA_RATE=$(grep -c "\[POSSIBLE\].*MFA-NO-RATE-LIMIT" "$FINDINGS_DIR/mfa/findings.txt" 2>/dev/null || echo 0)
-POSS_UPLOAD=$(grep -c "\[POSSIBLE\].*UPLOAD-ONLY-POC" "$FINDINGS_DIR/upload/verified_upload_pocs.txt" 2>/dev/null || echo 0)
-POSS_MFA_SKIP=$(grep -c "\[POSSIBLE\].*MFA-WORKFLOW-SKIP" "$FINDINGS_DIR/mfa/findings.txt" 2>/dev/null || echo 0)
-INFO_UPLOAD=$(grep -c "\[INFORMATIONAL\].*UPLOAD-CANDIDATE" "$FINDINGS_DIR/upload/active_upload_probe.txt" 2>/dev/null || echo 0)
-INFO_SAML_ENDPOINTS=$(grep -c "\[INFORMATIONAL\].*SAML-ENDPOINT" "$FINDINGS_DIR/saml/endpoints.txt" 2>/dev/null || echo 0)
-INFO_SAML_META=$(grep -c "\[INFORMATIONAL\].*SAML-METADATA-EXPOSED" "$FINDINGS_DIR/saml/findings.txt" 2>/dev/null || echo 0)
+
+# Live-QA fix (pipeline bug 6): `grep -c PATTERN file || echo 0` double-prints
+# — grep -c emits "0" AND exits 1 on an existing file with no matches, so the
+# capture became "0\n0": every zero row rendered as a two-line blob and
+# `int("0\n0")` crashed the summary.json builder (the JSON artifact was never
+# written). grep_count() always yields ONE clean integer.
+grep_count() {
+    local pat="$1" file="$2" c=""
+    if [ -f "$file" ]; then
+        c=$(grep -c -- "$pat" "$file" 2>/dev/null || true)
+    fi
+    case "${c:-}" in ''|*[!0-9]*) c=0 ;; esac
+    printf '%s' "$c"
+}
+# Live-QA fix (pipeline bug 6): the consolidation never ingested Phase 1's
+# nuclei findings — recon_engine.sh Phase 9 writes
+# <recon_dir>/nuclei/findings.jsonl (+ severity buckets) but the summary
+# counted only rhodawk's own [CONFIRMED]/[POSSIBLE] tags, so a run with
+# High/Medium hits printed 0 across every category. Parse the JSONL severity
+# field with the same literal-grep trick the engine uses for its buckets.
+NUCLEI_JSONL="$RECON_DIR/nuclei/findings.jsonl"
+NUC_TOTAL=$(grep_count '"severity"' "$NUCLEI_JSONL")
+NUC_CRIT=$(grep_count '"severity":"critical"' "$NUCLEI_JSONL")
+NUC_HIGH=$(grep_count '"severity":"high"' "$NUCLEI_JSONL")
+NUC_MED=$(grep_count '"severity":"medium"' "$NUCLEI_JSONL")
+NUC_LOW=$(grep_count '"severity":"low"' "$NUCLEI_JSONL")
+NUC_INFO=$(grep_count '"severity":"info"' "$NUCLEI_JSONL")
+# vuln_scanner's own nuclei pass (Check 2a) wrote nuclei_sqli.txt that nothing
+# ever read — surface it instead of leaving the output orphaned.
+NUC_SQLI=$(grep_count '\[high\]\|\[critical\]\|\[medium\]' "$FINDINGS_DIR/sqli/nuclei_sqli.txt")
+
+CONF_SQLI=$(grep_count '\[CONFIRMED\].*SQLI-POC-VERIFIED' "$FINDINGS_DIR/sqli/timebased_candidates.txt")
+CONF_RCE=$(grep_count '\[CONFIRMED\]' "$FINDINGS_DIR/upload/verified_rce_pocs.txt")
+CONF_SSTI=$(grep_count '\[CONFIRMED\].*SSTI-CONFIRMED' "$FINDINGS_DIR/ssti/ssti_candidates.txt")
+CONF_SAML=$(grep_count '\[CONFIRMED\].*SAML-SIG-STRIP' "$FINDINGS_DIR/saml/findings.txt")
+POSS_SQLI=$(grep_count '\[POSSIBLE\].*SQLI-' "$FINDINGS_DIR/sqli/timebased_candidates.txt")
+POSS_XSS=$(grep_count '\[POSSIBLE\]' "$FINDINGS_DIR/xss/dalfox_results.txt")
+POSS_MFA_RATE=$(grep_count '\[POSSIBLE\].*MFA-NO-RATE-LIMIT' "$FINDINGS_DIR/mfa/findings.txt")
+POSS_UPLOAD=$(grep_count '\[POSSIBLE\].*UPLOAD-ONLY-POC' "$FINDINGS_DIR/upload/verified_upload_pocs.txt")
+POSS_MFA_SKIP=$(grep_count '\[POSSIBLE\].*MFA-WORKFLOW-SKIP' "$FINDINGS_DIR/mfa/findings.txt")
+INFO_UPLOAD=$(grep_count '\[INFORMATIONAL\].*UPLOAD-CANDIDATE' "$FINDINGS_DIR/upload/active_upload_probe.txt")
+INFO_SAML_ENDPOINTS=$(grep_count '\[INFORMATIONAL\].*SAML-ENDPOINT' "$FINDINGS_DIR/saml/endpoints.txt")
+INFO_SAML_META=$(grep_count '\[INFORMATIONAL\].*SAML-METADATA-EXPOSED' "$FINDINGS_DIR/saml/findings.txt")
 INFO_CMS=$(find "$FINDINGS_DIR/metasploit/" -name "*.rc" 2>/dev/null | wc -l | tr -d ' ')
-INFO_MFA_MANIP=$(grep -c "\[INFORMATIONAL\].*MFA-RESPONSE-MANIP" "$FINDINGS_DIR/mfa/findings.txt" 2>/dev/null || echo 0)
+case "${INFO_CMS:-}" in ''|*[!0-9]*) INFO_CMS=0 ;; esac
+INFO_MFA_MANIP=$(grep_count '\[INFORMATIONAL\].*MFA-RESPONSE-MANIP' "$FINDINGS_DIR/mfa/findings.txt")
 {
     echo "Scan Date  : $(date)"
     echo "Target     : $TARGET"
@@ -663,6 +695,15 @@ INFO_MFA_MANIP=$(grep -c "\[INFORMATIONAL\].*MFA-RESPONSE-MANIP" "$FINDINGS_DIR/
     printf "  RCE PoC (code-executed)     : %s\n" "$CONF_RCE"
     printf "  SSTI (math-canary)          : %s\n" "$CONF_SSTI"
     printf "  SAML sig-strip (session)    : %s\n" "$CONF_SAML"
+    echo ""
+    echo "=== NUCLEI (Phase 1 template sweep, verified hits) ==="
+    printf "  Total nuclei findings       : %s\n" "$NUC_TOTAL"
+    printf "  Critical                    : %s\n" "$NUC_CRIT"
+    printf "  High                        : %s\n" "$NUC_HIGH"
+    printf "  Medium                      : %s\n" "$NUC_MED"
+    printf "  Low                         : %s\n" "$NUC_LOW"
+    printf "  Info                        : %s\n" "$NUC_INFO"
+    printf "  SQLi (focused nuclei pass)  : %s\n" "$NUC_SQLI"
     echo ""
     echo "=== POSSIBLE (run /validate before submitting) ==="
     printf "  SQLi delay candidates       : %s\n" "$POSS_SQLI"
@@ -677,13 +718,19 @@ INFO_MFA_MANIP=$(grep -c "\[INFORMATIONAL\].*MFA-RESPONSE-MANIP" "$FINDINGS_DIR/
     printf "  SAML metadata exposed       : %s\n" "$INFO_SAML_META"
     printf "  CMS detected                : %s\n" "$INFO_CMS"
     printf "  MFA response-manip canary   : %s\n" "$INFO_MFA_MANIP"
+    echo ""
+    # engine.py _findings_count contract: "TOTAL FINDINGS: <n>" is the
+    # canonical count `rhodawk status` renders — every verified hit counts
+    # exactly once (nuclei JSONL rows + the scanner's own verified PoCs).
+    printf "TOTAL FINDINGS: %s\n" "$((NUC_TOTAL + NUC_SQLI + CONF_SQLI + CONF_RCE + CONF_SSTI + CONF_SAML + POSS_SQLI + POSS_XSS + POSS_MFA_RATE + POSS_UPLOAD + POSS_MFA_SKIP))"
 } > "$FINDINGS_DIR/summary.txt"
 cat "$FINDINGS_DIR/summary.txt"
 
-python3 - "$FINDINGS_DIR" "$TARGET" \
+python3 - "$FINDINGS_DIR" "$TARGET" "$NUCLEI_JSONL" \
     "$CONF_SQLI" "$CONF_RCE" "$CONF_SSTI" "$CONF_SAML" \
     "$POSS_SQLI" "$POSS_XSS" "$POSS_MFA_RATE" "$POSS_UPLOAD" "$POSS_MFA_SKIP" \
-    "$INFO_UPLOAD" "$INFO_SAML_ENDPOINTS" "$INFO_SAML_META" "$INFO_CMS" "$INFO_MFA_MANIP" <<'PY'
+    "$INFO_UPLOAD" "$INFO_SAML_ENDPOINTS" "$INFO_SAML_META" "$INFO_CMS" "$INFO_MFA_MANIP" \
+    "$NUC_TOTAL" "$NUC_CRIT" "$NUC_HIGH" "$NUC_MED" "$NUC_LOW" "$NUC_INFO" "$NUC_SQLI" <<'PY'
 import json
 import os
 import sys
@@ -691,7 +738,8 @@ from datetime import datetime
 
 out_dir = sys.argv[1]
 target = sys.argv[2]
-nums = list(map(int, sys.argv[3:]))
+nuclei_jsonl = sys.argv[3]
+nums = list(map(int, sys.argv[4:]))
 
 payload = {
     "generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -717,6 +765,18 @@ payload = {
             "cms_detected": nums[12],
             "mfa_response_manip": nums[13],
         },
+        # Live-QA fix (pipeline bug 6): Phase 1 nuclei findings are part of
+        # the consolidated summary — persisted per severity so downstream
+        # tooling (agent read-out, report writer) sees the verified hits.
+        "nuclei": {
+            "total": nums[14],
+            "critical": nums[15],
+            "high": nums[16],
+            "medium": nums[17],
+            "low": nums[18],
+            "info": nums[19],
+            "sqli_focused_pass": nums[20],
+        },
     },
     "artifacts": {
         "summary_txt": os.path.join(out_dir, "summary.txt"),
@@ -727,6 +787,8 @@ payload = {
         "xss": os.path.join(out_dir, "xss", "dalfox_results.txt"),
         "mfa": os.path.join(out_dir, "mfa", "findings.txt"),
         "upload": os.path.join(out_dir, "upload", "active_upload_probe.txt"),
+        # Phase 1 artifact lives in the recon dir, not the findings dir.
+        "nuclei_findings_jsonl": nuclei_jsonl,
     },
 }
 
