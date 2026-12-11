@@ -1046,7 +1046,17 @@ def build_truth(recon_dir: Path, target: str,
                                      if h["cluster_id"]}),
         "origin_ips": len(origin_ips),
         "cdn_edges": sum(1 for h in hosts if h["asset_class"] == CLASS_CDN_EDGE),
-        "open_ports": len(port_rows),
+        # QA batch 8 (Finding 5): open_ports is the DISCOVERED total —
+        # attributed + unattributed. The E9 shared-IP guard above stays
+        # intact (a shared/ambiguous IP still never lends its port rows to
+        # any host), but the count must tell the truth about the scan:
+        # shared-IP and IP-literal runs used to silently report ports=0
+        # because every discovered row landed in unattributed_ports. The
+        # unattributed share is surfaced separately in counts and in the
+        # fuse summary line so an operator can see exactly what was
+        # discovered but not joinable.
+        "open_ports": len(port_rows) + len(unattributed_rows),
+        "open_ports_unattributed": len(unattributed_rows),
         "unique_urls": len(url_rows),
         "js_endpoints": len(js_rows),
         "api_endpoints": len(api_endpoints),
@@ -2115,10 +2125,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                         scope_manifest_info=manifest_info)
     if not args.quiet:
         c = truth["counts"]
+        # QA batch 8 (Finding 5): an unattributed share is normal (shared
+        # loopback/NAT/CDN IPs) but must be VISIBLE — ports=N alone used to
+        # hide it, and a fully shared-IP run printed ports=0.
+        _unattr = int(c.get("open_ports_unattributed") or 0)
+        _ports_note = (f" ({_unattr} unattributed — shared/ambiguous IP, "
+                       f"see unattributed_ports)") if _unattr else ""
         print(f"[+] recon_truth.json: {Path(args.recon_dir) / 'recon_truth.json'} "
               f"(hosts={c['live_hosts']}, clusters={c['unique_host_clusters']}, "
               f"origins={c['origin_ips']}, cdn_edges={c['cdn_edges']}, "
-              f"urls={c['unique_urls']}, js={c['js_endpoints']}, ports={c['open_ports']})")
+              f"urls={c['unique_urls']}, js={c['js_endpoints']}, "
+              f"ports={c['open_ports']}{_ports_note})")
         if delta.get("has_previous_run"):
             print(f"[i] {format_delta_line(delta)}")
     return 0

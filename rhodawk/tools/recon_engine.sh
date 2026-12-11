@@ -1313,7 +1313,15 @@ if [ -s "$RECON_DIR/live/urls.txt" ]; then
         host=$(printf '%s' "$live_url" | sed 's|https\?://||;s|[/:].*||')
         [ -z "$host" ] && continue
         cname="" ; ip=""
-        if command -v dig &>/dev/null; then
+        # QA batch 8 (Finding 5): an IP-literal live host (loopback / lab
+        # targets like 127.0.0.1:3028) has no DNS answer — dig returned
+        # nothing, the resolution row carried an EMPTY ip column, and
+        # fusion's E9 joiner could never attribute the nmap rows: every
+        # IP-literal run fused to counts.open_ports=0. The literal IS the
+        # address — self-resolve (host<TAB>host<TAB>) and skip dig.
+        if printf '%s' "$host" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
+            ip="$host"
+        elif command -v dig &>/dev/null; then
             cname=$(dig +short +time=2 +tries=1 "$host" CNAME 2>/dev/null | head -1)
             ip=$(dig +short +time=2 +tries=1 "$host" A 2>/dev/null | grep -E '^[0-9]+\.' | head -1)
         fi

@@ -462,6 +462,28 @@ class LLMClient:
     # NVIDIA NIM accepts friendly aliases; everything normalizes to "nvidia".
     NIM_ALIASES = {"nim": "nvidia", "nvidia-nim": "nvidia", "nvidia_nim": "nvidia"}
 
+    # QA batch 8 (Finding 2): NVIDIA NIM reasoning models (nemotron-ultra and
+    # friends) routinely deliberate for 3-10 minutes before the first token;
+    # the hardcoded 120s POST timeout turned every such call into
+    # requests.exceptions.ReadTimeout, chat() returned "" and analyze_recon()
+    # never wrote recon_brief.md. The POST timeout is now resolved per call:
+    #   1. $RHODAWK_BRAIN_TIMEOUT or config.json ["brain_timeout"] — an
+    #      explicit override, honored verbatim (even below the reasoning
+    #      floor) so a fast endpoint can still be tightened;
+    #   2. reasoning / ultra / omni model families get a >=300s floor;
+    #   3. everything else keeps the historical 120s default.
+    # On top of the timeout, chat POSTs get ONE bounded retry (~5s backoff)
+    # on requests.exceptions.ReadTimeout — the NIM gateway stalls
+    # occasionally even below the floor, and a single retry recovers the
+    # completion instead of killing the analysis phase.
+    BRAIN_TIMEOUT_DEFAULT_S = 120
+    BRAIN_REASONING_TIMEOUT_FLOOR_S = 300
+    BRAIN_TIMEOUT_RETRY_BACKOFF_S = 5
+    BRAIN_TIMEOUT_RETRIES = 1
+    # Reasoning / ultra / omni families whose first token can take minutes.
+    REASONING_MODEL_RE = re.compile(
+        r"nemotron.*reasoning|ultra|r1|o1|thinking|omni", re.IGNORECASE)
+
     def __init__(self, provider: str | None = None, model: str | None = None,
                  quiet: bool = False):
         # quiet=True: suppress the "[Brain] Ollama connection failed ..." probe
@@ -940,6 +962,60 @@ class LLMClient:
         )
         return (resp.get("message", {}).get("content") or "").strip()
 
+    def _brain_timeout(self, model: str | None = None) -> int:
+        """QA batch 8 (Finding 2): resolve the chat POST read timeout.
+
+        Precedence:
+          1. $RHODAWK_BRAIN_TIMEOUT env, then config.json ["brain_timeout"]
+             (both key spellings the setup wizard saves) — an explicit
+             override is honored verbatim, even below the reasoning floor.
+          2. Reasoning / ultra / omni models (nemotron reasoning, ultra, r1,
+             o1, thinking, omni) get a >=300s floor: their first token
+             routinely lands after several minutes of chain-of-thought and
+             the historical hardcoded 120s turned every such call into
+             ReadTimeout (recon_brief.md never written).
+          3. Everything else keeps the 120s default (no behavior change).
+        """
+        raw = os.environ.get("RHODAWK_BRAIN_TIMEOUT", "").strip()
+        if not raw:
+            raw = self._saved_value("brain_timeout", "BRAIN_TIMEOUT").strip()
+        if raw:
+            try:
+                explicit = int(float(raw))
+            except (TypeError, ValueError):
+                explicit = None
+            if explicit is not None and explicit > 0:
+                return explicit
+        if model and self.REASONING_MODEL_RE.search(str(model).lower()):
+            return max(self.BRAIN_TIMEOUT_DEFAULT_S,
+                       self.BRAIN_REASONING_TIMEOUT_FLOOR_S)
+        return self.BRAIN_TIMEOUT_DEFAULT_S
+
+    def _post_with_readtimeout_retry(self, url: str, *, data: str,
+                                     timeout: int):
+        """POST with ONE bounded retry on requests ReadTimeout (Finding 2).
+
+        NVIDIA NIM's gateway occasionally stalls past even the raised floor;
+        a single ~5s-backoff retry recovers that transient instead of
+        propagating the failure into chat() (which returns "" and leaves
+        recon_brief.md unwritten). Max 1 retry — never a third call.
+        """
+        import requests as _requests
+        attempts = 1 + max(0, int(self.BRAIN_TIMEOUT_RETRIES))
+        for attempt in range(1, attempts + 1):
+            try:
+                return self._http.post(url, data=data, timeout=timeout)
+            except _requests.exceptions.ReadTimeout:
+                if attempt >= attempts:
+                    raise
+                print(
+                    f"{YELLOW}[Brain/{self.provider}] read timeout after "
+                    f"{timeout}s (attempt {attempt}/{attempts}) — retrying "
+                    f"in {self.BRAIN_TIMEOUT_RETRY_BACKOFF_S}s{NC}",
+                    file=sys.stderr, flush=True,
+                )
+                time.sleep(self.BRAIN_TIMEOUT_RETRY_BACKOFF_S)
+
     def _chat_claude(self, model, system, user, max_tokens, temperature) -> str:
         m = model or self.DEFAULT_MODELS["claude"]
         if hasattr(self, "_anthropic_client"):
@@ -954,8 +1030,11 @@ class LLMClient:
         import json as _json
         body = {"model": m, "max_tokens": max_tokens, "system": system,
                 "messages": [{"role": "user", "content": user}]}
-        r = self._http.post("https://api.anthropic.com/v1/messages",
-                            data=_json.dumps(body), timeout=120)
+        # QA batch 8 (Finding 2): resolved timeout + Claude parity for the
+        # OpenAI-compat bounded read-timeout retry.
+        r = self._post_with_readtimeout_retry(
+            "https://api.anthropic.com/v1/messages",
+            data=_json.dumps(body), timeout=self._brain_timeout(m))
         r.raise_for_status()
         return r.json()["content"][0]["text"].strip()
 
@@ -1031,8 +1110,11 @@ class LLMClient:
                              {"role": "user",   "content": user}]}
         if self.provider == "deepseek":
             body["model"], body["thinking"] = self._deepseek_model_and_thinking(m)
-        r = self._http.post(f"{base}/chat/completions",
-                            data=_json.dumps(body), timeout=120)
+        # QA batch 8 (Finding 2): resolved timeout + one bounded ReadTimeout
+        # retry instead of the hardcoded 120s single-shot POST.
+        r = self._post_with_readtimeout_retry(
+            f"{base}/chat/completions",
+            data=_json.dumps(body), timeout=self._brain_timeout(m))
         # A 404 on an OpenAI-compatible /chat/completions almost always means
         # the model id was retired, not that the URL is wrong (the path is
         # fixed). Groq in particular decommissions models often. Turn the bare
