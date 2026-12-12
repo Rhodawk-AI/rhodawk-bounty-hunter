@@ -30,7 +30,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, unquote
 
 # Byte budgets (hard caps — the ephemeral-worker contract).
 SKILL_SLICE_MAX_BYTES = 2048
@@ -41,6 +41,269 @@ _NOISE_LINE_RE = re.compile(
     r"(function\(|=>|\{[\w$]+:[\w$!,.;:()\[\]\"']{20,}|;\s*$|webpack|sourceMappingURL)",
     re.IGNORECASE,
 )
+
+# ── Worker-sweep URL hygiene (live ephemeral-worker fix) ─────────────────────
+# katana / js-crawl over SPA targets capture JS template EXPRESSIONS that the
+# running app resolved into request paths — `{{href}}` became
+# /%7B%7Bhref%7D%7D/socket.io/main.js, `+_(i[8])+` became /%60+_%28i%5B8%5D%29
+# +... and escaped backslashes produced /%5C/assets/... — plus non-interactive
+# static bundles (styles.css, chunk-<hash>.js, logos). Fanning ephemeral
+# workers out on these burned every worker slot on non-endpoint paths
+# ([js-crawl] status=ok pages=0 endpoints=1 repeated 20+ times). The sanitizer
+# below drops them BEFORE worker fan-out (prioritized_endpoints is the single
+# dispatch point); the raw corpus stays untouched on disk for jsmax /
+# run_js_analysis mining.
+#
+# Live VPS testing surfaced four MORE universal crawler-noise classes that
+# no framework-name allowlist can cover (any SPA, any host:port):
+#   4. static client-side SCRIPT files of any name (.js/.mjs/.cjs/.ts/.tsx/
+#      .jsx — /Zone.js, /about.component-IIQZi-j4.js, /application/scripts.js)
+#      — mined offline by the JS analyzers, never interactive endpoints,
+#      while .map source maps stay fanned out (source-leak signal);
+#   5. recursive relative-path crawler loops (/.well-known/csaf/3000/
+#      .well-known/csaf/..., /assets/i18n/assets/public/assets/public/...)
+#      from resolving relative <script>/<link> paths against nested routes;
+#   6. minified-JS member-access tokens used as paths (/a.number/t.do);
+#   7. IANA MIME-type strings scraped from JS strings as paths
+#      (/application/vnd.ms-word.do, /text/plain, /multipart/form-data,
+#      /image/png, ...).
+#
+# 1. Template-expression artifacts: encoded/ literal {{ }} braces, encoded
+#    backticks (` %60), encoded backslashes (%5C) and ${...} interpolations.
+_TEMPLATE_EXPR_RE = re.compile(
+    r"%7b|%7d|\{\{|\}\}|%60|`|%5c|\$\{", re.IGNORECASE)
+# 2. Non-interactive static assets (never an endpoint a worker can hunt).
+#    NOTE: .map is deliberately NOT here — source maps are a source-leak
+#    signal (hunt-source-leak) and are still fanned out.
+_STATIC_ASSET_EXT_RE = re.compile(
+    r"\.(?:css|png|jpe?g|gif|bmp|webp|tiff?|svg|ico|woff2?|ttf|otf|eot"
+    r"|mp[34]|webm|wav|ogg|flv|mov|avi)(?:$|[?#])",
+    re.IGNORECASE)
+# 3. Framework bundle files: chunk-<hash>.js, main/runtime/polyfills/vendor/
+#    styles [.-<hash>].js, *.chunk.js — static code, not hunt targets.
+_FRAMEWORK_BUNDLE_RE = re.compile(
+    r"(?:^|/)(?:[\w.@~-]+-)?"
+    r"(?:chunk|main|runtime|polyfills?|vendor|common|styles|bootstrap|lazy)"
+    r"(?:[-.~][\w.~-]+)?\.(?:js|mjs)$",
+    re.IGNORECASE)
+# 4. Static client-side SCRIPT files of ANY name (universal, not just the
+#    framework-bundle names above): /Zone.js, /about.component-IIqZi-j4.js,
+#    /application/scripts.js, /inline.mjs, /util.cjs, /app.ts(x), /x.jsx.
+#    Client-side JS/TS is already mined offline by secrets_hunter.sh and the
+#    JS analyzers — it is never an interactive HTTP endpoint for a worker to
+#    hunt. Deliberately NOT matching .map: source maps are a source-leak
+#    signal (hunt-source-leak) and stay fanned out. Anchored on the final
+#    extension, so main.js.map survives while bundle.js does not.
+_SCRIPT_EXT_RE = re.compile(r"\.(?:mjs|cjs|tsx|jsx|js|ts)$", re.IGNORECASE)
+
+# 5. Recursive crawler path loops: a headless crawler resolving relative
+#    <script>/<link> paths against NESTED SPA routes emits paths that repeat
+#    a block of segments — /.well-known/csaf/3000/.well-known/csaf/... or
+#    /assets/i18n/assets/public/assets/public/.... Two universal detectors:
+#      (a) any single segment appearing >= 3 times,
+#      (b) any adjacent segment PAIR appearing twice (a repeated contiguous
+#          block of any length always repeats at least one pair).
+# 6. Minified-JS member-access token artifacts: single-letter receiver
+#    dotted tokens scraped out of bundles ("a.number", "t.do") — never a
+#    real route. Segments carrying a real file extension (x.json, robots.txt
+#    style) stay exempt so legit file-ish paths keep working.
+_JS_MEMBER_TOKEN_RE = re.compile(r"^[a-z]\.[a-z]{1,12}$")
+_JS_TOKEN_FILE_EXTS = frozenset({
+    "js", "mjs", "cjs", "ts", "tsx", "jsx", "map", "json", "xml", "txt",
+    "html", "htm", "php", "pdf", "css", "png", "jpg", "jpeg", "svg", "ico",
+    "csv", "md", "yaml", "yml", "env", "conf", "cfg", "ini", "log", "sql",
+    "bak", "zip", "gz", "tar", "wasm", "webmanifest"})
+
+# 7. IANA MIME-type path artifacts scraped out of minified JS strings:
+#    /application/vnd.ms-word.do, /text/plain, /multipart/form-data,
+#    /image/png, ... — a MIME top-level type segment directly followed by a
+#    subtype-ish segment. Strictly PAIR-based (top-level + subtype), so real
+#    routes like /api/image/upload, /application/settings or /rest/text/search
+#    stay huntable while genuine MIME strings never do.
+_MIME_TOP_LEVEL = frozenset({
+    "application", "text", "multipart", "image", "audio", "video", "font",
+    "message", "model", "example"})
+_MIME_VENDOR_PREFIXES = ("vnd.", "prs.", "x-")
+_MIME_KNOWN_SUBTYPES: dict[str, frozenset] = {
+    "application": frozenset({
+        "json", "xml", "pdf", "octet-stream", "xhtml+xml", "atom+xml",
+        "rss+xml", "soap+xml", "zip", "gzip", "x-tar", "x-gzip", "msword",
+        "rtf", "x-www-form-urlencoded", "javascript", "ecmascript",
+        "graphql", "ld+json", "geo+json", "hal+json", "problem+json",
+        "wasm", "x-shockwave-flash", "x-httpd-php", "pkcs7-signature",
+        "pgp-encrypted", "pgp-signature"}),
+    "text": frozenset({
+        "plain", "html", "css", "javascript", "ecmascript", "xml", "csv",
+        "calendar", "markdown", "richtext", "tab-separated-values",
+        "event-stream"}),
+    "multipart": frozenset({
+        "form-data", "byteranges", "mixed", "related", "alternative",
+        "encrypted", "signed"}),
+    "image": frozenset({
+        "png", "jpeg", "jpg", "gif", "bmp", "webp", "tiff", "svg+xml",
+        "avif", "heic", "heif", "apng", "x-icon", "vnd.microsoft.icon",
+        "emf", "wmf"}),
+    "audio": frozenset({
+        "mpeg", "ogg", "wav", "webm", "aac", "flac", "mp4", "x-wav",
+        "vnd.wave"}),
+    "video": frozenset({
+        "mp4", "mpeg", "webm", "ogg", "quicktime", "x-msvideo", "x-flv",
+        "h264"}),
+    "font": frozenset({
+        "woff", "woff2", "ttf", "otf", "sfnt", "collection",
+        "vnd.ms-fontobject"}),
+    "message": frozenset({"rfc822", "http", "global", "news"}),
+    "model": frozenset({"gltf-binary", "obj", "mesh", "step", "stl",
+                        "vnd.collada+xml"}),
+    "example": frozenset({"json", "xml"}),
+}
+
+
+def _path_segments(path: str) -> list[str]:
+    """URL path split into decoded, lowercased non-empty segments."""
+    return [seg for seg in (unquote(str(path or "")).lower().split("/"))
+            if seg]
+
+
+def _is_recursive_path_loop(path: str) -> bool:
+    """True for crawler loop paths: a segment block repeats (see #5 above)."""
+    segs = _path_segments(path)
+    if len(segs) < 2:
+        return False
+    from collections import Counter
+    seg_counts = Counter(segs)
+    if seg_counts.most_common(1)[0][1] >= 3:  # (a) same segment >= 3 times
+        return True
+    pair_counts = Counter(zip(segs, segs[1:]))
+    return pair_counts.most_common(1)[0][1] >= 2  # (b) repeated adjacent pair
+
+
+def _is_mime_type_artifact(path: str) -> bool:
+    """True for IANA MIME-type strings that ended up as URL paths (#7)."""
+    segs = _path_segments(path)
+    for top, sub in zip(segs, segs[1:]):
+        if top not in _MIME_TOP_LEVEL:
+            continue
+        if sub.startswith(_MIME_VENDOR_PREFIXES):
+            return True
+        if sub in _MIME_KNOWN_SUBTYPES.get(top, frozenset()):
+            return True
+    return False
+
+
+def _is_js_member_token_path(path: str) -> bool:
+    """True for minified-JS member-access tokens used as paths (#6):
+    single-letter receiver dotted tokens like a.number / t.do that a scraper
+    lifted out of a bundle — never a real route."""
+    for seg in _path_segments(path):
+        if not _JS_MEMBER_TOKEN_RE.match(seg):
+            continue
+        ext = seg.split(".", 1)[1]
+        if ext not in _JS_TOKEN_FILE_EXTS:
+            return True
+    return False
+
+
+def is_worker_noise_url(url: str) -> bool:
+    """True when a captured URL is template-literal junk, a non-interactive
+    static asset, a crawler path loop, a MIME-type artifact or a JS-token
+    artifact — never dispatched to ephemeral workers.
+
+    Checks run against the PATH component only: a real endpoint such as
+    /redirect?to=/x.png (open-redirect candidate) or /search?q={{7*7}}
+    (SSTI probe candidate) must survive even though its QUERY string ends
+    with an asset extension or contains template braces."""
+    u = str(url or "").strip()
+    if not u:
+        return True
+    if "://" in u:
+        try:
+            path = urlsplit(u).path or "/"
+        except ValueError:
+            path = u.split("?", 1)[0].split("#", 1)[0]
+    else:
+        path = u.split("?", 1)[0].split("#", 1)[0]
+    if not path:
+        return True
+    if _TEMPLATE_EXPR_RE.search(path):
+        return True
+    if _STATIC_ASSET_EXT_RE.search(path):
+        return True
+    if _SCRIPT_EXT_RE.search(path.rstrip("/") or path):
+        return True
+    if _is_recursive_path_loop(path):
+        return True
+    if _is_mime_type_artifact(path):
+        return True
+    if _is_js_member_token_path(path):
+        return True
+    return bool(_FRAMEWORK_BUNDLE_RE.search(path))
+
+
+def _fanout_origin(truth: dict[str, Any] | None) -> str:
+    """Most common URL origin among the fused rows (lowercased netloc).
+
+    Bare-path rows (js extraction writes routes like ``/rest/user/whoami``)
+    are deduplicated against this origin so ``/rest/x`` and
+    ``https://host:port/rest/x`` collapse onto one worker endpoint. Falls
+    back to the first first-party origin host, then to "" (no cross-form
+    merge — keys stay path-only)."""
+    from collections import Counter
+    c: Counter = Counter()
+    for row in (truth or {}).get("urls") or []:
+        u = str(row.get("url") or "")
+        if "://" in u:
+            try:
+                c[urlsplit(u).netloc.lower()] += 1
+            except ValueError:
+                pass
+    if c:
+        return c.most_common(1)[0][0]
+    for h in (truth or {}).get("hosts") or []:
+        if h.get("asset_class") == "FIRST_PARTY_ORIGIN":
+            return str(h.get("host") or "").lower()
+    return ""
+
+
+def _dedupe_key(route: str, origin: str = "") -> str:
+    """Normalized endpoint-path identity for worker fan-out dedupe.
+
+    origin+path (lowercased, query/fragment dropped, trailing / collapsed)
+    — /rest/products/search, /rest/products/search?q=x and
+    https://host:port/rest/products/search are ONE endpoint for a worker;
+    duplicate chunk-<hash>.js bundles collapse the same way. Bare-path rows
+    are keyed against ``origin`` (the run's dominant origin) so relative and
+    absolute rows of the same route merge; a row that carries its own host
+    always keys on that host (cross-host paths never merge)."""
+    s = str(route or "").strip().lower()
+    if not s:
+        return ""
+    if "://" in s or s.startswith("//"):
+        try:
+            sp = urlsplit(s if "://" in s else f"http:{s}")
+            host, path = sp.netloc.lower(), sp.path or "/"
+        except ValueError:
+            host, path = "", s.split("?", 1)[0].split("#", 1)[0]
+    else:
+        host, path = "", s.split("?", 1)[0].split("#", 1)[0]
+    path = path.rstrip("/") or "/"
+    if not host and origin:
+        host = origin
+    return f"{host}{path}"
+
+
+def _row_richness(ep: dict) -> int:
+    """Rank parallel rows sharing one normalized path — richer rows win."""
+    s = 0
+    if ep.get("api_spec"):
+        s += 8
+    if str(ep.get("method") or "GET").upper() not in ("GET", ""):
+        s += 4
+    if ep.get("parameters") or ep.get("path_params"):
+        s += 2
+    if ep.get("has_body") or ep.get("auth_required"):
+        s += 1
+    return s
 
 # ── Signal → skill routing table ─────────────────────────────────────────────
 # Ordered by specificity: first match wins. Each row is
@@ -277,23 +540,36 @@ def prioritized_endpoints(truth: dict[str, Any] | None,
     candidates and auth/admin/file/exec routes are exactly what an
     ephemeral worker should probe before blindly hitting ``/``. Every row
     carries the fields the ephemeral worker needs. Returns at most
-    ``limit`` rows."""
+    ``limit`` rows.
+
+    Worker-sweep URL hygiene: template-expression artifacts (%7B%7B…,
+    %60…, %5C/…), non-interactive static assets (.css/.png/.svg/.woff*/.ico),
+    static client-side scripts of ANY name (.js/.mjs/.cjs/.ts/.tsx/.jsx —
+    mined offline instead; .map source maps stay), recursive crawler path
+    loops (/.well-known/csaf/…/.well-known/csaf/…-style repeated segment
+    blocks), minified-JS member-access tokens (/a.number/t.do) and IANA
+    MIME-type path artifacts (/application/vnd.…, /text/plain, …) are
+    dropped, and the remaining rows are deduplicated on their normalized
+    endpoint path BEFORE fan-out — a katana crawl over an Angular SPA used to
+    burn every worker slot on /%7B%7Bhref%7D%7D/socket.io/main.js-style
+    non-endpoints."""
     if not truth or not isinstance(truth, dict):
         return []
     endpoints: list[dict] = []
     for row in truth.get("urls") or []:
         url = str(row.get("url") or "")
-        if not url:
+        if not url or is_worker_noise_url(url):
             continue
         endpoints.append({"route": url, "method": "GET",
                           "discovered_by": row.get("discovered_by") or []})
     for row in truth.get("js_endpoints") or []:
         ep = str(row.get("endpoint") or "")
-        if ep:
-            endpoints.append({"route": ep, "method": "GET", "js": True})
+        if ep and not is_worker_noise_url(ep):
+            endpoints.append({"route": ep, "method": "GET", "js": True,
+                              "discovered_by": row.get("discovered_by") or []})
     for row in truth.get("api_endpoints") or []:
         url = str(row.get("url") or "")
-        if not url:
+        if not url or is_worker_noise_url(url):
             continue
         endpoints.append({
             "route": url,
@@ -306,6 +582,30 @@ def prioritized_endpoints(truth: dict[str, Any] | None,
             "api_spec": True,
             "discovered_by": ["urls/openapi_endpoints.json"],
         })
+    # Deduplicate normalized endpoint paths BEFORE scoring/fan-out. Parallel
+    # rows (plain URL vs js-extracted vs OpenAPI) collapse onto the richer
+    # row, so a structured api_spec row wins over its plain-URL twin.
+    origin = _fanout_origin(truth)
+    dedup: dict[str, dict] = {}
+    for ep in endpoints:
+        key = _dedupe_key(ep.get("route") or "", origin)
+        if not key:
+            continue
+        cur = dedup.get(key)
+        if cur is None:
+            dedup[key] = ep
+        elif _row_richness(ep) > _row_richness(cur):
+            # Keep the original discovery provenance alongside the richer row.
+            merged_by = set(cur.get("discovered_by") or []) | \
+                set(ep.get("discovered_by") or [])
+            ep = dict(ep)
+            ep["discovered_by"] = sorted(merged_by)
+            dedup[key] = ep
+        else:
+            cur["discovered_by"] = sorted(
+                set(cur.get("discovered_by") or [])
+                | set(ep.get("discovered_by") or []))
+    endpoints = list(dedup.values())
     # Enrich with host-level truth (status/tech/asset class) where possible.
     host_index: dict[str, dict] = {}
     for host in truth.get("hosts") or []:
@@ -319,7 +619,8 @@ def prioritized_endpoints(truth: dict[str, Any] | None,
             s += 5
         if any(k in route for k in ("auth", "login", "jwt", "token", "session")):
             s += 4
-        if any(k in route for k in ("api", "graphql", "gql", "/v1", "/v2", "/v3")):
+        if any(k in route for k in ("api", "graphql", "gql", "/v1", "/v2",
+                                    "/v3", "/rest/")):
             s += 3
         # OpenAPI/Swagger structured rows (feat/openapi-surface-ingestion):
         # mutating operations, {id}-style IDOR candidates and auth / admin /

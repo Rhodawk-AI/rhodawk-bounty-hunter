@@ -1773,6 +1773,47 @@ class ToolDispatcher:
         ("xss", "MEDIUM", "hunt-xss"),
     ]
 
+    # Worker-sweep lead hygiene (live fix): negative-result banners, clean
+    # status lines and artifact section headers are NOT findings — they used
+    # to be filed as leads (`[+] added lb-... hunt-misc No HIGH/CRITICAL
+    # findings...`, `hunt-cors cors: OK`, `hunt-cors === cors_summary.txt ===`)
+    # and re-triggered `[!] lead already exists` noise on every
+    # re-classification. Only lines carrying an actual finding indicator
+    # create leads now.
+    _SECTION_HEADER_RE = re.compile(r"^\s*={2,}[^=]*={2,}\s*$")
+    # dispatch() appends "[<tool> completed in 12s]" (and the sandbox path
+    # "[<tool> completed in enclave in 12s]") — run_cors_check's footer
+    # contains the tool name, i.e. the "cors" keyword, so it used to be
+    # picked as the lead summary line when everything else was filtered.
+    _TOOL_FOOTER_RE = re.compile(
+        r"^\[\S+ completed (?:in (?:enclave in )?\S+s)\]\s*$")
+    _CLEAN_STATUS_RE = re.compile(
+        r"^[a-z0-9_.\- ]{1,40}:\s*"
+        r"(?:ok|okay|none|clean|pass(?:ed)?|safe|secure|healthy|empty"
+        r"|not\s+detect(?:ed|able)|no\s+(?:hits?|findings?|issues?|vulns?))\s*[.!]?\s*$",
+        re.IGNORECASE)
+    _NEGATIVE_RESULT_RE = re.compile(
+        r"\bno\s+(?:high|critical|medium|low|sev\w*|findings?|hits?|issues?"
+        r"|vulns?\w*|injections?\w*|results?|leads?|candidates?|misconfig\w*)\b"
+        r"|\b(?:0|zero)\s+(?:findings?|hits?|issues?|vulns?\w*|results?|leads?)\b"
+        r"|\bnothing\s+(?:found|suspicious|anomalous|notable)\b"
+        r"|\bfound\s+no\b|\bnot\s+vulnerable\b|\ball\s+clear\b",
+        re.IGNORECASE)
+
+    @classmethod
+    def _is_negative_or_structural_line(cls, line: str) -> bool:
+        """True for banner/header/status lines that must never become leads."""
+        s = str(line or "").strip()
+        if not s:
+            return True
+        if cls._SECTION_HEADER_RE.match(s):
+            return True
+        if cls._TOOL_FOOTER_RE.match(s):
+            return True
+        if cls._CLEAN_STATUS_RE.match(s):
+            return True
+        return bool(cls._NEGATIVE_RESULT_RE.search(s))
+
     def _classify_obs(self, tool: str, obs: str) -> None:
         """Route severity-keyword hits in tool output to CANDIDATE leads.
 
@@ -1787,6 +1828,14 @@ class ToolDispatcher:
         framing line itself used to be filed as a hunt-rce lead
         (`[+] added lb-... hunt-rce <untrusted_target_data source="...">`)
         whenever run_recon / read_recon_summary output was classified.
+
+        Worker-sweep lead hygiene: negative-result banners ("No HIGH/CRITICAL
+        findings in artifacts..."), clean-status lines ("cors: OK") and
+        artifact section headers ("=== cors_summary.txt ===") are skipped as
+        summary lines. When nothing positive remains, NO candidate and NO
+        lead-board row is created — the old flow filed those banners as
+        hunt-misc / hunt-cors leads and then re-printed
+        "[!] lead already exists (same skill+evidence)" on every worker turn.
         """
         envelope_line_re = re.compile(r"</?untrusted_target_data\b",
                                       re.IGNORECASE)
@@ -1804,10 +1853,13 @@ class ToolDispatcher:
         sev_hint, skill = matched
         summary = ""
         for ln in content_lines:
-            if any(kw in ln.lower() for kw in
+            stripped = ln.strip()
+            if self._is_negative_or_structural_line(stripped):
+                continue
+            if any(kw in stripped.lower() for kw in
                    ("critical", "high", "injectable", "rce", "exposed", "found",
                     "medium", "sql", "ssrf", "idor", "xss", "cors", "redirect")):
-                summary = ln.strip()[:300]
+                summary = stripped[:300]
                 break
         if not summary:
             return
@@ -1820,13 +1872,16 @@ class ToolDispatcher:
         )
         # Push to the lead board so the candidate is never forgotten and the
         # verifier/swarm can pick it up. Best-effort — never break the agent.
+        # quiet=True: duplicate suppression stays silent — a 20-worker sweep
+        # re-observing the same evidence must not print
+        # "[!] lead already exists (same skill+evidence)" once per turn.
         try:
             import importlib
             lb = importlib.import_module("tools.lead_board")
             prio = {"CRITICAL": "high", "HIGH": "high",
                     "MEDIUM": "med", "LOW": "low"}.get(sev_hint, "low")
             lb.add(self.domain, skill, summary[:200],
-                   f"{tool} candidate", prio)
+                   f"{tool} candidate", prio, quiet=True)
         except Exception:  # noqa: BLE001
             pass
 
@@ -1972,6 +2027,12 @@ class AgentTracer:
     def loop_break(self, tool: str, step: int) -> None:
         self._write({"event": "loop_break", "step": step, "tool": tool})
 
+    def tool_suppressed(self, tool: str, step: int, reason: str = "") -> None:
+        """Bug 4: a tool was removed from the active tools schema for the
+        rest of the session (approval-gated in an unattended run)."""
+        self._write({"event": "tool_suppressed", "step": step, "tool": tool,
+                     "reason": (reason or "")[:300]})
+
     def bump(self, message: str, step: int) -> None:
         self._write({"event": "bump", "step": step, "message": message})
 
@@ -2091,6 +2152,26 @@ class ReActAgent:
     NOOP_TOOLS = frozenset({"update_working_memory"})
     NOOP_EARLY_EXIT_AT = 3      # consecutive identical no-op calls -> graceful stop
     MAX_FINISH_BLOCKS = 3       # blocked finish attempts before graceful stop
+    # Live-VPS fix (bug 4): unattended runs must never spin on tools the
+    # guard refuses. Any tool whose dispatch returns "REQUIRES APPROVAL" is
+    # removed from the active tool schema for the REST of the session (there
+    # is no interactive approval handler in the dispatch path — the message
+    # always ends in "Not executed."), and turns that fail to advance the
+    # step counter (approval/scope/time-budget blocks, loop must-break,
+    # non-rate-limit provider errors) are capped so one stuck step can
+    # never burn the run. Rate-limit turns are NOT counted here: they cool
+    # down and carry their own circuit breaker (_handle_rate_limit_error).
+    APPROVAL_BLOCK_TAG = "REQUIRES APPROVAL"
+    MAX_BLOCKED_RETRIES_PER_STEP = 2   # tolerated retries before the counter advances
+    # Live-VPS fix (universal 429 bug): the MAIN ReAct loop used to hit a
+    # rate-limited provider with ZERO sleep ("LLM error ... HTTP 429" x14,
+    # whole step budget burned in ~2 minutes). Same provider-agnostic
+    # contract as the ephemeral-worker fix, with agent-level knobs:
+    #   RHODAWK_AGENT_429_COOLDOWN_S          base cooldown (default 5)
+    #   RHODAWK_AGENT_429_COOLDOWN_CAP_S      cooldown ceiling (default 30)
+    #   RHODAWK_AGENT_MAX_CONSECUTIVE_429     circuit-breaker threshold (default 5)
+    # The 5s -> 15s -> 30s escalation reuses the PR #62 helper ladder.
+    AGENT_RATE_LIMITED_STATUS = "rate_limited"
 
     def __init__(self, domain: str, memory: HuntMemory,
                  dispatcher: ToolDispatcher,
@@ -2114,11 +2195,42 @@ class ReActAgent:
         self.done       = False
         self.verdict    = ""
         # "running" | "budget_halted" | "early_exit_loop" |
-        # "early_exit_no_actionable_targets" — surfaced in the hunt result
+        # "early_exit_no_actionable_targets" | "rate_limited" (universal 429
+        # circuit breaker) — surfaced in the hunt result
         self.status     = "running"
         # Live-QA fix (pipeline bug 4): blocked-finish bookkeeping for the
         # graceful early-termination paths.
         self._finish_block_count = 0
+        # Live-VPS fix (bug 4): session-suppressed tools (name → reason).
+        # A tool that returns REQUIRES APPROVAL can never execute in an
+        # unattended run, so it is dropped from the tools schema for every
+        # subsequent turn instead of being re-advertised (live defect:
+        # run_api_fuzz was called 8 consecutive turns at Step 38 against a
+        # guard that always refused — burning quota and triggering 429s
+        # while the step counter never moved).
+        self.session_disabled_tools: dict[str, str] = {}
+        # Live-VPS fix (bug 4): consecutive non-advancing turns (blocked /
+        # rejected / loop-warning — no tool executed, step_count unchanged).
+        # After MAX_BLOCKED_RETRIES_PER_STEP the counter is force-advanced
+        # so the run always converges within max_steps.
+        self._blocked_turn_streak = 0
+        # Live-VPS fix (universal 429 bug): consecutive rate-limited LLM
+        # calls in the MAIN loop (reset to 0 on any successful response —
+        # the recovery contract mirrors the ephemeral workers). When the
+        # provider stays completely unavailable, the dedicated circuit
+        # breaker exits the loop cleanly instead of letting the zero-sleep
+        # cascade burn the remaining steps.
+        self._consecutive_429 = 0
+        # True only when the turn JUST RETURNED was a cooled-down 429 turn;
+        # run() consults it so rate-limit retries never consume the per-step
+        # blocked-retry cap above (two independent breakers, one failure
+        # mode each).
+        self._last_turn_rate_limited = False
+        # Pre-filter approval-gated tools: the dispatch path has no
+        # interactive approval handler, so tools whose STATIC method the
+        # policy refuses are dead weight from turn 0 (see
+        # _prefilter_approval_gated_tools below). Silent — one DIM line.
+        self._prefilter_approval_gated_tools()
         self._run_cost  = 0.0
         # Fix 5 (v2.3.0): the REAL rolling 24h spend + budget limit captured
         # from BudgetExceededError when the breaker fires (None otherwise).
@@ -2174,6 +2286,80 @@ class ReActAgent:
         print(f"{DIM}[Agent] max_steps={max_steps}  budget={time_budget_hours}h  "
               f"tool_calling=native  max_cost_usd={self.max_cost_usd:.2f}"
               f"{reasoning_note}{NC}", flush=True)
+
+    # ── Live-VPS fix (bug 4): session tool suppression & retry cap ────────
+
+    def _active_tools(self) -> list[dict]:
+        """The tool schema for THIS turn: TOOLS minus every session-
+        suppressed tool. Always a fresh list — TOOLS itself is never
+        mutated, so callers holding the module constant are unaffected."""
+        if not self.session_disabled_tools:
+            return TOOLS
+        return [t for t in TOOLS
+                if t.get("function", {}).get("name")
+                not in self.session_disabled_tools]
+
+    def disable_tool(self, name: str, reason: str = "",
+                     quiet: bool = False) -> bool:
+        """Bug 4: remove a tool from the active schema for the REST of this
+        session. Idempotent; returns True only when this call newly
+        disabled the tool. Shared by the main ReAct loop and the ephemeral
+        endpoint workers so one suppression covers the whole session."""
+        if not name or name in self.session_disabled_tools:
+            return False
+        self.session_disabled_tools[name] = reason or "suppressed this session"
+        if not quiet:
+            print(f"{YELLOW}[Agent] tool '{name}' requires approval and "
+                  f"cannot run unattended — removed from the tool schema "
+                  f"for the rest of this session.{NC}", flush=True)
+        if self.tracer:
+            self.tracer.tool_suppressed(name, self.memory.step_count, reason)
+        return True
+
+    def _prefilter_approval_gated_tools(self) -> None:
+        """Bug 4 (universal, provider/target-agnostic): pre-disable network
+        tools whose STATIC HTTP method the dispatcher's SafeMethodPolicy
+        refuses. The dispatch path has NO interactive approval handler — a
+        require_approval decision always ends in "Not executed." — so
+        advertising such a tool only invites the Step-38 spin. The
+        tool→method mapping is static (ToolDispatcher.TOOL_METHODS), so
+        this pure in-process probe can never disable a tool that could
+        actually execute; runtime suppression (disable_tool on the first
+        REQUIRES APPROVAL observation) backstops every other approval
+        source (scope-specific policies, future handler changes)."""
+        policy = getattr(getattr(self.dispatcher, "_guard", None),
+                         "_method_policy", None)
+        method_map = getattr(self.dispatcher, "TOOL_METHODS", {})
+        if policy is None or not method_map:
+            return
+        probe_url = f"https://{self.domain}"
+        prefiltered: list[str] = []
+        for tool in TOOLS:
+            name = tool.get("function", {}).get("name", "")
+            method = method_map.get(name)
+            if not method:
+                continue  # local/bookkeeping tools never hit the method gate
+            try:
+                decision = policy.check(method, probe_url).get("decision")
+            except Exception:  # noqa: BLE001 - the probe is best-effort
+                continue
+            if decision != "allow":
+                self.session_disabled_tools[name] = (
+                    f"{method} method requires human approval and no "
+                    f"interactive approval handler exists")
+                prefiltered.append(name)
+        if prefiltered:
+            print(f"{DIM}[Agent] approval-gated tools pre-filtered from the "
+                  f"schema (unattended run): {', '.join(prefiltered)}{NC}",
+                  flush=True)
+
+    def _disabled_tool_refusal(self, name: str) -> str:
+        """Deterministic refusal for a stale/hallucinated call to a tool
+        that was already removed from the schema earlier this session."""
+        reason = self.session_disabled_tools.get(name, "suppressed")
+        return (f"BLOCKED: '{name}' was removed from your tool list earlier "
+                f"in this session ({reason}). It cannot run unattended — "
+                f"choose a different tool.")
 
     def _derive_run_id(self) -> str:
         """BUG-007 fallback run id: the session DIRECTORY name (the real
@@ -2313,10 +2499,62 @@ class ReActAgent:
             pass
         return None
 
+    def _handle_rate_limit_error(self, exc: BaseException) -> str:
+        """Provider-agnostic 429 handling for the MAIN loop — mirrors the
+        ephemeral-worker fix exactly (same helpers, same ladder semantics):
+
+        * escalating cooldown (RHODAWK_AGENT_429_COOLDOWN_S 5 -> 15 -> 30,
+          capped at RHODAWK_AGENT_429_COOLDOWN_CAP_S=30) with Retry-After
+          honored (clamped to 120 s) whenever the exception carries one;
+        * the observation the loop already tolerates, so the NEXT turn is a
+          genuine retry rather than a zero-sleep cascade;
+        * a dedicated circuit breaker (RHODAWK_AGENT_MAX_CONSECUTIVE_429,
+          default 5) that ends the run cleanly with a clear rate-limit
+          status when the provider remains completely unavailable — the
+          blocked-retry cap below must never be the thing that burns the
+          step budget on a rate-limited provider.
+
+        ``BudgetExceededError`` never reaches this path (it propagates from
+        the caller untouched) and failed calls are logged at $0.00 before
+        it is invoked."""
+        self._consecutive_429 += 1
+        max_consecutive = _env_int("RHODAWK_AGENT_MAX_CONSECUTIVE_429", 5)
+        cooldown = _rate_limit_retry_after(exc)
+        if cooldown is None:
+            cooldown = _worker_429_cooldown(
+                self._consecutive_429,
+                _env_float("RHODAWK_AGENT_429_COOLDOWN_S", 5.0),
+                _env_float("RHODAWK_AGENT_429_COOLDOWN_CAP_S", 30.0))
+        print(f"{YELLOW}[Agent] rate-limited (429) — cooling down {cooldown:g}s "
+              f"(consecutive {self._consecutive_429}/{max_consecutive}){NC}",
+              flush=True)
+        if cooldown > 0:
+            time.sleep(cooldown)
+        if self._consecutive_429 >= max_consecutive:
+            self.done = True
+            self.status = self.AGENT_RATE_LIMITED_STATUS
+            self.verdict = (
+                f"Provider rate limit persisted across {self._consecutive_429} "
+                "consecutive LLM calls — circuit breaker halted the run "
+                "cleanly instead of burning the remaining steps.")
+            print(f"{RED}[Agent] Rate-limit circuit breaker tripped after "
+                  f"{self._consecutive_429} consecutive 429s — stopping "
+                  f"cleanly.{NC}", flush=True)
+            if self.tracer:
+                self.tracer.bump("rate_limited_circuit_breaker",
+                                 self.memory.step_count)
+            return ("[SYSTEM] Rate-limit circuit breaker tripped: the provider "
+                    f"returned 429 for {self._consecutive_429} consecutive "
+                    "calls. The hunt ends here cleanly.")
+        return f"LLM error: {exc}"
+
     def step(self) -> str | None:
         """Execute one ReAct step. Returns observation string or None if finished."""
         if self.done:
             return None
+        # Every turn starts as a non-rate-limit turn; only the 429 recovery
+        # path below flips this before returning.
+        self._last_turn_rate_limited = False
 
         time_left = self.time_budget_secs - (time.time() - self.time_start)
         if time_left < 60:
@@ -2352,7 +2590,10 @@ class ReActAgent:
                     {"role": "system",    "content": AGENT_SYSTEM},
                     {"role": "user",      "content": user_msg},
                 ],
-                tools=TOOLS,
+                # Bug 4: schema minus session-suppressed tools — an
+                # approval-gated tool must not be re-advertised after it was
+                # refused, or the model keeps calling it (Step-38 spin).
+                tools=self._active_tools(),
                 temperature=0.1,
                 max_tokens=1024,
             )
@@ -2363,6 +2604,16 @@ class ReActAgent:
             # BUG-007: the failed call lands in the ledger at $0.0 (visible,
             # never billable) before any recovery path runs.
             self._log_failed_call(str(e), tier="workhorse")
+            # Universal 429 fix: a rate-limited provider is cooled down with
+            # the SAME provider-agnostic helpers the ephemeral workers use —
+            # escalating ladder / Retry-After, dedicated circuit breaker —
+            # before the loop's next turn. Checked BEFORE the first-turn
+            # fatal guard: a 429 is a transient capacity signal, not the
+            # unresolved-model/rejected-request shape that guard exists for,
+            # and the dedicated breaker bounds exactly how long we wait.
+            if _is_rate_limit_error(e):
+                self._last_turn_rate_limited = True
+                return self._handle_rate_limit_error(e)
             # Fix 2 (v2.3.0): a provider failure on the FIRST turn (zero
             # completed tools, zero telemetry turns) is FATAL. Swallowing it
             # as an observation used to burn the remaining steps, print
@@ -2374,6 +2625,11 @@ class ReActAgent:
                 ) from e
             return f"LLM error: {e}"
 
+        # A successful turn proves the provider recovered — reset the
+        # consecutive-429 streak (recovery contract, mirrors the workers;
+        # non-429 errors keep the streak on purpose: a struggling provider
+        # mixing 429s and 500s is still rate-limited in practice).
+        self._consecutive_429 = 0
         self._log_turn_telemetry(response, tier="workhorse")
 
         # ── Native tool calling path (normalized across providers) ───────
@@ -2392,6 +2648,17 @@ class ReActAgent:
                         args = json.loads(args)
                     except Exception:
                         args = {}
+
+                # ── Bug 4: suppressed tools are refused without dispatch ─
+                # The schema no longer advertises them, but a stale/
+                # hallucinated replay must not re-enter the gate cycle —
+                # answer deterministically and persist the refusal so the
+                # model sees why nothing happened.
+                if name in self.session_disabled_tools:
+                    refusal = self._disabled_tool_refusal(name)
+                    self.memory.add_observation(name, refusal)
+                    results.append(refusal)
+                    continue
 
                 # ── Persistence enforcement: block early finish ──────────
                 # Live-QA fix (pipeline bug 4): the floor stays, BUT a
@@ -2505,6 +2772,21 @@ class ReActAgent:
                         evidence_id=self.dispatcher.last_evidence_id,
                     )
 
+                # ── Bug 4: approval-gated tools are dead weight here ─────
+                # The dispatch path has no interactive approval handler —
+                # "REQUIRES APPROVAL" always ends in "Not executed." — so
+                # the tool is removed from the schema for the rest of the
+                # session instead of being re-advertised to a model that
+                # will only call it again. dispatch() early-returns BEFORE
+                # HuntMemory.add_observation() for blocked calls, so the
+                # rejection is also persisted here: without it the model's
+                # context never shows WHY the tool produced nothing and it
+                # re-invokes the same tool blindly (the Step-38 defect:
+                # 8 consecutive run_api_fuzz calls, 429s, zero progress).
+                if obs.lstrip().startswith(self.APPROVAL_BLOCK_TAG):
+                    self.disable_tool(name, obs.strip().splitlines()[0][:200])
+                    self.memory.add_observation(name, obs)
+
                 results.append(obs)
 
                 if name == "finish":
@@ -2528,8 +2810,16 @@ class ReActAgent:
                 print(f"{MAGENTA}[Agent] Parsed from text: {name}{NC}", flush=True)
                 if self.tracer:
                     self.tracer.tool_call(name, args, self.memory.step_count)
+                # Bug 4: same suppression on the text-fallback path.
+                if name in self.session_disabled_tools:
+                    obs = self._disabled_tool_refusal(name)
+                    self.memory.add_observation(name, obs)
+                    return obs
                 t0  = time.time()
                 obs = self.dispatcher.dispatch(name, args)
+                if obs.lstrip().startswith(self.APPROVAL_BLOCK_TAG):
+                    self.disable_tool(name, obs.strip().splitlines()[0][:200])
+                    self.memory.add_observation(name, obs)
                 # Trace the result on the text-fallback path too, so a scope
                 # BLOCK here is auditable in agent_trace.jsonl exactly like the
                 # tool-calling path (not just persisted in session observations).
@@ -2592,6 +2882,7 @@ class ReActAgent:
             if self.done:
                 break
 
+            steps_before = self.memory.step_count
             try:
                 obs = self.step()
             except BudgetExceededError as exc:
@@ -2616,6 +2907,39 @@ class ReActAgent:
                 except Exception:  # noqa: BLE001
                     pass
                 break
+
+            # ── Bug 4: strict per-step retry cap ────────────────────────────
+            # A turn that neither executed a tool nor finished cleanly
+            # (approval/scope/time-budget blocks, loop must-break, non-
+            # rate-limit provider errors) leaves the step counter untouched.
+            # Cap the streak: after MAX_BLOCKED_RETRIES_PER_STEP consecutive
+            # non-advancing turns the counter is force-advanced so one stuck
+            # step can never burn the whole run (live defect: run_api_fuzz
+            # was refused 8 consecutive turns at Step 38 while the counter
+            # never moved — every one of those LLM calls was pure waste).
+            # RATE-LIMIT turns are excluded: they already paid an escalating
+            # cooldown and are counted by the dedicated 429 circuit breaker
+            # (RHODAWK_AGENT_MAX_CONSECUTIVE_429) — letting them ALSO feed
+            # this cap would force-advance the step counter with zero
+            # progress and burn the run before the real breaker trips.
+            if not self.done and self.memory.step_count == steps_before:
+                if self._last_turn_rate_limited:
+                    pass  # cooled-down 429 turn — owned by the 429 breaker
+                else:
+                    self._blocked_turn_streak += 1
+                    if self._blocked_turn_streak > self.MAX_BLOCKED_RETRIES_PER_STEP:
+                        self._blocked_turn_streak = 0
+                        self.memory.step_count += 1
+                        print(f"{YELLOW}[Agent] {self.MAX_BLOCKED_RETRIES_PER_STEP + 1} "
+                              f"consecutive blocked/rejected turns — step counter "
+                              f"force-advanced to keep the run converging.{NC}",
+                              flush=True)
+                        try:
+                            self.memory.save()
+                        except Exception:  # noqa: BLE001 - progress note is best-effort
+                            pass
+            else:
+                self._blocked_turn_streak = 0
 
             if obs:
                 # Print first 500 chars of observation
@@ -2874,10 +3198,121 @@ def _openapi_surface_section(recon_dir: str) -> str:
 WORKER_EXCLUDED_TOOLS = {"run_recon", "run_vuln_scan", "run_rtw_capability"}
 
 
-def _worker_tools() -> list[dict]:
-    """TOOLS minus the sweep-class tools (see WORKER_EXCLUDED_TOOLS)."""
-    return [t for t in TOOLS
-            if t.get("function", {}).get("name") not in WORKER_EXCLUDED_TOOLS]
+def _worker_tools(session_disabled: dict | set | None = None) -> list[dict]:
+    """TOOLS minus the sweep-class tools (see WORKER_EXCLUDED_TOOLS).
+
+    Bug 4: also minus the agent's session-suppressed tools — an approval-
+    gated tool disabled in the main loop must not be re-advertised to the
+    ephemeral workers of the same session."""
+    tools = [t for t in TOOLS
+             if t.get("function", {}).get("name") not in WORKER_EXCLUDED_TOOLS]
+    if session_disabled:
+        tools = [t for t in tools
+                 if t.get("function", {}).get("name") not in session_disabled]
+    return tools
+
+
+# ── Provider-agnostic 429 cooldown & circuit breaker (universal worker fix) ───
+# Workers iterate endpoints sequentially; on any rate-limited provider the
+# old loop caught the 429, dropped the endpoint and IMMEDIATELY fired the
+# next one — a cascade of 14+ consecutive 429s burned the whole sweep. The
+# knobs below are 100% provider- and target-agnostic:
+#   RHODAWK_WORKER_429_COOLDOWN_S        base cooldown (default 5)
+#   RHODAWK_WORKER_429_COOLDOWN_CAP_S    cooldown ceiling (default 30)
+#   RHODAWK_WORKER_MAX_CONSECUTIVE_429   circuit-breaker threshold (default 3)
+#   RHODAWK_WORKER_PACE_S                inter-endpoint pacing (default 0)
+# Escalation multipliers (1, 3, 6) × the 5 s base = the 5s → 15s → 30s ladder;
+# capped at RHODAWK_WORKER_429_COOLDOWN_CAP_S.
+_WORKER_429_BACKOFF_STEPS = (1, 3, 6)
+
+# Detection is message/attribute based so ANY provider surfaces correctly:
+# HTTP 429 status attributes (requests/urllib3/openai/anthropic SDK shapes),
+# "HTTP 429" in the text, or rate-limit wording ("rate limit", "rate-limited",
+# "too many requests") — whatever a provider's error string happens to be.
+_RATE_LIMIT_MSG_RE = re.compile(
+    r"\b429\b|rate[-_ ]?limit(?:ed|ing)?|too[-_ ]?many[-_ ]?requests",
+    re.IGNORECASE)
+
+# Upper bound for an operator-supplied Retry-After so a hostile/broken
+# provider header cannot stall the sweep forever (mirrors the provider
+# layer's own MAX_RETRY_SLEEP_SECS philosophy).
+_WORKER_429_RETRY_AFTER_CAP_S = 120.0
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return val if val >= 0 else default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(float(raw))
+    except ValueError:
+        return default
+    return val if val >= 1 else default
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    """True when an LLM-call failure is a provider rate limit — provider
+    agnostic: checks duck-typed HTTP-status attributes first (``status`` /
+    ``status_code`` / ``code`` as used across requests/httpx/SDK exception
+    shapes), then the exception text. ``\\b429\\b`` avoids false positives on
+    unrelated numbers containing the digits (HTTP 1429, 4290 ms, ...)."""
+    if exc is None:
+        return False
+    for attr in ("status", "status_code", "code"):
+        val = getattr(exc, attr, None)
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            continue
+        if isinstance(val, int) and int(val) == 429:
+            return True
+        if isinstance(val, str) and val.strip() == "429":
+            return True
+    return bool(_RATE_LIMIT_MSG_RE.search(str(exc)))
+
+
+def _rate_limit_retry_after(exc: BaseException) -> float | None:
+    """Honor ``Retry-After`` when the exception carries one (duck-typed, so
+    it works for any provider that attaches a response/headers object or a
+    ``retry_after`` attribute). Returns seconds clamped to a sane ceiling, or
+    None when absent/unparseable."""
+    val = getattr(exc, "retry_after", None)
+    if val is None:
+        resp = getattr(exc, "response", None)
+        headers = getattr(resp, "headers", None)
+        if headers is not None:
+            try:
+                val = (headers.get("Retry-After") or headers.get("retry-after"))
+            except Exception:  # noqa: BLE001 - header access is best-effort
+                val = None
+    if val is None:
+        return None
+    try:
+        seconds = float(val)
+    except (TypeError, ValueError):
+        return None
+    if seconds < 0:
+        return None
+    return min(seconds, _WORKER_429_RETRY_AFTER_CAP_S)
+
+
+def _worker_429_cooldown(consecutive: int, base: float, cap: float) -> float:
+    """Escalating cooldown for the Nth consecutive 429: base × (1, 3, 6)
+    (5s → 15s → 30s with the defaults), clamped to ``cap``."""
+    step = _WORKER_429_BACKOFF_STEPS[
+        min(max(1, int(consecutive)), len(_WORKER_429_BACKOFF_STEPS)) - 1]
+    return min(max(0.0, base) * step, max(0.0, cap))
 
 
 class EphemeralEndpointWorker:
@@ -2900,7 +3335,15 @@ class EphemeralEndpointWorker:
         self.log = agent.memory
 
     def run(self) -> dict:
-        """Iterate prioritized endpoints; return a summary dict."""
+        """Iterate prioritized endpoints; return a summary dict.
+
+        Rate-limit hygiene (universal, provider-agnostic): a 429 from ANY
+        provider cools the sweep down before the next endpoint (escalating
+        backoff, ``Retry-After`` honored when the exception carries one), and
+        a provider that keeps answering 429 trips a circuit breaker that
+        stops the sweep cleanly — ``rate_limited_abort: True`` in the summary
+        so the main ReAct loop regains control instead of 40 endpoints
+        marching into a wall of 429s."""
         if self.endpoint_budget <= 0:
             return {"enabled": False, "reason": "endpoint_budget=0"}
         truth = _load_recon_truth(self.agent.domain)
@@ -2920,8 +3363,14 @@ class EphemeralEndpointWorker:
         visited = 0
         total_turns = 0
         synthesized = []
-        for ep in endpoints:
-            if visited >= self.max_endpoints or self.agent.done:
+        consecutive_429 = 0
+        rate_limited_abort = False
+        cooldown_base = _env_float("RHODAWK_WORKER_429_COOLDOWN_S", 5.0)
+        cooldown_cap = _env_float("RHODAWK_WORKER_429_COOLDOWN_CAP_S", 30.0)
+        max_consecutive_429 = max(1, _env_int("RHODAWK_WORKER_MAX_CONSECUTIVE_429", 3))
+        pace_s = _env_float("RHODAWK_WORKER_PACE_S", 0.0)
+        for ep_idx, ep in enumerate(endpoints):
+            if visited >= self.max_endpoints or self.agent.done or rate_limited_abort:
                 break
             signals = _endpoint_signals(ep) if _SKILLS_OK else str(ep.get("route", ""))
             skill_name, skill_excerpt = ("", "")
@@ -2946,8 +3395,14 @@ class EphemeralEndpointWorker:
             for _turn in range(self.endpoint_budget):
                 try:
                     self.agent._assert_budget()
-                    resp = client.chat(messages, tools=_worker_tools(), temperature=0.1,
-                                       max_tokens=768)
+                    # Bug 4: worker schema respects the session-suppressed
+                    # tool set shared with the main ReAct loop.
+                    resp = client.chat(
+                        messages,
+                        tools=_worker_tools(getattr(self.agent,
+                                                    "session_disabled_tools",
+                                                    None)),
+                        temperature=0.1, max_tokens=768)
                 except BudgetExceededError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - one endpoint must not kill the sweep
@@ -2955,7 +3410,29 @@ class EphemeralEndpointWorker:
                           flush=True)
                     # BUG-007: failed worker turns are recorded at $0.0.
                     self.agent._log_failed_call(str(exc), tier="workhorse")
+                    if _is_rate_limit_error(exc):
+                        # Provider-agnostic 429 handling: cool down before the
+                        # next endpoint, then let the circuit breaker decide
+                        # whether continuing is worth it at all.
+                        consecutive_429 += 1
+                        retry_after = _rate_limit_retry_after(exc)
+                        cooldown = (retry_after if retry_after is not None
+                                    else _worker_429_cooldown(
+                                        consecutive_429, cooldown_base, cooldown_cap))
+                        print(f"{YELLOW}[Workers] rate-limited (429) — cooling down "
+                              f"{cooldown:g}s "
+                              f"(consecutive {consecutive_429}/{max_consecutive_429})"
+                              f"{NC}", flush=True)
+                        if consecutive_429 >= max_consecutive_429:
+                            rate_limited_abort = True
+                        if cooldown > 0:
+                            time.sleep(cooldown)
                     break
+                # A successful turn proves the provider recovered — reset the
+                # consecutive-429 streak (recovery contract). Non-429 errors
+                # leave the streak intact on purpose: a struggling provider
+                # that mixes 429s and 500s is still rate-limited in practice.
+                consecutive_429 = 0
                 self.agent._log_turn_telemetry(resp, tier="workhorse")
                 total_turns += 1
                 if resp.tool_calls:
@@ -2977,8 +3454,23 @@ class EphemeralEndpointWorker:
                                    f"endpoint workers — sweep/recon tools are "
                                    f"main-agent only. Hunt THIS endpoint with "
                                    f"the per-endpoint tools.")
+                        elif name in getattr(self.agent,
+                                             "session_disabled_tools", {}):
+                            # Bug 4: a tool already suppressed for the
+                            # session is refused without dispatch — same
+                            # contract as the main loop's stale-call guard.
+                            obs = self.agent._disabled_tool_refusal(name)
                         else:
                             obs = dispatcher.dispatch(name, args)
+                        # Bug 4: an approval refusal means the tool can
+                        # never execute unattended — suppress it for the
+                        # whole session (main loop + remaining workers).
+                        if (isinstance(obs, str)
+                                and obs.lstrip().startswith(
+                                    ReActAgent.APPROVAL_BLOCK_TAG)):
+                            self.agent.disable_tool(
+                                name, obs.strip().splitlines()[0][:200],
+                                quiet=True)
                         if self.agent.tracer:
                             self.agent.tracer.tool_call(
                                 name, args, self.log.step_count)
@@ -3005,12 +3497,27 @@ class EphemeralEndpointWorker:
                             synthesized.append({"endpoint": ep.get("route", ""),
                                                 "hypothesis": synthesis[:400]})
                     break  # no tool call → this endpoint is done
+            # Optional inter-endpoint pacing hook (RHODAWK_WORKER_PACE_S,
+            # default 0 = off): lets operators throttle ANY provider without
+            # touching code. Skipped once the sweep is over or no endpoints
+            # remain.
+            if (pace_s > 0 and ep_idx < len(endpoints) - 1
+                    and not rate_limited_abort and not self.agent.done
+                    and visited < self.max_endpoints):
+                time.sleep(pace_s)
 
+        if rate_limited_abort:
+            print(f"{YELLOW}[Workers] rate-limited sweep aborted after "
+                  f"{consecutive_429} consecutive 429 cooldowns — {visited} "
+                  f"endpoints visited; handing control back to the main loop{NC}",
+                  flush=True)
         print(f"{GREEN}[Workers] Ephemeral per-endpoint sweep: {visited} endpoints, "
-              f"{total_turns} turns, {len(synthesized)} synthesized hypotheses{NC}",
+              f"{total_turns} turns, {len(synthesized)} synthesized hypotheses"
+              f"{' — ABORTED (rate limited)' if rate_limited_abort else ''}{NC}",
               flush=True)
         return {"enabled": True, "endpoints_visited": visited, "turns": total_turns,
-                "synthesized": synthesized}
+                "synthesized": synthesized,
+                "rate_limited_abort": rate_limited_abort}
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -3519,6 +4026,20 @@ def _load_scope_from_manifest(scope_value: str, target: str):
     # the live-host count of every scoped agent run. Export an integer
     # ceiling (>= 1); the float precision stays on manifest.max_rps for
     # Python-internal limiters that read it directly.
+    # Worker-scope seam (live ephemeral-worker fix): the manifest was verified
+    # IN-PROCESS only, so every scanner subprocess spawned via
+    # safe_scanner_env() (a copy of os.environ) resolved no manifest and the
+    # shell gate fail-closed with `no compiled scope manifest resolved for
+    # target '<none>'` (list-mode calls like `param_discovery.sh -l` pass an
+    # empty target too). Export the VERIFIED path — the verified authority
+    # outranks any inherited env value, the same contract engine.py uses for
+    # its children (`child_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path`) —
+    # plus the normalized run target so _scope_gate.sh resolution and audit
+    # rows never operate on an empty target. No security change: the path
+    # exported here is the one that already passed SHA-256 + membership +
+    # metadata checks above.
+    os.environ["RHODAWK_SCOPE_MANIFEST"] = str(manifest_path)
+    os.environ.setdefault("RHODAWK_TARGET", str(target or "").strip())
     os.environ.setdefault(
         "RHODAWK_RATE_LIMIT",
         str(max(1, int(math.ceil(float(manifest.max_rps))))))
@@ -4063,6 +4584,15 @@ Token budget:
         # scope-manifest failures; the agent matches that contract).
         print(f"{RED}[Agent] SCOPE REFUSED: {exc}{NC}")
         sys.exit(3)
+
+    # Worker-scope seam: the run target is propagated to every scanner child
+    # (RHODAWK_TARGET flows through safe_scanner_env()) so _scope_gate.sh in
+    # list-mode scripts (`param_discovery.sh -l`, `secrets_hunter.sh
+    # --js-bundle`) resolves manifests against the real target instead of an
+    # empty one ('<none>'). setdefault: an operator-provided RHODAWK_TARGET
+    # wins. Exported only AFTER the scope gates above passed, so a refused
+    # target can never leak into a child environment.
+    os.environ.setdefault("RHODAWK_TARGET", str(args.target or "").strip())
 
     # v2.1.4 Bug #10 (backend probe now AFTER the security gates): check the
     # LLM backend BEFORE creating any session state — startup failures print

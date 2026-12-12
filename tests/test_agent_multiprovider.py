@@ -1213,7 +1213,8 @@ class TestFix4EnvelopeFramingNeverALead:
         """Capture lead_board.add calls without touching the on-disk ledger."""
         calls = []
 
-        def recorder(target, skill, evidence, signal, priority, finding_id=None):
+        def recorder(target, skill, evidence, signal, priority, finding_id=None,
+                     quiet=False):
             calls.append({"target": target, "skill": skill,
                           "evidence": evidence, "signal": signal,
                           "priority": priority})
