@@ -2027,6 +2027,12 @@ class AgentTracer:
     def loop_break(self, tool: str, step: int) -> None:
         self._write({"event": "loop_break", "step": step, "tool": tool})
 
+    def tool_suppressed(self, tool: str, step: int, reason: str = "") -> None:
+        """Bug 4: a tool was removed from the active tools schema for the
+        rest of the session (approval-gated in an unattended run)."""
+        self._write({"event": "tool_suppressed", "step": step, "tool": tool,
+                     "reason": (reason or "")[:300]})
+
     def bump(self, message: str, step: int) -> None:
         self._write({"event": "bump", "step": step, "message": message})
 
@@ -2146,6 +2152,15 @@ class ReActAgent:
     NOOP_TOOLS = frozenset({"update_working_memory"})
     NOOP_EARLY_EXIT_AT = 3      # consecutive identical no-op calls -> graceful stop
     MAX_FINISH_BLOCKS = 3       # blocked finish attempts before graceful stop
+    # Live-VPS fix (bug 4): unattended runs must never spin on tools the
+    # guard refuses. Any tool whose dispatch returns "REQUIRES APPROVAL" is
+    # removed from the active tool schema for the REST of the session (there
+    # is no interactive approval handler in the dispatch path — the message
+    # always ends in "Not executed."), and turns that fail to advance the
+    # step counter (approval/scope/time-budget blocks, loop must-break,
+    # provider errors) are capped so one stuck step can never burn the run.
+    APPROVAL_BLOCK_TAG = "REQUIRES APPROVAL"
+    MAX_BLOCKED_RETRIES_PER_STEP = 2   # tolerated retries before the counter advances
 
     def __init__(self, domain: str, memory: HuntMemory,
                  dispatcher: ToolDispatcher,
@@ -2174,6 +2189,24 @@ class ReActAgent:
         # Live-QA fix (pipeline bug 4): blocked-finish bookkeeping for the
         # graceful early-termination paths.
         self._finish_block_count = 0
+        # Live-VPS fix (bug 4): session-suppressed tools (name → reason).
+        # A tool that returns REQUIRES APPROVAL can never execute in an
+        # unattended run, so it is dropped from the tools schema for every
+        # subsequent turn instead of being re-advertised (live defect:
+        # run_api_fuzz was called 8 consecutive turns at Step 38 against a
+        # guard that always refused — burning quota and triggering 429s
+        # while the step counter never moved).
+        self.session_disabled_tools: dict[str, str] = {}
+        # Live-VPS fix (bug 4): consecutive non-advancing turns (blocked /
+        # rejected / loop-warning — no tool executed, step_count unchanged).
+        # After MAX_BLOCKED_RETRIES_PER_STEP the counter is force-advanced
+        # so the run always converges within max_steps.
+        self._blocked_turn_streak = 0
+        # Pre-filter approval-gated tools: the dispatch path has no
+        # interactive approval handler, so tools whose STATIC method the
+        # policy refuses are dead weight from turn 0 (see
+        # _prefilter_approval_gated_tools below). Silent — one DIM line.
+        self._prefilter_approval_gated_tools()
         self._run_cost  = 0.0
         # Fix 5 (v2.3.0): the REAL rolling 24h spend + budget limit captured
         # from BudgetExceededError when the breaker fires (None otherwise).
@@ -2229,6 +2262,80 @@ class ReActAgent:
         print(f"{DIM}[Agent] max_steps={max_steps}  budget={time_budget_hours}h  "
               f"tool_calling=native  max_cost_usd={self.max_cost_usd:.2f}"
               f"{reasoning_note}{NC}", flush=True)
+
+    # ── Live-VPS fix (bug 4): session tool suppression & retry cap ────────
+
+    def _active_tools(self) -> list[dict]:
+        """The tool schema for THIS turn: TOOLS minus every session-
+        suppressed tool. Always a fresh list — TOOLS itself is never
+        mutated, so callers holding the module constant are unaffected."""
+        if not self.session_disabled_tools:
+            return TOOLS
+        return [t for t in TOOLS
+                if t.get("function", {}).get("name")
+                not in self.session_disabled_tools]
+
+    def disable_tool(self, name: str, reason: str = "",
+                     quiet: bool = False) -> bool:
+        """Bug 4: remove a tool from the active schema for the REST of this
+        session. Idempotent; returns True only when this call newly
+        disabled the tool. Shared by the main ReAct loop and the ephemeral
+        endpoint workers so one suppression covers the whole session."""
+        if not name or name in self.session_disabled_tools:
+            return False
+        self.session_disabled_tools[name] = reason or "suppressed this session"
+        if not quiet:
+            print(f"{YELLOW}[Agent] tool '{name}' requires approval and "
+                  f"cannot run unattended — removed from the tool schema "
+                  f"for the rest of this session.{NC}", flush=True)
+        if self.tracer:
+            self.tracer.tool_suppressed(name, self.memory.step_count, reason)
+        return True
+
+    def _prefilter_approval_gated_tools(self) -> None:
+        """Bug 4 (universal, provider/target-agnostic): pre-disable network
+        tools whose STATIC HTTP method the dispatcher's SafeMethodPolicy
+        refuses. The dispatch path has NO interactive approval handler — a
+        require_approval decision always ends in "Not executed." — so
+        advertising such a tool only invites the Step-38 spin. The
+        tool→method mapping is static (ToolDispatcher.TOOL_METHODS), so
+        this pure in-process probe can never disable a tool that could
+        actually execute; runtime suppression (disable_tool on the first
+        REQUIRES APPROVAL observation) backstops every other approval
+        source (scope-specific policies, future handler changes)."""
+        policy = getattr(getattr(self.dispatcher, "_guard", None),
+                         "_method_policy", None)
+        method_map = getattr(self.dispatcher, "TOOL_METHODS", {})
+        if policy is None or not method_map:
+            return
+        probe_url = f"https://{self.domain}"
+        prefiltered: list[str] = []
+        for tool in TOOLS:
+            name = tool.get("function", {}).get("name", "")
+            method = method_map.get(name)
+            if not method:
+                continue  # local/bookkeeping tools never hit the method gate
+            try:
+                decision = policy.check(method, probe_url).get("decision")
+            except Exception:  # noqa: BLE001 - the probe is best-effort
+                continue
+            if decision != "allow":
+                self.session_disabled_tools[name] = (
+                    f"{method} method requires human approval and no "
+                    f"interactive approval handler exists")
+                prefiltered.append(name)
+        if prefiltered:
+            print(f"{DIM}[Agent] approval-gated tools pre-filtered from the "
+                  f"schema (unattended run): {', '.join(prefiltered)}{NC}",
+                  flush=True)
+
+    def _disabled_tool_refusal(self, name: str) -> str:
+        """Deterministic refusal for a stale/hallucinated call to a tool
+        that was already removed from the schema earlier this session."""
+        reason = self.session_disabled_tools.get(name, "suppressed")
+        return (f"BLOCKED: '{name}' was removed from your tool list earlier "
+                f"in this session ({reason}). It cannot run unattended — "
+                f"choose a different tool.")
 
     def _derive_run_id(self) -> str:
         """BUG-007 fallback run id: the session DIRECTORY name (the real
@@ -2407,7 +2514,10 @@ class ReActAgent:
                     {"role": "system",    "content": AGENT_SYSTEM},
                     {"role": "user",      "content": user_msg},
                 ],
-                tools=TOOLS,
+                # Bug 4: schema minus session-suppressed tools — an
+                # approval-gated tool must not be re-advertised after it was
+                # refused, or the model keeps calling it (Step-38 spin).
+                tools=self._active_tools(),
                 temperature=0.1,
                 max_tokens=1024,
             )
@@ -2447,6 +2557,17 @@ class ReActAgent:
                         args = json.loads(args)
                     except Exception:
                         args = {}
+
+                # ── Bug 4: suppressed tools are refused without dispatch ─
+                # The schema no longer advertises them, but a stale/
+                # hallucinated replay must not re-enter the gate cycle —
+                # answer deterministically and persist the refusal so the
+                # model sees why nothing happened.
+                if name in self.session_disabled_tools:
+                    refusal = self._disabled_tool_refusal(name)
+                    self.memory.add_observation(name, refusal)
+                    results.append(refusal)
+                    continue
 
                 # ── Persistence enforcement: block early finish ──────────
                 # Live-QA fix (pipeline bug 4): the floor stays, BUT a
@@ -2560,6 +2681,21 @@ class ReActAgent:
                         evidence_id=self.dispatcher.last_evidence_id,
                     )
 
+                # ── Bug 4: approval-gated tools are dead weight here ─────
+                # The dispatch path has no interactive approval handler —
+                # "REQUIRES APPROVAL" always ends in "Not executed." — so
+                # the tool is removed from the schema for the rest of the
+                # session instead of being re-advertised to a model that
+                # will only call it again. dispatch() early-returns BEFORE
+                # HuntMemory.add_observation() for blocked calls, so the
+                # rejection is also persisted here: without it the model's
+                # context never shows WHY the tool produced nothing and it
+                # re-invokes the same tool blindly (the Step-38 defect:
+                # 8 consecutive run_api_fuzz calls, 429s, zero progress).
+                if obs.lstrip().startswith(self.APPROVAL_BLOCK_TAG):
+                    self.disable_tool(name, obs.strip().splitlines()[0][:200])
+                    self.memory.add_observation(name, obs)
+
                 results.append(obs)
 
                 if name == "finish":
@@ -2583,8 +2719,16 @@ class ReActAgent:
                 print(f"{MAGENTA}[Agent] Parsed from text: {name}{NC}", flush=True)
                 if self.tracer:
                     self.tracer.tool_call(name, args, self.memory.step_count)
+                # Bug 4: same suppression on the text-fallback path.
+                if name in self.session_disabled_tools:
+                    obs = self._disabled_tool_refusal(name)
+                    self.memory.add_observation(name, obs)
+                    return obs
                 t0  = time.time()
                 obs = self.dispatcher.dispatch(name, args)
+                if obs.lstrip().startswith(self.APPROVAL_BLOCK_TAG):
+                    self.disable_tool(name, obs.strip().splitlines()[0][:200])
+                    self.memory.add_observation(name, obs)
                 # Trace the result on the text-fallback path too, so a scope
                 # BLOCK here is auditable in agent_trace.jsonl exactly like the
                 # tool-calling path (not just persisted in session observations).
@@ -2647,6 +2791,7 @@ class ReActAgent:
             if self.done:
                 break
 
+            steps_before = self.memory.step_count
             try:
                 obs = self.step()
             except BudgetExceededError as exc:
@@ -2671,6 +2816,31 @@ class ReActAgent:
                 except Exception:  # noqa: BLE001
                     pass
                 break
+
+            # ── Bug 4: strict per-step retry cap ────────────────────────────
+            # A turn that neither executed a tool nor finished cleanly
+            # (approval/scope/time-budget blocks, loop must-break, provider
+            # errors) leaves the step counter untouched. Cap the streak:
+            # after MAX_BLOCKED_RETRIES_PER_STEP consecutive non-advancing
+            # turns the counter is force-advanced so one stuck step can
+            # never burn the whole run (live defect: run_api_fuzz was
+            # refused 8 consecutive turns at Step 38 while the counter
+            # never moved — every one of those LLM calls was pure waste).
+            if not self.done and self.memory.step_count == steps_before:
+                self._blocked_turn_streak += 1
+                if self._blocked_turn_streak > self.MAX_BLOCKED_RETRIES_PER_STEP:
+                    self._blocked_turn_streak = 0
+                    self.memory.step_count += 1
+                    print(f"{YELLOW}[Agent] {self.MAX_BLOCKED_RETRIES_PER_STEP + 1} "
+                          f"consecutive blocked/rejected turns — step counter "
+                          f"force-advanced to keep the run converging.{NC}",
+                          flush=True)
+                    try:
+                        self.memory.save()
+                    except Exception:  # noqa: BLE001 - progress note is best-effort
+                        pass
+            else:
+                self._blocked_turn_streak = 0
 
             if obs:
                 # Print first 500 chars of observation
@@ -2929,10 +3099,18 @@ def _openapi_surface_section(recon_dir: str) -> str:
 WORKER_EXCLUDED_TOOLS = {"run_recon", "run_vuln_scan", "run_rtw_capability"}
 
 
-def _worker_tools() -> list[dict]:
-    """TOOLS minus the sweep-class tools (see WORKER_EXCLUDED_TOOLS)."""
-    return [t for t in TOOLS
-            if t.get("function", {}).get("name") not in WORKER_EXCLUDED_TOOLS]
+def _worker_tools(session_disabled: dict | set | None = None) -> list[dict]:
+    """TOOLS minus the sweep-class tools (see WORKER_EXCLUDED_TOOLS).
+
+    Bug 4: also minus the agent's session-suppressed tools — an approval-
+    gated tool disabled in the main loop must not be re-advertised to the
+    ephemeral workers of the same session."""
+    tools = [t for t in TOOLS
+             if t.get("function", {}).get("name") not in WORKER_EXCLUDED_TOOLS]
+    if session_disabled:
+        tools = [t for t in tools
+                 if t.get("function", {}).get("name") not in session_disabled]
+    return tools
 
 
 # ── Provider-agnostic 429 cooldown & circuit breaker (universal worker fix) ───
@@ -3118,8 +3296,14 @@ class EphemeralEndpointWorker:
             for _turn in range(self.endpoint_budget):
                 try:
                     self.agent._assert_budget()
-                    resp = client.chat(messages, tools=_worker_tools(), temperature=0.1,
-                                       max_tokens=768)
+                    # Bug 4: worker schema respects the session-suppressed
+                    # tool set shared with the main ReAct loop.
+                    resp = client.chat(
+                        messages,
+                        tools=_worker_tools(getattr(self.agent,
+                                                    "session_disabled_tools",
+                                                    None)),
+                        temperature=0.1, max_tokens=768)
                 except BudgetExceededError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - one endpoint must not kill the sweep
@@ -3171,8 +3355,23 @@ class EphemeralEndpointWorker:
                                    f"endpoint workers — sweep/recon tools are "
                                    f"main-agent only. Hunt THIS endpoint with "
                                    f"the per-endpoint tools.")
+                        elif name in getattr(self.agent,
+                                             "session_disabled_tools", {}):
+                            # Bug 4: a tool already suppressed for the
+                            # session is refused without dispatch — same
+                            # contract as the main loop's stale-call guard.
+                            obs = self.agent._disabled_tool_refusal(name)
                         else:
                             obs = dispatcher.dispatch(name, args)
+                        # Bug 4: an approval refusal means the tool can
+                        # never execute unattended — suppress it for the
+                        # whole session (main loop + remaining workers).
+                        if (isinstance(obs, str)
+                                and obs.lstrip().startswith(
+                                    ReActAgent.APPROVAL_BLOCK_TAG)):
+                            self.agent.disable_tool(
+                                name, obs.strip().splitlines()[0][:200],
+                                quiet=True)
                         if self.agent.tracer:
                             self.agent.tracer.tool_call(
                                 name, args, self.log.step_count)
