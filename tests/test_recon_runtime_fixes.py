@@ -1,13 +1,13 @@
-"""Regression tests for the v2.0.4 live-sandbox fixes.
+"""Regression tests for recon runtime behaviors.
 
-Three failures observed running v2.0.3 in a fresh sandbox:
-  1. recon_engine.sh touched $RECON_DIR/.run_incomplete before the recon
-     directory existed on a brand-new target — `touch: cannot touch
-     '...recon/target.local/.run_incomplete': No such file or directory`.
-  2. ffuf ran without -ac, so SPA soft-200 catch-alls (constant body for
-     every nonexistent route) flooded Phase 6 with false positives.
-  3. `rhodawk mcp doctor` reported a CWD-relative hunt-memory path that no
-     runtime ever used, instead of the unified adapters._memory_root().
+Pinned behaviors:
+  1. recon_engine.sh must not touch $RECON_DIR/.run_incomplete before the
+     recon directory exists on a brand-new target (no `touch: cannot touch
+     '...recon/target.local/.run_incomplete': No such file or directory`).
+  2. ffuf must run with -ac, so SPA soft-200 catch-alls (constant body for
+     every nonexistent route) cannot flood Phase 6 with false positives.
+  3. `rhodawk mcp doctor` must report the unified adapters._memory_root()
+     path, never a CWD-relative hunt-memory path that no runtime uses.
 """
 
 import os
@@ -21,7 +21,7 @@ ENGINE = REPO / "rhodawk" / "tools" / "recon_engine.sh"
 MCP_DIR = REPO / "rhodawk" / "mcp" / "rhodawk-mcp"
 
 
-# ── Fix 1: .run_incomplete directory race ─────────────────────────────────────
+# ── .run_incomplete directory race ────────────────────────────────────────────
 
 def test_run_incomplete_marker_created_after_recon_dir(tmp_path):
     """mkdir -p "$RECON_DIR" must run immediately before the marker touch,
@@ -55,7 +55,7 @@ def test_run_incomplete_marker_created_after_recon_dir(tmp_path):
     assert (recon_dir / ".run_incomplete").is_file()
 
 
-# ── Fix 2: ffuf SPA soft-200 auto-calibration ────────────────────────────────
+# ── ffuf SPA soft-200 auto-calibration ───────────────────────────────────────
 
 def _ffuf_invocation_block() -> str:
     lines = ENGINE.read_text().splitlines()
@@ -83,7 +83,7 @@ def test_ffuf_invocation_has_auto_calibration_and_existing_flags():
     assert "RHODAWK_AUTH_ARGS" in block
 
 
-# ── Fix 3: mcp doctor unified memory path ─────────────────────────────────────
+# ── mcp doctor unified memory path ────────────────────────────────────────────
 
 def _run_doctor(env_extra, cwd):
     env = {k: v for k, v in os.environ.items() if k != "RHODAWK_MEMORY_DIR"}

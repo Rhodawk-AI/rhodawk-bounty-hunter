@@ -1,4 +1,4 @@
-"""v2.3.3 QA — BUG-007 regressions: failed LLM calls must be recorded at
+"""QAregressions: failed LLM calls must be recorded at
 $0.0 (never accrue billable spend) and carry an error field; rhodawk-agent
 rows must carry the real session/run id instead of "unknown".
 

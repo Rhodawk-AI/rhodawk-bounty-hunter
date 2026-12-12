@@ -1,4 +1,4 @@
-"""End-to-end tests for recon_engine.sh RhodawkAI Edition gap-fill (Fixes 1+2).
+"""End-to-end tests for the recon_engine.sh RhodawkAI Edition gap-fill.
 
 Acceptance checks verified here at the engine level, with a stub reconFTW
 checkout (no network, no real scanners needed):
@@ -429,11 +429,11 @@ class TestScopedRedirectEnforcement:
         """Unit: SCOPE_ENFORCED=1 whenever scoping is active; absent for
         --no-scope-check. Matches hunt.py run_recon's rule.
 
-        v2.1.4 alignment (Bugs #1/#4): the --scope-domain leg now uses an
+        Alignment: the --scope-domain leg uses an
         IN-SCOPE target (explicit authority is validated pre-flight and an
         out-of-scope one exits 3), and the hunt leg runs with the explicit
         RHODAWK_SCOPE_UNSAFE=1 opt-out — with no authority at all, hunt
-        aborts BEFORE recon (the Bug #4 fix) instead of setting SCOPE_ENFORCED
+        aborts BEFORE recon instead of setting SCOPE_ENFORCED
         on a wasted phase."""
         sys.path.insert(0, str(REPO_ROOT / "rhodawk"))
         import engine
@@ -441,7 +441,7 @@ class TestScopedRedirectEnforcement:
 
         def fake_run_shell(cmd, cwd=None, timeout=3600, env=None,
                            full_env=False):
-            # full_env (fix 4): the env passed IS the child environment —
+            # full_env: the env passed IS the child environment —
             # cmd_recon/cmd_hunt now build a redacted full env.
             captured["env"] = dict(env or {})
             return True, ""
@@ -466,12 +466,12 @@ class TestScopedRedirectEnforcement:
         assert "SCOPE_ENFORCED" not in captured["env"]
         ns.no_scope_check = False
         ns.scope_domain = ["*.example.test"]
-        # v2.1.4 Bug #1: explicit scope authority is validated pre-flight —
+        # explicit scope authority is validated pre-flight —
         # drive the scope-domain leg with a target the patterns authorize.
         ns.target = "sub.example.test"
         engine.cmd_recon(ns)
         assert captured["env"].get("SCOPE_ENFORCED") == "1"
-        # v2.1.4 Bug #4: a hunt with NO scope authority aborts pre-flight
+        # a hunt with NO scope authority aborts pre-flight
         # (exit 3, recon never spawned). Use the explicit opt-out so this
         # leg still exercises the SCOPE_ENFORCED=1 child-env propagation.
         monkeypatch.setenv("RHODAWK_SCOPE_UNSAFE", "1")

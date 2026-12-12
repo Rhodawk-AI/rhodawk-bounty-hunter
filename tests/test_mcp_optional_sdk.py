@@ -1,16 +1,15 @@
-"""BUG-1 (v2.3.4 QA batch 1) regression tests — optional `mcp` SDK hygiene.
+"""regression tests — optional `mcp` SDK hygiene.
 
-QA symptom: `pip install -e ".[test]"` (WITHOUT the optional `[mcp]` extra)
-followed by a bare `pytest` aborted COLLECTION for the entire suite with
-`INTERNALERROR` (`SystemExit: 2`), because
-tests/test_agent_mcp_proxy_batch5_7.py eagerly executed
+Without the optional `[mcp]` extra, a bare `pytest` must still collect
+the entire suite: tests/test_agent_mcp_proxy_batch5_7.py eagerly executes
 rhodawk/mcp/rhodawk-mcp/server.py at module import time
 (`mcp_server = _load_mcp_server()`), and server.py raises `SystemExit(2)`
-when `mcp.server.mcpserver` is missing. A second sibling of the same
-pattern (tests/test_recon_and_mcp_hardening.py) did not crash collection
-but ERROR-ed 16 tests at fixture setup time without the SDK.
+when `mcp.server.mcpserver` is missing — without SDK-availability
+plumbing, collection aborts with `INTERNALERROR` and the sibling module
+tests/test_recon_and_mcp_hardening.py ERROR-ed 16 tests at fixture setup
+time without the SDK.
 
-Contract fixed here (nothing about SHA-256 manifests / fail-closed gates /
+Contract pinned here (nothing about SHA-256 manifests / fail-closed gates /
 enclave containment changes — only SDK-availability plumbing):
 
 1. Importing the batch5/7 test module with the SDK absent must not raise
@@ -19,7 +18,7 @@ enclave containment changes — only SDK-availability plumbing):
 2. The MCP-dependent test class carries a module-level
    `skipif(mcp_server is None)` mark so only MCP tests skip.
 3. requirements.txt mirrors pyproject [project].dependencies (mcp stays out
-   of core runtime deps — BUG-001), and requirements-dev.txt keeps `mcp` so
+   of core runtime deps), and requirements-dev.txt keeps `mcp` so
    CI still RUNS the MCP suites instead of silently skipping everything.
 """
 
@@ -45,7 +44,8 @@ def _block_mcp_sdk(monkeypatch):
 def _fresh_exec_b57(monkeypatch):
     """Execute tests/test_agent_mcp_proxy_batch5_7.py from scratch under a
     unique module name with the SDK blocked — this is exactly what pytest
-    collection does to every test module, and what used to SystemExit(2)."""
+    collection does to every test module, and which must never
+    SystemExit(2)."""
     # Hide any already-loaded rhodawk-mcp server copies so the loader takes
     # the exec path instead of the sys.modules fast path, then restore them.
     hidden = ("server", "rhodawk_mcp_server_b57", "rhodawk_mcp_server",
@@ -62,8 +62,8 @@ def _fresh_exec_b57(monkeypatch):
 
 class TestCollectionSurvivesMissingMcpSdk:
     def test_b57_module_imports_without_sdk_no_systemexit(self, monkeypatch):
-        """THE BUG-1 symptom: fresh import of the batch5/7 test module with
-        the SDK absent must not SystemExit(2) and must yield mcp_server=None."""
+        """Fresh import of the batch5/7 test module with the SDK absent
+        must not SystemExit(2) and must yield mcp_server=None."""
         mod = _fresh_exec_b57(monkeypatch)
         assert mod.mcp_server is None
         # the non-MCP (agent/proxy) tests must all still be present
@@ -87,7 +87,7 @@ class TestCollectionSurvivesMissingMcpSdk:
             "TestB701McpExcludePatterns must carry skipif(mcp_server is None)"
 
     def test_sibling_hardening_fixture_skips_without_sdk(self, monkeypatch):
-        """Sibling pattern (BUG-1 audit): tests/test_recon_and_mcp_hardening.py
+        """Sibling pattern: tests/test_recon_and_mcp_hardening.py
         must SKIP — not ERROR — when the SDK is absent."""
         hardening = REPO_ROOT / "tests" / "test_recon_and_mcp_hardening.py"
         for name in ("rhodawk_mcp_server_c3", "rhodawk_mcp_server", "server"):
@@ -118,13 +118,13 @@ class TestCollectionSurvivesMissingMcpSdk:
         assert "pip install 'mcp>=2.2.0'" in err
 
     def test_b2_plain_clone_probe_skips_without_sdk(self):
-        """PR #50 CI follow-up: the B-2 subprocess version probe in
+        """The B-2 subprocess version probe in
         tests/test_security_audit_hardening.py must guard itself with
         pytest.importorskip('mcp.server') — its child env is a deliberate
-        allowlist, so a PYTHONPATH-exposed SDK used to be invisible to the
-        subprocess and the test failed instead of skipping. The allowlist
-        must stay (no wholesale os.environ pass-through: secrets), with
-        PYTHONPATH as the one preserved path variable."""
+        allowlist, so a PYTHONPATH-exposed SDK would otherwise be invisible
+        to the subprocess and the test would fail instead of skipping. The
+        allowlist must stay (no wholesale os.environ pass-through: secrets),
+        with PYTHONPATH as the one preserved path variable."""
         src = (REPO_ROOT / "tests" / "test_security_audit_hardening.py") \
             .read_text(encoding="utf-8")
         start = src.find("def test_b2_server_version_resolves_in_plain_clone")
@@ -141,7 +141,7 @@ class TestDependencyDeclarationsConsistent:
     def test_requirements_txt_mirrors_pyproject_core_deps(self):
         """requirements.txt must mirror [project].dependencies exactly —
         the optional `mcp` extra must never leak back in as a hard runtime
-        dependency (BUG-001 regression)."""
+        dependency."""
         pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         match = re.search(r"^dependencies\s*=\s*\[(.*?)\]", pyproject,
                           re.S | re.M)
@@ -165,7 +165,7 @@ class TestDependencyDeclarationsConsistent:
         runtime = _req_lines(REPO_ROOT / "requirements.txt")
         dev = (REPO_ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
         assert not any(ln.startswith("mcp") for ln in runtime), \
-            "mcp is an OPTIONAL extra (BUG-001) — must not be a runtime dep"
+            "mcp is an OPTIONAL extra — must not be a runtime dep"
         assert re.search(r"^mcp>=", dev, re.M), \
             "requirements-dev.txt must keep mcp so CI RUNS the MCP suites"
 

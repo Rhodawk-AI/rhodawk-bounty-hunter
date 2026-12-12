@@ -1,6 +1,6 @@
-"""test_proxy_3plane.py — v2.2.0 3-Plane scope-proxy suite (offline-safe).
+"""3-Plane scope-proxy suite (offline-safe).
 
-Covers the three enforcement planes added in v2.2.0 with ZERO external
+Covers the three enforcement planes with ZERO external
 network traffic:
 
   Plane 1b — passive-intel read-only allowlist (Gate 3b) + explicit

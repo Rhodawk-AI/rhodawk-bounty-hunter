@@ -1,8 +1,8 @@
 """Regression gate: the retired root demo app is GONE — file, references, all.
 
-The intentionally-vulnerable practice app that used to live at the repo root
-(its app.py, README and __init__ under demo/) was removed and replaced by the
-pinned, loopback-only AgentScope lab target (lab/agentscope/, git-clone only).
+The intentionally-vulnerable practice app was removed from the repo root and
+replaced by the pinned, loopback-only AgentScope lab target (lab/agentscope/,
+git-clone only).
 Historical entries in CHANGELOG.md may keep mentioning it; every ACTIVE file
 must not — a leftover "just run the demo app" in a doc or script is a command
 that cannot work anymore, and a stale helper import would resurrect a deleted

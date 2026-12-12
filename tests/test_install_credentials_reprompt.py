@@ -1,17 +1,17 @@
-"""BUG-5 & BUG-6 (v2.3.4 QA batch 1) regression tests — install.sh UX.
+"""Re-prompt & launch-hint regressions — install.sh UX.
 
-BUG-5: running ./install.sh --agent standalone, then --agent claude
---project, then --agent mcp forced the user through the full 22-field
-credential wizard THREE times in a row even though ~/.rhodawk/.env was
-already populated. Fixed contract: with an existing non-empty vault the
+running ./install.sh --agent standalone, then --agent claude
+--project, then --agent mcp must not force the user through the full
+22-field credential wizard THREE times in a row when ~/.rhodawk/.env is
+already populated. Contract: with an existing non-empty vault the
 interactive installer asks ONCE — "Reconfigure credentials now? (y/N):"
 — defaults to No, preserves the vault and reminds the user that
 `rhodawk setup` reconfigures anytime. --yes / --non-interactive and
 non-TTY runs keep skipping the wizard entirely (guard untouched).
 
-BUG-6: the post-install hints printed `claude recon target.com` /
+the post-install hints must never print `claude recon target.com` /
 `claude hunt target.com`, which are not valid Claude Code CLI
-subcommands. Fixed contract: launch `claude` and run the /recon and
+subcommands. Contract: launch `claude` and run the /recon and
 /hunt SLASH commands inside the session, or use plain `rhodawk recon |
 hunt target.com` in the terminal.
 """
@@ -164,8 +164,8 @@ def _run_plain(args, env, timeout=240):
 @pytest.mark.skipif(not hasattr(pty, "openpty"), reason="pty unavailable")
 class TestBug5CredentialReprompt:
     def test_existing_vault_default_no_preserves_vault(self, tmp_path):
-        """THE BUG-5 symptom: a second --agent run against a populated vault
-        must ask once and default to No — vault untouched, wizard skipped."""
+        """A second --agent run against a populated vault must ask once and
+        default to No — vault untouched, wizard skipped."""
         env = _base_env(tmp_path)
         _vault_path(tmp_path).write_text(SENTINEL_VAULT, encoding="utf-8")
         rc, out = _run_tty(["--agent", "claude", "--no-burp"], env, feed=b"n\n")
@@ -217,8 +217,8 @@ class TestBug5CredentialReprompt:
 
 class TestBug6ValidClaudeCommands:
     def test_install_output_has_no_invalid_claude_subcommands(self, tmp_path):
-        """THE BUG-6 symptom: the claude-agent completion output must never
-        suggest `claude recon ...` / `claude hunt ...`."""
+        """The claude-agent completion output must never suggest
+        `claude recon ...` / `claude hunt ...`."""
         env = _base_env(tmp_path)
         proc = _run_plain(["--agent", "claude", "--no-burp", "--yes"], env)
         assert proc.returncode == 0, proc.stdout[-800:]

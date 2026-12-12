@@ -33,7 +33,7 @@ done
 
 [ -z "$URL" ] && [ -z "$LIST" ] && { err "url or -l <file> required"; exit 2; }
 
-# ── Fail-closed scope gate (R-16) ────────────────────────────────────────────
+# ── Fail-closed scope gate ────────────────────────────────────────────
 # Same manifest contract as recon_engine.sh / vuln_scanner.sh: $RHODAWK_SCOPE_MANIFEST
 # or a resolvable compiled_scope.json must pass SHA-256 verification (a missing
 # or tampered manifest is exit 3 + JSONL audit), and the target must be inside
@@ -66,7 +66,7 @@ if _have arjun; then
     arjun -i "$LIST" -t 10 -oJ "$OUT_DIR/arjun.json" 2>/dev/null || true
   fi
   if [ -s "$OUT_DIR/arjun.json" ]; then
-    # Audit R-15: path via sys.argv[1], never interpolated into the code string
+    # Path via sys.argv[1], never interpolated into the code string
     python3 -c "
 import json, sys
 d = json.load(open(sys.argv[1]))

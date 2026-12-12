@@ -1,20 +1,18 @@
-"""QA Batches 1-5 (Issue 2 + Issue 5 shell half) — interactive prompt audit
-and the Phase 6 ffuf deadline.
+"""Interactive prompt audit and the Phase 6 ffuf deadline.
 
-Issue 2: `./install.sh --agent claude >out.log 2>err.log` inside an SSH
-session (stdin on a PTY, stdout/stderr redirected) printed
-`Set up Burp MCP now? (y/N):` into err.log and hung until the harness
-timeout killed it (rc=124). The Burp prompt only checked stdin; PR #39 had
-fixed the same bug class for the credential wizard with `[ -t 0 ] && [ -t 1 ]`
-but missed install.sh:451. The uninstallers had the same class (one
-stdin-only guard, one with NO TTY guard at all).
+`./install.sh --agent claude >out.log 2>err.log` inside an SSH session
+(stdin on a PTY, stdout/stderr redirected) must NOT print
+`Set up Burp MCP now? (y/N):` into err.log and hang until the harness
+timeout kills it (rc=124): the Burp prompt must check stdout as well as
+stdin (`[ -t 0 ] && [ -t 1 ]`). The uninstallers pin the same guard class
+(no stdin-only or missing TTY guards).
 
 The pytest-side proof uses a REAL PTY for stdin (pty.openpty()) with
-redirected stdout/stderr — the exact QA topology.
+redirected stdout/stderr.
 
-Issue 5: ffuf had no per-run deadline (`-timeout 10` caps a single request),
-so Phase 6 could hammer the full wordlist against a dead host until the
-harness timeout. `-maxtime` now bounds every invocation.
+ffuf must bound every invocation with `-maxtime` (`-timeout 10` only caps
+a single request, so Phase 6 could otherwise hammer the full wordlist
+against a dead host until the harness timeout).
 """
 
 import os
@@ -50,7 +48,7 @@ def repo_copy(tmp_path_factory):
     return dst
 
 
-# ── Issue 2: no interactive prompt hang with redirected stdout + PTY stdin ───
+# ── no interactive prompt hang with redirected stdout + PTY stdin ────────────
 
 class TestInstallShNonTtyStdout:
     @staticmethod
@@ -58,7 +56,7 @@ class TestInstallShNonTtyStdout:
         """Run cmd with stdin on a REAL PTY (QA topology: interactive SSH
         session) while stdout AND stderr are redirected to files.
 
-        BUG-2 (v2.3.4 QA): `home` is mandatory and must live under the
+        `home` is mandatory and must live under the
         caller's pytest tmp_path — the helper previously hardcoded a fixed
         /tmp HOME with no cleanup, leaking a full install (~126MB) into
         /tmp on every suite run until small containers hit ENOSPC."""
@@ -150,7 +148,7 @@ class TestInstallShNonTtyStdout:
                 in script), "Burp prompt gate lost the stdout check"
 
 
-# ── Issue 5: Phase 6 ffuf has a bounded per-run deadline ─────────────────────
+# ── Phase 6 ffuf has a bounded per-run deadline ──────────────────────────────
 
 class TestFfufMaxtimeCap:
     def test_ffuf_invocation_carries_maxtime(self):

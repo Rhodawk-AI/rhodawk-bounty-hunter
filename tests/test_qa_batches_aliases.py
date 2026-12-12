@@ -1,4 +1,4 @@
-"""QA Batches 1-5 (Issue 1, S2 release blocker) — alias/dispatch drift.
+"""S2 release blocker) — alias/dispatch drift.
 
 Bug: argparse accepted all 14 registered short aliases, but the
 hand-maintained ``dispatch`` dict inside main() only carried three of them

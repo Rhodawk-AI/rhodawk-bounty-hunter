@@ -179,10 +179,10 @@ def _send(url: str, extra_headers: dict[str, str] | None, timeout: int) -> dict[
     headers = {"User-Agent": USER_AGENT}
     if extra_headers:
         headers.update(extra_headers)
-    # D3 (v2.2.1): a URL with raw CR/LF must go out over a raw socket —
-    # http.client raises InvalidURL on py3.12+ (and ValueError before),
-    # which used to crash scan() because InvalidURL inherits from
-    # HTTPException, not ValueError, so the except-clause below missed it.
+    # A URL with raw CR/LF must go out over a raw socket —
+    # http.client raises InvalidURL on py3.12+ (and ValueError before);
+    # InvalidURL inherits from
+    # HTTPException, not ValueError, so the except-clause below would miss it.
     if "\r" in url or "\n" in url:
         return _raw_request(url, extra_headers, timeout)
     req = urllib.request.Request(url, headers=headers, method="GET")

@@ -108,7 +108,7 @@ def test_guarded_expansion_still_passes_a_non_empty_prefix():
     assert proc.stdout.strip() == "marker"
 
 
-# ── Layer 1A (v2.0.5): both entrypoints, once each; UX ordering ───────────────
+# ── Layer 1A: both entrypoints, once each; UX ordering ───────────────
 
 def test_standalone_install_links_both_entrypoints_exactly_once(tmp_path):
     """The old script linked rhodawk twice (engine symlink + 'brand alias')
@@ -323,7 +323,7 @@ def test_install_sh_tightening_block_prunes_venv(tmp_path):
     assert (rh / "linked.log").is_symlink()
 
 
-# ── QA Stage 2-4 Fix 4: non-TTY stdout wizard skip, rtw_home sandbox leak,
+# ── non-TTY stdout wizard skip, rtw_home sandbox leak,
 #    config.json trailing newline ─────────────────────────────────────────────
 
 def _stage2_env(sandbox, rh, extra=None):
@@ -340,10 +340,10 @@ def _stage2_env(sandbox, rh, extra=None):
 
 
 def test_install_wizard_skipped_when_stdout_not_tty(tmp_path):
-    """Fix 4A: the credential bootstrap wizard must launch only when BOTH
+    """A: the credential bootstrap wizard must launch only when BOTH
     stdin AND stdout are TTYs. `./install.sh --agent standalone > log` with
-    a TTY stdin (stdout redirected) used to pass the stdin-only gate,
-    launch the wizard, and hang forever on 'H1_USERNAME [Enter=skip]:'."""
+    a TTY stdin (stdout redirected) must NOT pass the stdin-only gate and
+    hang forever on 'H1_USERNAME [Enter=skip]:'."""
     import pty
     sandbox = tmp_path / "sandbox"
     rh = tmp_path / "rh"
@@ -372,7 +372,7 @@ def test_install_wizard_skipped_when_stdout_not_tty(tmp_path):
 
 
 def test_rtw_home_respects_overridden_home(tmp_path):
-    """Fix 4B: an RTW_HOME inherited from the host environment (e.g.
+    """B: an RTW_HOME inherited from the host environment (e.g.
     /root/Tools/reconftw from an earlier root install) must not leak into an
     install whose HOME was overridden. Discovery falls back to
     $HOME/Tools/reconftw, and the persist step writes
@@ -411,7 +411,7 @@ def test_rtw_home_respects_overridden_home(tmp_path):
 
 
 def test_engine_save_config_trailing_newline_and_mode(tmp_path, monkeypatch):
-    """Fix 4: engine.save_config (the `rhodawk setup` writer) ends config.json
+    """engine.save_config (the `rhodawk setup` writer) ends config.json
     with a trailing newline and keeps mode 0600."""
     spec = importlib.util.spec_from_file_location(
         "engine_stage2", os.path.join(REPO, "rhodawk", "engine.py"))

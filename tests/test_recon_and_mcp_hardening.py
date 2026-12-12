@@ -395,7 +395,7 @@ def _load_mcp_server():
     try:
         spec.loader.exec_module(mod)
     except (ImportError, SystemExit) as exc:
-        # The `mcp` SDK is an OPTIONAL extra (BUG-001): server.py raises
+        # The `mcp` SDK is an OPTIONAL extra: server.py raises
         # SystemExit(2) when `mcp.server.mcpserver` is absent. Without this
         # guard the fixture ERROR-ed every test in this file on installs
         # without the extra; skip instead (same contract as
@@ -437,8 +437,8 @@ class TestMcpSelfAuthorizationEliminated:
                                              approve=True)["error"] == "SCOPE_REQUIRED"
 
     def test_scope_check_without_scope_denied(self, mcp_server):
-        """The worst offender: scope_check used to self-authorize the target
-        against [target] — every answer was trivially 'in scope'."""
+        """scope_check must never self-authorize the target against
+        [target] — that would make every answer trivially "in scope"."""
         out = mcp_server.rhodawk_scope_check(target="evilscope.example")
         assert out["status"] == "denied"
         assert out["error"] == "SCOPE_REQUIRED"

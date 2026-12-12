@@ -2,7 +2,7 @@
 # HackerOne 20-Day Hunt — Master Runner
 # Runs all automation tools in the right order.
 #
-# Release audit R-08: tokens are NO LONGER embedded in this file and are
+# Tokens are never embedded in this file and are
 # never passed on a command line (visible in `ps`), echoed to stdout, or
 # tee'd into logs. Provide them one of two ways:
 #

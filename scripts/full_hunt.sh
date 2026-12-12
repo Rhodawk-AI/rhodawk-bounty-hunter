@@ -23,8 +23,8 @@ set -e
 TARGET="${1}"
 TARGETURL="https://${TARGET}"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-# Audit R-01: session tree goes to the data home, never CWD-relative
-# ./recon (a hunt from the repo root used to pollute the source tree).
+# Session tree goes to the data home, never CWD-relative
+# ./recon (a repo-root hunt would pollute the source tree).
 OUT="${RHODAWK_HOME:-$HOME/.rhodawk}/recon/${TARGET}_${TIMESTAMP}"
 # Commit 3 path fix: the shared tooling (_auth_helper.sh, banner.sh,
 # scope_checker.py) lives under <repo>/rhodawk/tools/ — the legacy
@@ -39,8 +39,8 @@ QUICK=false
 RECON_ONLY=false
 SCAN_ONLY=false
 
-# Commit 3: mandatory scope pre-flight. The legacy pipeline used to launch
-# subfinder/crt.sh/amass against ANY target with zero scope validation —
+# Mandatory scope pre-flight: no run launches
+# subfinder/crt.sh/amass against ANY target without scope validation —
 # full_hunt.sh now refuses unscoped runs (exit 3) unless --no-scope-check is
 # explicitly passed for local demo testing.
 SCOPE_DOMAIN_ARGS=()

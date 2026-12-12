@@ -45,13 +45,12 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-# TLS verification (mirrors _spray_oauth.py — SECURITY-REVIEW-2026-08-22.md
-# finding #9): certifi when available, else the system CA store via
+# TLS verification (mirrors _spray_oauth.py): certifi when available, else
+# the system CA store via
 # ssl.create_default_context(), which is already a verifying context. Never
-# disable verification: this fallback used to disable verification outright
-# whenever certifi (not a declared dependency) was missing, silently
-# exposing every credential-bearing spray request to MITM on any stock
-# install.
+# disable verification: a non-verifying fallback would silently
+# expose every credential-bearing spray request to MITM on any stock
+# install (certifi is not a declared dependency).
 SSL_CTX = ssl.create_default_context()
 try:
     import certifi
@@ -75,20 +74,19 @@ def env_required(name: str) -> str:
 
 
 def scope_gate(url: str) -> None:
-    """Fail-closed scope gate (mission fix 3).
+    """Fail-closed scope gate.
 
     spray_orchestrator.sh gates before spawning, but this module is also
-    runnable directly — until now with NO scope check at all (byte-identical
-    to upstream, flagged in both the blueprint and the project README). A
+    runnable directly and must carry the same internal scope check as the
+    orchestrator: a
     credential spray is the most account-lockout-dangerous tool in the kit,
-    so the module now enforces the SAME manifest contract itself:
+    so the module enforces the SAME manifest contract itself:
 
       1. RHODAWK_SPRAY_SCOPE_MANIFEST / RHODAWK_SCOPE_MANIFEST (SHA-256
          verified via ScopeChecker.from_manifest) — target must be in scope;
          out-of-scope ⇒ exit 3, 0 requests.
       2. No manifest ⇒ refuse (exit 3) unless the operator set
-         RHODAWK_SPRAY_UNSAFE=1 explicitly. This is strictly STRONGER than
-         the previous behavior (no check whatsoever), never weaker.
+         RHODAWK_SPRAY_UNSAFE=1 explicitly.
     """
     manifest = (os.environ.get("RHODAWK_SPRAY_SCOPE_MANIFEST")
                 or os.environ.get("RHODAWK_SCOPE_MANIFEST") or "").strip()

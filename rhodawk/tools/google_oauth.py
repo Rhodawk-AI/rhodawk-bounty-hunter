@@ -42,10 +42,11 @@ except ImportError:  # flat / script execution — resolve package dir
         _compat_sys.path.insert(0, _compat_dir)
     from _compat import get_env, ensure_home_migrated
 
-# Official Google Antigravity OAuth 2.0 Installed-App public parameters.
-# B-10: spelled out as plain constants — the fragment assembly protected
-# nothing (the repo's only branding check scans for the retired product
-# NAME, never these values) and obscured the code. NOTE: in an OAuth
+# Official Google Antigravity OAuth 2.0 Installed-App public parameters,
+# spelled out as plain constants — fragment assembly obscured the code and
+# protected nothing (the repo's only branding check scans for the retired
+# product
+# NAME, never these values). NOTE: in an OAuth
 # installed-app flow both values are PUBLIC by specification (the client
 # "secret" cannot be kept confidential in a desktop/CLI app); users override
 # both via RHODAWK_GOOGLE_CLIENT_ID / RHODAWK_GOOGLE_CLIENT_SECRET.
@@ -170,14 +171,12 @@ def _generate_pkce_pair() -> tuple[str, str]:
 
 
 def _save_json_secure(path: Path, data: dict[str, Any]) -> None:
-    """Atomically persist OAuth data with a guaranteed 0600 mode (audit R-14).
+    """Atomically persist OAuth data with a guaranteed 0600 mode.
 
     Content is written to a freshly created 0600 temp file that is
-    os.replace()d over the target. The old implementation opened the target
-    with O_TRUNC (keeping whatever permissions a pre-existing file had until
-    an after-the-fact chmod whose failure was silently swallowed) — a loose
-    file stayed loose with fresh token material inside. Failure to enforce
-    the mode now aborts the write instead of being ignored."""
+    os.replace()d over the target, so a pre-existing loose-permission file
+    is tightened by construction. Failure to enforce
+    the mode aborts the write instead of being ignored."""
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(path.parent, 0o700)
@@ -373,9 +372,9 @@ def interactive_google_oauth_login(no_browser: bool = False, timeout: int = 300)
     Uses local loopback callback server by default, and seamlessly accepts redirected
     URL or authorization code if browser cannot connect to 127.0.0.1.
     """
-    # v2.1.4 Bug #7 (defense-in-depth; engine.cmd_login gates this first with
+    # (defense-in-depth; engine.cmd_login gates this first with
     # exit 2): an interactive consent flow can never complete on non-TTY
-    # stdin — it used to hang forever with no prompt. Raise immediately so
+    # stdin — it would hang forever with no prompt. Raise immediately so
     # any OTHER caller of this helper fails fast too.
     if not sys.stdin.isatty():
         raise RuntimeError(

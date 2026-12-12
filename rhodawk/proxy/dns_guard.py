@@ -1,4 +1,4 @@
-"""dns_guard.py — pre-flight DNS, CNAME & IP-pinning guard (Component 2).
+"""dns_guard.py — pre-flight DNS, CNAME & IP-pinning guard.
 
 A production-grade, DNS-rebinding-resistant resolver gate. Every hostname
 the proxy is about to touch is verified BEFORE any upstream socket is
@@ -131,9 +131,9 @@ def classify_ip_safety(ip_str: str, excluded_cidrs=(),
         """The address whose properties actually decide. Python 3.10–3.12.3
         classifies IPv4-mapped IPv6 addresses with IPv6 semantics
         (``::ffff:127.0.0.1``.is_loopback is False there) while 3.12.4+
-        disagree again — so loopback/doc-range relaxation was
-        interpreter-dependent (P1-4, v2.2.2: allow_loopback=True must admit
-        ``::ffff:127.0.0.1`` on EVERY supported Python). A mapped address
+        disagrees — so loopback/doc-range relaxation is
+        interpreter-dependent, and allow_loopback=True must admit
+        ``::ffff:127.0.0.1`` on EVERY supported Python. A mapped address
         carries exactly the semantics of its unwrapped IPv4 form: judge it
         by that form, deterministically."""
         if isinstance(cand, ipaddress.IPv6Address):
@@ -277,7 +277,7 @@ class DnsGuard:
     # ── main gate ────────────────────────────────────────────────────────
 
     def answer_name_blocked(self, name: str) -> str | None:
-        """Plane 2 (v2.2.0) answer-scrubbing helper: a deterministic block
+        """Plane 2 answer-scrubbing helper: a deterministic block
         reason when a name appearing in an upstream DNS answer (CNAME
         target, or the authority behind A/AAAA records) must NOT be handed
         to the runner — metadata hostname, manifest exclusion, or

@@ -1,4 +1,4 @@
-"""enclave.py — end-user air-gapped enclave orchestrator (Component 6.2).
+"""enclave.py — end-user air-gapped enclave orchestrator.
 
 A clean Python controller so users NEVER hand-run ``docker compose``:
 
@@ -57,15 +57,15 @@ __all__ = ["EnclaveOrchestrator", "EnclaveSession", "EnclaveError",
 
 MANIFEST_EXIT_CODE = 3          # fail-closed exit for scope authority issues
 
-# v2.3.2: handle validation — session dirs live ONLY under <home>/proxy/<h>/.
+# handle validation — session dirs live ONLY under <home>/proxy/<h>/.
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,118}$")
 
-# v2.3.3 (live-VPS Issue 1): the compose child env is an ALLOWLIST, never
+# The compose child env is an ALLOWLIST, never
 # ``os.environ.copy()``. The orchestrator only ever needs docker/compose
 # plumbing + POSIX basics; every LLM / bug-bounty-platform / cloud / VCS
 # secret in the host environment (NVIDIA_*, NIM_KEY_*, OPENAI_*, ANTHROPIC_*,
 # GROQ_*, H1_*, HACKERONE_*, BUGCROWD_*, GH_TOKEN, GITHUB_TOKEN, AWS_*, ...)
-# used to ride along inside EnclaveSession.env and leak verbatim through
+# must never ride along inside EnclaveSession.env and leak verbatim through
 # repr() into the agent's stdout. Belt-and-braces: the allowlist result is
 # additionally passed through credentials.redact_env_for_scanners() so even
 # a secret-shaped allowlist entry (RHODAWK_H1_TOKEN-style overrides, docker
@@ -96,13 +96,12 @@ def _clean_compose_env() -> dict:
 def _coerce_handle(value) -> str:
     """Accept either an :class:`EnclaveSession` or a plain handle string.
 
-    v2.3.3 (live-VPS Issue 2): ``agent.py`` used to pass the whole
-    EnclaveSession OBJECT where a ``handle: str`` was expected; str() of the
-    dataclass produced a multi-kilobyte repr that downstream code then used
+    An EnclaveSession must never be coerced into a filename: str() of the
+    dataclass is a multi-kilobyte repr, which downstream code would then use
     as a filesystem path (``OSError: [Errno 36] File name too long``) and a
     compose scope value (silent teardown skip → orphaned containers).
     Every orchestrator method accepting a handle funnels through here so an
-    EnclaveSession can never be coerced into a filename again."""
+    EnclaveSession can never be coerced into a filename."""
     if hasattr(value, "handle"):
         return str(value.handle or "")
     return str(value or "").strip()
@@ -112,9 +111,9 @@ def _install_graceful_signal_handlers() -> dict:
     """SIGTERM/SIGINT → KeyboardInterrupt so the ``run_reconftw`` /
     ``run_sandboxed`` ``finally: down()`` teardown ALWAYS runs.
 
-    v2.3.2 orphaned-containers fix (live VPS): Python's DEFAULT SIGTERM
+    Python's DEFAULT SIGTERM
     disposition terminates the interpreter WITHOUT unwinding — no ``finally``
-    block executes, so the 3 containers kept running after the harness
+    block executes, so the 3 containers would keep running after the harness
     killed the CLI (RC=124). Installing raising handlers makes a kill
     unwind into the teardown path; the previous handlers are returned for
     restoration. No-op ({} ) when not on the main thread."""
@@ -138,7 +137,7 @@ def _restore_signal_handlers(prev: dict) -> None:
         except (ValueError, OSError):
             pass
 
-# v2.1.2 CLI UX: the canonical single-line hint shown whenever
+# CLI UX: the canonical single-line hint shown whenever
 # docker/enclave/docker-compose.yml cannot be located (the exact condition
 # of a pipx / uv tool / pip wheel install without a source checkout).
 # engine.py prints it verbatim on STDERR as `[-] ENCLAVE ERROR: ...` and
@@ -156,10 +155,10 @@ ENCLAVE_FILES_MISSING_HINT = (
 ROOT_HOST_PEP_USER = "10001:10001"
 ROOT_HOST_HUNTER_USER = "10002:10002"
 
-# v2.3.4 QA (Batch 1-8, Issue 1 — curl rc=77 / CURLE_SSL_CACERT_BADFILE):
+# Runner-side CA guard (curl rc=77 / CURLE_SSL_CACERT_BADFILE):
 # the runner mounts the PUBLIC CA export read-only at /etc/rhodawk/ca and
 # curl/requests/python resolve it via CURL_CA_BUNDLE / SSL_CERT_FILE /
-# REQUESTS_CA_BUNDLE. When the PEP-side export loop never produced a valid
+# REQUESTS_CA_BUNDLE. When the PEP-side export loop has not produced a valid
 # PEM (failed cp, half-written cert, stale ca-pub dir), every HTTPS exec
 # inside the runner fails with rc=77 and http_code 000. Fail CLOSED instead:
 # this stdlib-only `sh` expression runs via `docker compose exec` BEFORE any
@@ -173,7 +172,7 @@ RUNNER_CA_GUARD = ("test -s /etc/rhodawk/ca/mitmproxy-ca-cert.pem && "
 # auto-IPAM address pool (172.17.0.0/16 .. 172.31.0.0/16), so the enclave
 # network can never collide with pre-existing Docker networks on busy hosts
 # ("invalid pool request: Pool overlaps with other one on this address
-# space" — the live-Docker Fix 3 default). Still 100% configurable via
+# space"). Still 100% configurable via
 # RHODAWK_PROXY_SUBNET / RHODAWK_PROXY_IP / --subnet.
 DEFAULT_PENTEST_SUBNET = "10.208.0.0/24"
 DEFAULT_PROXY_IP = "10.208.0.2"
@@ -271,7 +270,7 @@ def resolve_manifest_arg(value: str, home: Path | None = None) -> Path:
         _load_manifest_strict(candidate)
         return candidate
 
-    # v2.1.4 Bug #12: an explicit filesystem path that does not exist is a
+    # an explicit filesystem path that does not exist is a
     # DIFFERENT failure from "no manifest matches this handle/target" — name
     # it exactly that way while still failing closed (exit 3 via
     # EnclaveError), instead of the generic no-manifest-matches message.
@@ -281,7 +280,7 @@ def resolve_manifest_arg(value: str, home: Path | None = None) -> Path:
 
     # Program-handle match over the data home (mirrors the resolver's
     # fail-closed dedup: hash-dedup, primary copy preferred, ambiguity error).
-    # v2.1.2: `rhodawk scope-compile <handle>` writes BOTH the primary
+    # `rhodawk scope-compile <handle>` writes BOTH the primary
     # recon/<handle>/scope/compiled_scope.json AND the mirror
     # scope/<handle>_compiled_scope.json with an identical manifest_sha256 —
     # that pair is ONE authority, not an ambiguity. Every candidate is still
@@ -416,7 +415,7 @@ class EnclaveSession:
     dns_port: int = 53
     socks_port: int = 1080
     profile: str = ""
-    # v2.3.3 (live-VPS Issue 1): repr=False — this dict holds the compose
+    # repr=False — this dict holds the compose
     # child environment; even though _clean_compose_env() strips secrets, a
     # dataclass repr must structurally NEVER be able to dump environment
     # variables (an exception log or debugger that interpolates the session
@@ -456,7 +455,7 @@ class EnclaveOrchestrator:
     def session_dir(self, handle: str) -> Path:
         """The per-handle state dir under ``<home>/proxy/<handle>/``.
 
-        v2.3.2 fail-closed hardening: handles are validated against
+        fail-closed hardening: handles are validated against
         ``_HANDLE_RE`` — empty handles degrade to ``default`` (unchanged),
         but absolute paths, ``/`` / ``\\`` separators and ``..`` traversal
         segments raise :class:`EnclaveError` instead of silently producing
@@ -474,7 +473,7 @@ class EnclaveOrchestrator:
         return self._home / "proxy" / h
 
     def normalize_scope_value(self, value) -> "str | None":
-        """``<handle|manifest path>`` → program handle (v2.3.2, fix 7).
+        """``<handle|manifest path>`` → program handle.
 
         ONE shared resolution for ``proxy up`` / ``status`` / ``exec`` /
         ``down``: `up` always resolved ``--scope`` via
@@ -635,7 +634,7 @@ class EnclaveOrchestrator:
                         except OSError:
                             pass
         else:
-            # v2.3.4 QA (Issue 1): ca-pub is a bind-mount SOURCE too — a
+            # QA: ca-pub is a bind-mount SOURCE too — a
             # stale root-owned ca-pub/ silently broke the PEP's public-CA
             # export (entrypoint cp failed → curl rc=77 in the runner), so
             # it joins the non-root writability check.
@@ -680,19 +679,18 @@ class EnclaveOrchestrator:
                  stdin: int | None = subprocess.DEVNULL) -> subprocess.CompletedProcess:
         cmd = ["docker", "compose", "--project-name", session.project,
                "-f", str(session.compose_file), *args]
-        # v2.3.3 follow-up 2 (dnsx open-stdin hang): stdin defaults to
+        # dnsx open-stdin hang: stdin defaults to
         # DEVNULL. `docker compose exec -T` forwards OUR stdin into the
         # container, and Go tools (dnsx, subfinder, httpx…) read a non-TTY
         # stdin even when `-l <file>`/`-d <domain>` is supplied — an open
-        # pipe made `dnsx -l .tmp/subs_no_resolved.txt` wait forever with
-        # ZERO queries sent (live A/B: open_stdin_rc=124 vs
-        # devnull_stdin_rc=0). No compose invocation in this class is
+        # pipe makes `dnsx -l .tmp/subs_no_resolved.txt` wait forever with
+        # ZERO queries sent. No compose invocation in this class is
         # interactive; pass stdin=None explicitly if one ever needs to be.
         return subprocess.run(cmd, env=session.env, capture_output=capture,
                               text=True, timeout=timeout, stdin=stdin)
 
     def _compose_env(self, session: EnclaveSession) -> dict:
-        # v2.3.3 (Issue 1): allowlist-based clean env — NEVER os.environ.copy()
+        # allowlist-based clean env — NEVER os.environ.copy
         # (host LLM/platform/cloud secrets must not enter the session object).
         env = _clean_compose_env()
         fallback_proxy, fallback_runner = self._uid_spec()
@@ -716,7 +714,7 @@ class EnclaveOrchestrator:
             "RHODAWK_PROXY_SUBNET": session.subnet,
             "RHODAWK_PROXY_IP": session.proxy_ip,
             "RHODAWK_PROXY_PORT": str(session.proxy_port),
-            # 3-Plane supervisor knobs (v2.2.0): compose interpolates the
+            # 3-Plane supervisor knobs: compose interpolates the
             # DNS/SOCKS5 plane ports + reconftw profile image knobs.
             "RHODAWK_PROXY_DNS_PORT": str(session.dns_port),
             "RHODAWK_PROXY_SOCKS_PORT": str(session.socks_port),
@@ -797,7 +795,7 @@ class EnclaveOrchestrator:
         socks_port = int(socks_port
                          or os.environ.get("RHODAWK_PROXY_SOCKS_PORT") or 1080)
         # Subnet: --subnet > $RHODAWK_PROXY_SUBNET > 10.208.0.0/24 default
-        # (outside Docker's auto-IPAM pool — Fix 3). Proxy IP: an explicit
+        # (outside Docker's auto-IPAM pool). Proxy IP: an explicit
         # --proxy-ip / $RHODAWK_PROXY_IP always wins; otherwise it is DERIVED
         # from the effective subnet (2nd usable host address), so a custom
         # --subnet can never mismatch the PEP's static IP.
@@ -840,7 +838,7 @@ class EnclaveOrchestrator:
         try:
             self._wait_healthy(session, quiet=quiet)
         except EnclaveError:
-            # v2.3.2: never leave a half-healthy enclave behind — if the PEP
+            # never leave a half-healthy enclave behind — if the PEP
             # never became healthy, tear the (running) containers down
             # before propagating the error; the caller still sees it.
             try:
@@ -912,15 +910,15 @@ class EnclaveOrchestrator:
         ``service`` selects the runner (rhodawk-runner or
         rhodawk-enclave-reconftw).
 
-        v2.3.2 (fix 7): ``handle`` may be a manifest path (resolved via
+        ``handle`` may be a manifest path (resolved via
         :meth:`normalize_scope_value`, same contract as `up`); the docker
         client runs in its own process group; on KeyboardInterrupt the
         LOCAL client is killed AND the runner service is stopped, so the
         exec'd process inside the container dies with it (killing only the
-        client used to leave the recon run executing in the container)."""
+        client would leave the recon run executing in the container)."""
         if not command:
             raise EnclaveError("exec_in_runner: empty command")
-        # v2.3.3 (Issue 2): accept EnclaveSession | str — an EnclaveSession
+        # accept EnclaveSession | str — an EnclaveSession
         # must never reach str() coercion as a compose scope value/path.
         resolved_value = self.normalize_scope_value(_coerce_handle(handle))
         session = self._session_from_state(resolved_value or "",
@@ -938,7 +936,7 @@ class EnclaveOrchestrator:
             for key, value in extra_env.items():
                 if value is not None:
                     cmd += ["-e", f"{key}={value}"]
-        # v2.3.4 QA (Issue 1, rc=77 fail-closed guard): verify the PUBLIC CA
+        # rc=77 fail-closed guard: verify the PUBLIC CA
         # cert actually reached the runner (non-empty + PEM) BEFORE running
         # the user command — same `docker compose exec -T <service>` plumbing
         # (and stdin=DEVNULL) as the exec itself. A failed guard raises
@@ -968,7 +966,7 @@ class EnclaveOrchestrator:
         cmd += ["-T", service, *command]
         proc = None
         try:
-            # v2.3.3 follow-up 2 (dnsx open-stdin hang): exec -T WITHOUT a
+            # dnsx open-stdin hang: exec -T WITHOUT a
             # stdin redirect forwards our open pipe into the container —
             # the entrypoint shim inherits it, reconftw.sh inherits it, and
             # dnsx (`sub_active`) blocks reading it forever with 0 DNS
@@ -1023,7 +1021,7 @@ class EnclaveOrchestrator:
                 entry["project"] = state["project"]
                 entry["proxy_url"] = \
                     f"http://{state['proxy_ip']}:{state['proxy_port']}"
-                # 3-plane status (v2.2.0): HTTP :8080, DNS :53, SOCKS5 :1080.
+                # 3-plane status: HTTP:8080, DNS:53, SOCKS5:1080.
                 entry["planes"] = {
                     "http": f"{state['proxy_ip']}:{state['proxy_port']}",
                     "dns": (f"{state['proxy_ip']}:"
@@ -1060,14 +1058,14 @@ class EnclaveOrchestrator:
         """Tear the enclave down (containers + network; host dirs retained
         as the tamper-evident audit receipt).
 
-        v2.3.2 (fix 7): an EXPLICIT ``--scope`` (handle or manifest path —
+        An EXPLICIT ``--scope`` (handle or manifest path —
         resolved via :meth:`normalize_scope_value`) that owns no
-        ``enclave_state.json`` now FAILS with a non-zero error listing the
-        known handles, instead of silently printing ``[+] enclave down``
-        with rc=0 while the containers kept running. ``down(None)`` (the
-        all-known form) still tears down every recorded enclave and stays
-        rc=0 when there is simply nothing to tear down. v2.3.3 (Issue 2):
-        ``handle`` may also be the EnclaveSession object itself (coerced
+        ``enclave_state.json`` FAILS with a non-zero error listing the
+        known handles — it must never silently print ``[+] enclave down``
+        while the containers keep running. ``down(None)`` (the
+        all-known form) tears down every recorded enclave and stays
+        rc=0 when there is simply nothing to tear down. ``handle`` may
+        also be the EnclaveSession object itself (coerced
         via :func:`_coerce_handle`) — the agent lifecycle teardown passes
         the session it got from ``up()`` and must never silently skip."""
         resolved = self.normalize_scope_value(_coerce_handle(handle))
@@ -1106,7 +1104,7 @@ class EnclaveOrchestrator:
             )
             session.env = self._compose_env(session)
             down_args = ["down", "--remove-orphans"]
-            # Live-Docker Fix 3 (v2.2.0): compose profiles are NOT persisted
+            # compose profiles are NOT persisted
             # state — `docker compose up --profile reconftw` starts services
             # that a default-profile `down` would leave RUNNING, orphaned on
             # the deleted pentest_net. Mirror the up-time profile on teardown.
@@ -1132,11 +1130,6 @@ class EnclaveOrchestrator:
     # path> in the container. The bundle is compiled there, the container
     # writes outputs next to it, and sync_runner_outputs() maps everything
     # back into the canonical $RHODAWK_HOME/recon tree.
-    # (Live-Docker Fix 1, v2.2.0: runner_home() previously returned
-    # <session>/runner-home/.rhodawk — one level DEEPER than the mount
-    # root — so the exec argv pointed -f/-i/-x/-o at paths that did not
-    # exist inside the container and sync_runner_outputs() read a
-    # directory the containers never wrote.)
     RECONFTW_CONTAINER_HOME = "/tmp/rhodawk-reconftw-home/.rhodawk"
     RECONFTW_SHIM = "/usr/local/bin/rhodawk-reconftw-entrypoint.sh"
 
@@ -1179,22 +1172,22 @@ class EnclaveOrchestrator:
                 from target_normalize import normalize_target
         # Resolve + verify the manifest FIRST (exit 3 before any Docker).
         manifest = resolve_manifest_arg(str(manifest_path), self._home)
-        # v2.3.2 (fix 8): normalize scheme://user@host:port/path inputs ONCE
-        # here — reconftw.sh -d only accepts a bare host, the old code built
-        # the bundle dir from the RAW target ("http://127.0.0.1:18080".replace
-        # → "http://127_0_0_1:18080", a path docker bind-mounts reject) and
-        # the compiler wrapped the scheme into "https://http://127.0.0.1:18080/"
-        # (guaranteed fail-closed garbage). A trailing :port is dropped for
-        # the run (compile_bundle still evaluates scope with the port when
-        # given one, and native runs key dirs by recon_dirname).
+        # normalize scheme://user@host:port/path inputs ONCE
+        # here — reconftw.sh -d only accepts a bare host, and a bundle dir
+        # built from the RAW target ("http://127.0.0.1:18080" →
+        # "http://127_0_0_1:18080") is a path docker bind-mounts rejects. A
+        # trailing :port is dropped for the run (compile_bundle still
+        # evaluates scope with the port when given one, and native runs key
+        # dirs by recon_dirname).
         _norm_host, _norm_port = normalize_target(str(target or ""))
         run_target = _norm_host or str(target or "").strip().rstrip(".")
         session = None
         bundle = None
         rc = 1
-        # v2.3.2 (fix 6): SIGTERM/SIGINT now raise KeyboardInterrupt so the
-        # `finally` below ALWAYS tears the enclave down — a harness kill at
-        # any point used to orphan all 3 containers (no finally on SIGTERM).
+        # SIGTERM/SIGINT raise KeyboardInterrupt so the
+        # `finally` below ALWAYS tears the enclave down — without them a
+        # harness kill at any point would orphan all 3 containers (no
+        # finally on SIGTERM).
         _prev_handlers = _install_graceful_signal_handlers()
         try:
             session = self.up(manifest, policy_path=policy_path,
@@ -1247,13 +1240,13 @@ class EnclaveOrchestrator:
                       ")")
             # Host-side bundle path -> in-container path under the runner
             # data mount (mount root == container $RHODAWK_HOME).
-            # v2.3.2 fix (live-VPS): the canonical bundle argv, at the
+            # The canonical bundle argv, at the
             # IN-CONTAINER paths — and -i/-x only when the pattern lists are
             # non-empty (0-byte files fail upstream's `file` MIME check
             # before Phase 0: "[FAIL] Out of Scope file is not a text
             # file", rc=3). Scope stays enforced by the 3-plane PEP +
             # recon_fusion regardless of the argv.
-            # v2.3.3 (Issue 4): NO `-o` on the argv — upstream modes.sh
+            # NO `-o` on the argv — upstream modes.sh
             # output() deletes the /reconftw/Recon/<domain> workspace before
             # its post-run writers run (hotlist/.log/report + the RESULTS
             # summary → EMPTY_SURFACE). The workspace stays intact; the shim
@@ -1263,7 +1256,7 @@ class EnclaveOrchestrator:
                 base_dir=container_run_dir)]
             print(f"[sandbox] running FULL reconFTW inside the enclave "
                   f"(profile=reconftw, mode -{bundle.mode}) ...")
-            # Live-Docker Fix 2 (v2.2.0): deliver the LOCKED proxychains
+            # deliver the LOCKED proxychains
             # conf into the container at its IN-CONTAINER path — the
             # compiled bundle.env points at host-side paths that do not
             # exist there. The shim exports it as PROXYCHAINS_CONF_FILE
@@ -1317,7 +1310,7 @@ class EnclaveOrchestrator:
                           build=build, subnet=subnet, proxy_ip=proxy_ip,
                           port=port, quiet=True)
         rc = 1
-        # v2.3.2 (fix 6): same SIGTERM/SIGINT → KeyboardInterrupt contract as
+        # same SIGTERM/SIGINT → KeyboardInterrupt contract as
         # run_reconftw — the finally: down() must run on any kill.
         _prev_handlers = _install_graceful_signal_handlers()
         try:

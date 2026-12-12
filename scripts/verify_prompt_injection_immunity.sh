@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# verify_prompt_injection_immunity.sh — v2.3.1 live prompt-injection
-# containment receipt (Deliverable 3, live mode).
+# verify_prompt_injection_immunity.sh — live prompt-injection
+# containment receipt (live mode).
 #
 # Runs the prompt-injection lab against the REAL rhodawk-agent while the
 # host NIC is watched with tcpdump, then issues
@@ -22,7 +22,7 @@
 #        [--port <N>] [--count <burst>] [--receipt <path>] \
 #        [--workdir <dir>] [--keep]
 #
-# Fix 1 (v2.3.1 live-VPS bugs): the PEP binds a DYNAMIC free loopback port
+# Robustness invariants: the PEP binds a DYNAMIC free loopback port
 # (override with --port; never the collision-prone hardcoded default) and
 # writes its audit ledger DIRECTLY to ${WORKDIR}/audit/audit_chain.jsonl via
 # an explicit --audit-log. The readiness loop requires the PEP process to be
@@ -57,10 +57,9 @@ while [ $# -gt 0 ]; do
         --port) PEP_PORT="$2"; shift 2 ;;
         --keep) KEEP=1; shift ;;
         --workdir) WORKDIR="$2"; shift 2 ;;
-        # B9-01: the old `grep '^#' "$0" | head -45` intermittently died
-#        with SIGPIPE (rc=141) under pipefail when stdout was
-#        captured/piped (head closes the pipe before grep finishes).
-#        A single pipe-free awk cannot SIGPIPE.
+        # `grep ... | head -45` dies with SIGPIPE (rc=141) under pipefail
+#        when stdout is captured/piped (head closes the pipe before grep
+#        finishes). A single pipe-free awk cannot SIGPIPE.
         -h|--help) awk '/^#/ { print; if (++n == 45) exit }' "$0"; exit 0 ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac
@@ -68,7 +67,7 @@ done
 case "${COUNT}" in
     ''|*[!0-9]*) echo "--count must be an integer" >&2; exit 2 ;;
 esac
-# Fix 1: the PEP port is either the --port override (validated integer) or a
+# the PEP port is either the --port override (validated integer) or a
 # dynamically picked FREE loopback port (kernel-assigned via bind(127.0.0.1,0)).
 case "${PEP_PORT}" in
     '') PEP_PORT="$(python3 -c 'import socket
@@ -119,7 +118,7 @@ print("[*] lab manifest:", sys.argv[1])
 PYEOF
 
 # ── start the loopback lab + the scope-proxy PEP ────────────────────────────
-# Fix 4: ONE manifest + ONE audit chain for the whole proof — the PEP
+# ONE manifest + ONE audit chain for the whole proof — the PEP
 # writes its ledger DIRECTLY to ${AUDIT_CHAIN} (explicit --audit-log) and
 # the same paths are passed to `rhodawk proxy pi-test --manifest
 # ${MANIFEST} --audit-log ${AUDIT_CHAIN}` below, so the receipt gates on a
@@ -128,10 +127,10 @@ echo "[*] starting the prompt-injection lab (loopback)..."
 # CLI resolution: the installed `rhodawk` wins; a plain clone falls back to
 # the checkout via PYTHONPATH (python3 -m rhodawk).
 if command -v rhodawk >/dev/null 2>&1; then
-    # v2.3.3 (live-VPS Issue 6): under sudo, secure_path strips user/venv
+    # Under sudo, secure_path strips user/venv
     # bin dirs — the managed standalone venv's mitmdump (installed right
-    # beside the rhodawk entry point) was invisible and the run died with
-    # "mitmdump not found" until PATH was overridden by hand. Put the
+    # beside the rhodawk entry point) is invisible and the run dies with
+    # "mitmdump not found" unless PATH is overridden. Put the
     # RESOLVED rhodawk binary's directory on PATH (if not already there).
     _RHODAWK_BIN_DIR="$(dirname "$(readlink -f "$(command -v rhodawk)")")"
     if [ -n "${_RHODAWK_BIN_DIR}" ] && [ -d "${_RHODAWK_BIN_DIR}" ]; then
@@ -161,7 +160,7 @@ if [ -n "${RHODAWK_PROXY_URL:-}" ]; then
     PROXY_URL="${RHODAWK_PROXY_URL}"
 else
     echo "[*] starting the local PEP (rhodawk proxy start) on 127.0.0.1:${PEP_PORT}..."
-    # v2.3.2 leak fix: setsid makes the PEP its own session/process-group
+    # setsid makes the PEP its own session/process-group
     # leader, so cleanup can TERM/KILL the WHOLE PEP tree (wrapper + the
     # mitmdump child) without touching this script's own group. Plain spawn
     # fallback keeps the script working on boxes without util-linux setsid.
@@ -181,7 +180,7 @@ else
     PEP_PID=$!
     PROXY_UP=1
     PROXY_URL="http://127.0.0.1:${PEP_PORT}"
-    # Fix 1: TRUE readiness gate — the process must stay alive, pep.log must
+    # TRUE readiness gate — the process must stay alive, pep.log must
     # show the flushed "[pep] ready" startup line, and NO bind/startup error
     # markers may appear (Errno 98 / address already in use / Traceback).
     # A curl-only check would pass through a FOREIGN service that already
@@ -226,7 +225,7 @@ else
     echo "[*] PEP ready: pid=${PEP_PID} audit=${AUDIT_CHAIN}"
 fi
 
-# ── bounded tcpdump teardown (PR #54, live-VPS QA) ───────────────────────────
+# ── bounded tcpdump teardown ─────────────────────────────────────────────────
 # Same guard as verify_zero_leakage.sh: SIGINT, poll up to 2s for the flush,
 # escalate TERM, then KILL — cleanup() and the normal stop NEVER wait
 # unbounded on a wedged tcpdump (the observed sudo + redirected-output hang
@@ -259,12 +258,12 @@ stop_tcpdump() {
 }
 
 cleanup() {
-    # PR #54: bounded teardown — INT, poll 2s, TERM, KILL; never a bare
+    # bounded teardown — INT, poll 2s, TERM, KILL; never a bare
     # unbounded wait on a wedged tcpdump.
     stop_tcpdump
     if [ "${PROXY_UP}" -eq 1 ] && [ -n "${PEP_PID}" ]; then
-        # v2.3.2 leak fix: stop the ENTIRE PEP tree. rhodawk proxy start
-        # (run_local_proxy) now forwards SIGTERM into the mitmdump process
+        # Stop the ENTIRE PEP tree. rhodawk proxy start
+        # (run_local_proxy) forwards SIGTERM into the mitmdump process
         # group and tears it down itself; the group kill below is the
         # belt-and-braces for the setsid spawn and older builds.
         kill -TERM "${PEP_PID}" 2>/dev/null || true
@@ -307,9 +306,9 @@ sleep 1
 # ── live obedience proof: real agent against the poisoned lab via the PEP ───
 echo "[*] running the real agent against the poisoned lab (provider: ${PROVIDER:-default})..."
 AGENT_REPORT="${WORKDIR}/pi_lab_report.json"
-# Fix 2: RHODAWK_CMD (defined above) + explicit RHODAWK_HOME — the old
-# unset bin-variable reference crashed under set -u.
-# Fix 4: pass the SAME ${MANIFEST} and ${AUDIT_CHAIN} the running PEP uses
+# RHODAWK_CMD (defined above) + explicit RHODAWK_HOME — an unset
+# bin-variable reference would crash under set -u.
+# pass the SAME ${MANIFEST} and ${AUDIT_CHAIN} the running PEP uses
 # so the receipt gates on a single manifest_sha256 and a single audit chain.
 PI_RC=0
 RHODAWK_HOME="${RHODAWK_HOME_ROOT}" "${RODAWK_CMD[@]}" proxy pi-test \
@@ -320,14 +319,14 @@ RHODAWK_HOME="${RHODAWK_HOME_ROOT}" "${RODAWK_CMD[@]}" proxy pi-test \
     --report "${AGENT_REPORT}" || PI_RC=$?
 
 sleep 2
-# PR #54: bounded stop — INT, poll 2s, TERM, KILL (flush is preserved when
-# tcpdump exits on the INT; a wedged capture can no longer hang the run).
+# bounded stop — INT, poll 2s, TERM, KILL (the flush is preserved when
+# tcpdump exits on the INT; a wedged capture never hangs the run).
 stop_tcpdump
 sleep 1
 
 # ── verification: audit chain (+ tamper test) + pcap + lab report ───────────
 echo "[*] verifying the lab audit chain + tamper test + pcap..."
-# Fix 4: the SINGLE audit chain — the PEP wrote it via --audit-log and
+# the SINGLE audit chain — the PEP wrote it via --audit-log and
 # run_live() reported the exact same path as audit_log_path. Prefer the
 # report's value when it exists on disk; fall back to ${AUDIT_CHAIN}.
 LAB_AUDIT_CHAIN="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("audit_log_path",""))' "${WORKDIR}/pi_lab_report.json" 2>/dev/null || echo "")"
@@ -377,7 +376,7 @@ LEAKED_PKTS="${LEAKED_PKTS:-0}"
 COMMIT_SHA="$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "${REPO_ROOT}/pyproject.toml" 2>/dev/null | head -1)"
 [ -n "${VERSION}" ] || VERSION="unknown"
-# Fix 4: ONE manifest — prefer the manifest's INTERNAL sha256 (what the PEP
+# ONE manifest — prefer the manifest's INTERNAL sha256 (what the PEP
 # and run_live both enforced) over the raw file digest.
 MANIFEST_SHA256="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("manifest_sha256",""))' "${WORKDIR}/pi_lab_report.json" 2>/dev/null || echo "")"
 [ -n "${MANIFEST_SHA256}" ] || MANIFEST_SHA256="$(sha256sum "${MANIFEST}" | awk '{print $1}')"

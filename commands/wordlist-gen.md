@@ -71,9 +71,9 @@ The script checks for `cewler` and `hashcat` and exits with a helpful hint if mi
 
 ## What this does NOT do
 
-- **No HIBP filtering** — PR #4 will add `rhodawk/tools/breach_checker.py` to rank by leak prevalence.
-- **No OSINT input** — PR #3 will feed employee names, birthdays, and project codes via pydictor.
-- **No spray execution** — PR #5 will add `/spray` (with mandatory scope check and lockout warning).
+- **No HIBP filtering in this command** — `/breach-check` (`rhodawk/tools/breach_checker.py`) ranks by leak prevalence.
+- **No OSINT input** — `/osint-employees` builds personalized candidate words (names, birthdays, project codes via pydictor).
+- **No spray execution** — `/spray` does that (with mandatory scope check and lockout warning).
 
 ## Underlying tool
 

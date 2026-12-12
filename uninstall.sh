@@ -8,14 +8,12 @@ SCOPE="global"
 ASSUME_YES="no"
 PURGE_CONFIG="no"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# QA batch 8 (Finding 4): mirror install.sh:35 — --project must anchor to
-# the directory the operator is IN ($INVOKED_CWD/.claude, .opencode, .pi,
-# .codex, .agents), never to the repo checkout that holds uninstall.sh.
-# The old $SCRIPT_DIR anchoring made `cd ~/myproj && bash
-# /path/to/repo/uninstall.sh --project` inspect the repo's own dot-dirs
-# instead of the project's, so project-local artifacts survived every
-# uninstall. When invoked from inside the repo, $INVOKED_CWD == $SCRIPT_DIR
-# and both scopes coincide (in-repo fallback preserved).
+# Mirrors install.sh — --project must anchor to the directory the operator
+# is IN ($INVOKED_CWD/.claude, .opencode, .pi, .codex, .agents), never to
+# the repo checkout that holds uninstall.sh; $SCRIPT_DIR anchoring would
+# inspect the repo's own dot-dirs and leave project-local artifacts behind.
+# When invoked from inside the repo, $INVOKED_CWD == $SCRIPT_DIR and both
+# scopes coincide (in-repo fallback preserved).
 INVOKED_CWD="$(pwd)"
 
 usage() {
@@ -96,14 +94,12 @@ if [ "$SCOPE" = "project" ] && [[ "$AGENT" == "standalone" || "$AGENT" == "engin
 fi
 
 if [ "$ASSUME_YES" != "yes" ]; then
-    # Layer 1 polish (audit item 2): with closed stdin (CI, piped installs)
-    # the old `read -r -p "Continue?"` hit EOF and — under `set -e` — aborted
-    # the script with exit 1 and no explanation, having modified nothing.
-    # Fail LOUDLY with the actionable fix instead, and never touch files.
-    # QA Batches 1-5 (Issue 2): stdout redirected (TTY stdin kept) is the same
-    # hang class the installer's Burp prompt had — `read -p` prompts on
-    # stderr, so `./uninstall.sh >out.log` waited forever on the TTY. A
-    # non-interactive invocation never touches files: exit 2 either way.
+    # Interactive confirmation requires real TTYs on BOTH channels: with
+    # closed stdin (CI, piped installs) `read -r -p "Continue?"` hits EOF
+    # and — under `set -e` — aborts with exit 1 and no explanation, and with
+    # stdout redirected (TTY stdin kept) `read -p` prompts on stderr, so
+    # `./uninstall.sh >out.log` hangs forever on the TTY. Fail LOUDLY with
+    # the actionable fix instead, and never touch files: exit 2 either way.
     if [ ! -t 0 ] || [ ! -t 1 ]; then
         echo "Non-interactive stdin/stdout detected: pass --agent <target> --yes (or run from an interactive terminal)." >&2
         exit 2
@@ -157,13 +153,13 @@ remove_files() {
     done
 }
 
-# v2.1.4 Bug #14: --agent mcp installs (and --agent claude / all) used to
+# MCP installs (via --agent mcp, and --agent claude / all) would otherwise
 # orphan mcpServers["rhodawk"] in ~/.claude/settings.json — pointing at a
-# removed binary after uninstall — and left the installer's settings.json.bak
-# behind. This removes ONLY the rhodawk entry (every other user mcpServers
-# entry is preserved verbatim), and cleans the installer-created .bak residue
-# after a clean removal.
-# v2.3.4 QA (Issue 4): OpenCode uses a DIFFERENT container key —
+# removed binary after uninstall — and leave the installer's
+# settings.json.bak behind. This removes ONLY the rhodawk entry (every other
+# user mcpServers entry is preserved verbatim), and cleans the
+# installer-created .bak residue after a clean removal.
+# OpenCode uses a DIFFERENT container key —
 # settings["mcp"]["rhodawk"] (with `command` as an ARRAY), not
 # mcpServers — so BOTH keys are cleaned here (dropping a container key
 # that became empty), still preserving every other user entry untouched.
@@ -208,7 +204,7 @@ PY
         *REMOVED*)
             echo "✓ Removed orphaned rhodawk MCP entry(s) (mcpServers / mcp): $settings"
             removed=$((removed + 1))
-            # Installer residue (QA Stage 2-4 Fix 2): install.sh's atomic
+            # Installer residue: install.sh's atomic
             # merge writes settings.json.bak as a snapshot of the PRE-merge
             # file and UNCONDITIONALLY overwrites that path on every merge —
             # so whatever sits at settings.json.bak now is the installer's
@@ -233,12 +229,10 @@ uninstall_claude() {
     fi
     remove_tree_items "$SCRIPT_DIR/skills/*" "$root/skills" "Claude skill"
     remove_files "$SCRIPT_DIR/commands/*.md" "$root/commands" "Claude command"
-    # Live-sandbox P2 fix: agents live in rhodawk/agents/ (the repo layout is
-    # mixed — install.sh resolves this via resolve_src), so the old root-level
-    # agents/*.md glob matched nothing and ~/.claude/agents/*.md survived
-    # every uninstall. Resolve exactly like install.sh; remove_files only
-    # ever deletes names that exist in the SOURCE dir, so unrelated user
-    # agents are preserved.
+    # Agents live in rhodawk/agents/ (the repo layout is mixed — install.sh
+    # resolves this via resolve_src), so the glob must resolve the same way;
+    # remove_files only ever deletes names that exist in the SOURCE dir, so
+    # unrelated user agents are preserved.
     local agents_src
     if [ -d "$SCRIPT_DIR/rhodawk/agents" ]; then
         agents_src="$SCRIPT_DIR/rhodawk/agents"
@@ -251,23 +245,21 @@ uninstall_claude() {
         remove_files "$agents_src/*.md" "$root/agents" "Claude agent"
     fi
     remove_claude_scope_guard "$root"
-    # v2.1.4 Bug #14: also remove the mcpServers["rhodawk"] entry that
+    # Also remove the mcpServers["rhodawk"] entry that
     # `./install.sh --agent mcp --client claude` merged into settings.json —
     # BEFORE the "another harness still needs the CLI" check below, so a
-    # Claude+MCP-only install no longer keeps dangling rhodawk CLI links
+    # Claude+MCP-only install does not keep dangling rhodawk CLI links
     # alive through the orphaned MCP reference.
     uninstall_mcp_entries "$root/settings.json"
-    # v2.0.7 review fix: the default Claude install now links BOTH `rhodawk`
+    # The default Claude install links BOTH `rhodawk`
     # and `rhodawk-agent` (install_cli_commands) — so the Claude uninstall
-    # must reclaim those links too, or every Claude-only user kept orphaned
-    # rhodawk/rhodawk-agent commands on disk (is_managed_bughunter() did not
-    # even recognize the rhodawk-agent -> rhodawk/agent.py fallback symlink).
+    # must reclaim those links too, or Claude-only users are left with
+    # orphaned rhodawk/rhodawk-agent commands on disk.
     # Ownership rules, in order:
     #   0. --project installs are repo-local ONLY — global /usr/local/bin and
     #      ~/.local/bin PATH links and the shared managed venv are never this
     #      project's artifacts, so a project uninstall must never touch them
-    #      (v2.3.2 audit fix, Bug 3). Global/standalone installs keep the
-    #      ownership rules below.
+    #      (global/standalone installs keep the ownership rules below).
     #   1. A marker-guarded explicit standalone install owns the links AND the
     #      managed venv -> leave both; `./uninstall.sh --agent standalone`
     #      removes them (its dangling-hook warning tests stay intact).
@@ -296,7 +288,7 @@ uninstall_claude() {
     remove_managed_venv_if_ours || true
 }
 
-# Layer 1 polish (audit item 3): the PreToolUse scope guard lives in
+# The PreToolUse scope guard lives in
 # ~/.claude/settings.json (registered by install.sh --agent claude) and its
 # durable copy lives in ~/.rhodawk/hooks/hook_scope_guard.py. Removing the
 # plugin files without removing BOTH leaves a hook pointing at a script that
@@ -344,7 +336,7 @@ PY
     fi
     local durable_dir="${RHODAWK_HOME:-$HOME/.rhodawk}/hooks"
     remove_path "$durable_dir/hook_scope_guard.py" "durable PreToolUse scope guard copy"
-    # Live-sandbox P0 fix companion: drop the repo-root record the hook uses
+    # Also drop the repo-root record the hook uses
     # to resolve rhodawk imports (install.sh writes it as 0600).
     remove_path "$durable_dir/.repo_root" "durable scope-guard repo-root record"
     # drop the hooks/ dir itself when nothing else lives there
@@ -363,10 +355,9 @@ uninstall_opencode() {
     fi
     remove_tree_items "$SCRIPT_DIR/skills/*" "$root/skills" "OpenCode skill"
     remove_files "$SCRIPT_DIR/commands/*.md" "$root/commands" "OpenCode command"
-    # B-1: agents live in rhodawk/agents/ (the repo layout is mixed —
-    # install.sh resolves this via resolve_src). The old root-level
-    # agents/*.md glob matched nothing, so every installed OpenCode agent
-    # file was orphaned on uninstall. Resolve exactly like uninstall_claude();
+    # Agents live in rhodawk/agents/ (the repo layout is mixed —
+    # install.sh resolves this via resolve_src), so the glob must resolve the
+    # same way. Resolve exactly like uninstall_claude();
     # remove_files only ever deletes names that exist in the SOURCE dir, so
     # unrelated user agents are preserved.
     local agents_src
@@ -380,7 +371,7 @@ uninstall_opencode() {
     if [ -n "$agents_src" ]; then
         remove_files "$agents_src/*.md" "$root/agents" "OpenCode agent"
     fi
-    # v2.1.4 Bug #14: clean a rhodawk MCP entry from the OpenCode MCP config
+    # clean a rhodawk MCP entry from the OpenCode MCP config
     # when one is present (the MCP setup step tells users to merge
     # opencode-config.json manually) — best-effort, other entries preserved.
     local _oc_cfg
@@ -428,14 +419,14 @@ rhodawk_venv_dir() {
 }
 
 standalone_marker_path() {
-    # v2.0.7 review fix: install.sh --agent standalone records its ownership of
+    # install.sh --agent standalone records its ownership of
     # the CLI links + managed venv here (0600), so uninstall_claude can tell a
     # SHARED installation (keep the links; standalone's own uninstall removes
     # them) from a Claude-only fallback install (reclaim them).
     echo "${RHODAWK_HOME:-$HOME/.rhodawk}/.standalone-installed"
 }
 
-# v2.0.7 review fix: true when another installed Rhodawk harness target
+# True when another installed Rhodawk harness target
 # (OpenCode, Codex, Pi, Antigravity/Gemini, shared agents, an MCP client
 # config) still ships commands/prompts/config that invoke the `rhodawk` CLI —
 # its CLI links must survive even though standalone itself was never
@@ -468,20 +459,17 @@ is_managed_bughunter() {
     venv_dir="$(rhodawk_venv_dir)"
     if [ -L "$path" ]; then
         link="$(readlink "$path")"
-        # v2.0.5: standalone venv installs symlink to the venv console scripts
+        # standalone venv installs symlink to the venv console scripts
         # (.../venv/bin/rhodawk) — ours too, including dangling links whose
         # target already vanished (so check the link string, not just realpath).
         case "$link" in
             "$venv_dir"/*) return 0 ;;
         esac
-        # v2.0.7 review fix: offline fallback installs symlink the RAW repo
-        # files — historically rhodawk -> rhodawk/engine.py, and since the
-        # v2.0.7 Claude CLI-link fix also rhodawk-agent -> rhodawk/agent.py
-        # (which is_managed_bughunter() did NOT recognize, so even
-        # `uninstall.sh --agent standalone --yes` left rhodawk-agent orphaned
-        # on disk). Recognize BOTH entrypoints under the rhodawk/ AND legacy
-        # bughunter/ package dirs. A bare basename match is deliberately NOT
-        # enough for agent.py — an unrelated tool could ship its own agent.py.
+        # Offline fallback installs symlink the RAW repo files:
+        # rhodawk -> rhodawk/engine.py and rhodawk-agent -> rhodawk/agent.py.
+        # Recognize BOTH entrypoints under the rhodawk/ AND legacy bughunter/
+        # package dirs. A bare basename match is deliberately NOT enough for
+        # agent.py — an unrelated tool could ship its own agent.py.
         case "$link" in
             */rhodawk/engine.py|*/rhodawk/agent.py|\
 */bughunter/engine.py|*/bughunter/agent.py) return 0 ;;
@@ -529,7 +517,7 @@ remove_standalone_path() {
     removed=$((removed + 1))
 }
 
-# Shared v2.0.7: remove the managed rhodawk / rhodawk-agent CLI links (same
+# Shared helper: remove the managed rhodawk / rhodawk-agent CLI links (same
 # candidate list + is_managed_bughunter() guard as always — an unrelated
 # command is still never touched).
 remove_managed_cli_links() {
@@ -543,7 +531,7 @@ remove_managed_cli_links() {
         active="$(command -v rhodawk 2>/dev/null || true)"
         [ -n "$active" ] && candidates+=("$active")
         candidates+=("/usr/local/bin/rhodawk" "$HOME/.local/bin/rhodawk")
-        # v2.0.5: the agent entrypoint is now installed alongside rhodawk.
+        # the agent entrypoint is now installed alongside rhodawk.
         active="$(command -v rhodawk-agent 2>/dev/null || true)"
         [ -n "$active" ] && candidates+=("$active")
         candidates+=("/usr/local/bin/rhodawk-agent" "$HOME/.local/bin/rhodawk-agent")
@@ -559,7 +547,7 @@ remove_managed_cli_links() {
     done
 }
 
-# Shared v2.0.7: remove ONLY a rhodawk-managed venv (marker-guarded).
+# Shared helper: remove ONLY a rhodawk-managed venv (marker-guarded).
 # ~/.rhodawk/.env, config.json and all recon/findings/report data survive.
 remove_managed_venv_if_ours() {
     local venv_dir
@@ -577,14 +565,14 @@ remove_managed_venv_if_ours() {
 uninstall_standalone() {
     remove_managed_cli_links
 
-    # v2.0.7 review fix: release this install's ownership of the CLI links +
+    # Release this install's ownership of the CLI links +
     # venv. Standalone uninstall ALWAYS removes them (pre-marker installs
     # simply have no marker — the removal below is a no-op for those).
     remove_path "$(standalone_marker_path)" "standalone install marker"
 
     # ── Standalone venv cleanup (installed by install.sh --agent standalone) ──
-    # Removes ONLY a rhodawk-managed venv (marker-guarded). Layer 1 polish
-    # (audit item 3): a Claude-plugin install registers the scope guard with
+    # Removes ONLY a rhodawk-managed venv (marker-guarded). A Claude-plugin
+    # install registers the scope guard with
     # the venv interpreter when the venv exists. Removing the venv leaves
     # that registered command pointing at a dead interpreter — warn loudly
     # with both remediation paths instead of letting the user discover it as
@@ -614,12 +602,12 @@ case "$AGENT" in
     antigravity|gemini|agy) uninstall_antigravity ;;
     standalone|engine) uninstall_standalone ;;
     mcp)
-        # v2.1.4 Bug #14: dedicated MCP uninstall — removes ONLY the merged
+        # dedicated MCP uninstall — removes ONLY the merged
         # mcpServers["rhodawk"] client entries (Claude settings.json, plus the
         # OpenCode MCP config when present) and the installer's .bak residue.
         # CLI links and the venv are untouched (install --agent mcp never
         # created them).
-        # QA batch 8 (Finding 4): --project anchors to the invocation dir —
+        # --project anchors to the invocation dir —
         # install.sh --agent mcp --client opencode --project merged into
         # $INVOKED_CWD/opencode.json, so THAT is the file to clean; the
         # global $OPENCODE_CONFIG_DIR/opencode.json stays untouched.
@@ -646,7 +634,7 @@ esac
 
 RH_DATA_HOME="${RHODAWK_HOME:-$HOME/.rhodawk}"
 if [ "$PURGE_CONFIG" = "yes" ]; then
-    # v2.1.4 Bug #19: config.json honors $RHODAWK_HOME everywhere now.
+    # config.json honors $RHODAWK_HOME everywhere now.
     remove_path "$RH_DATA_HOME/config.json" "RhodawkAI Bounty Hunter configuration"
     if [ -d "$RH_DATA_HOME" ] && [ -z "$(find "$RH_DATA_HOME" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
         rmdir "$RH_DATA_HOME"

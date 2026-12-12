@@ -2,7 +2,7 @@
 # =============================================================================
 # RhodawkAI Bounty Hunter Tool Installer
 # Installs all required tools via Homebrew (macOS) or apt-get/go/uv/pipx
-# (Linux — Homebrew is never auto-downloaded there; Layer 1B Issue #6)
+# (Linux — Homebrew is never auto-downloaded there)
 # Usage: ./install_tools.sh [--with-cicd-scanner] [--with-credential-attack]
 #                           [--rtw-deps] [--browser] [--agentscope-lab]
 #                           [-h|--help]
@@ -64,9 +64,9 @@ for arg in "$@"; do
         --rtw-deps) INSTALL_RTW_DEPS=true ;;
         --browser) INSTALL_BROWSER=true ;;
         --agentscope-lab) INSTALL_AGENTSCOPE_LAB=true ;;
-        # Layer 1B Issue #6: --help was silently ignored and the script went
-        # straight into a root Linuxbrew download on Ubuntu 24.04. Handle
-        # help/unknown flags HERE, before the banner and every installer.
+        # Handle help/unknown flags HERE, before the banner and every
+        # installer — a mis-parsed flag must never trigger a root Linuxbrew
+        # download on Ubuntu 24.04.
         -h|--help)
             usage
             exit 0
@@ -98,14 +98,12 @@ echo "============================================="
 # (recon_engine.sh Phase 4 katana, rhodawk doctor) read ONLY that recorded
 # path — nothing scans the disk for browsers at runtime.
 #
-# B1-01 (QA Batch 1): on a bare Ubuntu 24.04 box NOTHING below the venv
-# backends could ever succeed — `import playwright` fails (never installed)
-# and the old failure hint recommended bare `pip install playwright`, which
-# PEP 668 (Ubuntu 23.04+ / Debian 12+ "externally-managed-environment")
-# rejects outright — so --browser exited 1 in ~1s without attempting ANY
-# install. The backends now bootstrap playwright PEP 668-safe into the
-# managed venv (uv preferred, python3 -m venv fallback) before falling back
-# to a system Chromium.
+# On a bare Ubuntu 24.04 box NOTHING below the venv
+# backends can succeed — `import playwright` fails (never installed) and
+# bare `pip install playwright` is rejected outright by PEP 668 (Ubuntu
+# 23.04+ / Debian 12+ "externally-managed-environment"). The backends
+# bootstrap playwright PEP 668-safe into the managed venv (uv preferred,
+# python3 -m venv fallback) before falling back to a system Chromium.
 _venv_python() {
     printf '%s' "${RHODAWK_HOME:-$HOME/.rhodawk}/venv/bin/python"
 }
@@ -173,7 +171,7 @@ install_managed_browser() {
         resolved="$(_print_playwright_chromium_path "$venv_py")"
     fi
 
-    # Backend 2 (B1-01): no playwright anywhere — bootstrap it PEP 668-safe
+    # Backend 2: no playwright anywhere — bootstrap it PEP 668-safe
     # into the managed venv, then install its pinned Chromium.
     if [ -z "$resolved" ] || [ ! -x "$resolved" ]; then
         if _bootstrap_venv_playwright; then
@@ -183,15 +181,16 @@ install_managed_browser() {
         fi
     fi
 
-    # QA batch 8 (Finding 1): venv parity — Backend 1 above can satisfy the
+    # Venv parity: Backend 1 above can satisfy the
     # CHROMIUM resolution from the host interpreter and then skip Backend 2
-    # entirely, which left a pre-existing standalone $RHODAWK_HOME/venv
-    # (created by install.sh or an earlier run) WITHOUT playwright. Every
-    # standalone consumer (recon_engine.sh Phase 5.75, js_crawl.py,
-    # dom_xss_harness.py, verifiers/xss.py) runs inside that managed venv, so
-    # when it exists, ensure playwright is bootstrapped into it too —
-    # regardless of which interpreter Backend 1 used. Idempotent: Backend 2
-    # already bootstrapped the venv → this probe passes and the block no-ops.
+    # entirely — which would leave a pre-existing standalone
+    # $RHODAWK_HOME/venv (created by install.sh or an earlier run) WITHOUT
+    # playwright. Every standalone consumer (recon_engine.sh Phase 5.75,
+    # js_crawl.py, dom_xss_harness.py, verifiers/xss.py) runs inside that
+    # managed venv, so when it exists, ensure playwright is bootstrapped
+    # into it too — regardless of which interpreter Backend 1 used.
+    # Idempotent: Backend 2 already bootstrapped the venv → this probe
+    # passes and the block no-ops.
     if [ -x "$venv_py" ] && ! "$venv_py" -c "import playwright" >/dev/null 2>&1; then
         echo "    [*] Bootstrapping playwright into the managed venv as well (standalone-consumer parity)..."
         if _bootstrap_venv_playwright; then
@@ -252,7 +251,7 @@ PY
     return 1
 }
 
-# ── h1scope — HackerOne scope sync (Commit 1) ──────────────────────────────────
+# ── h1scope — HackerOne scope sync ──────────────────────────────────────────
 # Git-sourced uv/pipx tool (no PyPI release), with a pipx fallback when uv is
 # unavailable. Non-fatal on failure — scoped H1 pulls degrade to keyless mode.
 install_h1scope() {
@@ -289,7 +288,7 @@ if [ "$INSTALL_BROWSER" = "true" ]; then
 fi
 
 # ── reconFTW gap-fill dependencies (RhodawkAI Edition, --rtw-deps) ────────────
-# Live-run fix: parsed BEFORE the Homebrew bootstrap. --rtw-deps only requires
+# --rtw-deps is parsed BEFORE the Homebrew bootstrap. --rtw-deps only requires
 # go + python3 and must NEVER invoke Homebrew (in particular never on Linux,
 # where the brew installer script breaks/loops when run as root). Installs
 # ONLY the 7 delegated capabilities' backing binaries via pinned per-capability
@@ -320,11 +319,11 @@ if [ "$INSTALL_RTW_DEPS" = "true" ]; then
     fi
     python3 "$SCRIPT_DIR/rhodawk/tools/capability_registry.py" --install-all || true
     python3 "$SCRIPT_DIR/rhodawk/tools/capability_registry.py" --rebuild --banner || true
-    # B1-05 (QA Batch 1): `--rebuild` prints the raw {"CAP_*": "state"} JSON
+    # `--rebuild` prints the raw {"CAP_*": "state"} JSON
     # when stdout is redirected (no TTY) — a capability gated ONLY by an
-    # unset optional env key (e.g. CAP_ASN_ENUM behind PDCP_API_KEY) showed
-    # as a bare "RTW_MISSING_DEPS" with no human note. --summary prints the
-    # differentiated one-liner ("backing binaries installed — set the
+    # unset optional env key (e.g. CAP_ASN_ENUM behind PDCP_API_KEY) would
+    # show as a bare "RTW_MISSING_DEPS" with no human note. --summary prints
+    # the differentiated one-liner ("backing binaries installed — set the
     # missing env keys: export PDCP_API_KEY=..., or run 'rhodawk setup'")
     # regardless of TTY, while the JSON contract above stays byte-identical.
     python3 "$SCRIPT_DIR/rhodawk/tools/capability_registry.py" --summary || true
@@ -332,13 +331,12 @@ if [ "$INSTALL_RTW_DEPS" = "true" ]; then
     exit 0
 fi
 
-# ── Homebrew: only macOS auto-installs it (Layer 1B Issue #6) ────────────────
-# The old code piped the Homebrew install script into bash on ANY OS — on
-# Ubuntu 24.04 as root that downloaded/built Linuxbrew under /home/linuxbrew
-# and broke (Homebrew explicitly rejects root on Linux). --rtw-deps and
-# --browser never needed it at all (they exit above, before this block).
-# Linux without brew now falls back cleanly to apt-get / go install / uv /
-# pipx below; a non-fatal warning carries the manual steps.
+# ── Homebrew: only macOS auto-installs it ────────────────────────────────────
+# Homebrew explicitly rejects root on Linux, so its install script is only
+# piped into bash on macOS. --rtw-deps and --browser never need it at all
+# (they exit above, before this block). Linux without brew falls back
+# cleanly to apt-get / go install / uv / pipx below; a non-fatal warning
+# carries the manual steps.
 if ! command -v brew &>/dev/null; then
     if [ "$(uname -s)" = "Linux" ]; then
         if [ "$(id -u)" = "0" ]; then
@@ -406,7 +404,7 @@ if command -v brew &>/dev/null; then
         fi
     done
 else
-    # Layer 1B Issue #6: no brew on Linux — apt-get for nmap, pinned-path
+    # No brew on Linux — apt-get for nmap, pinned-path
     # go installs for the rest (the PINNED per-capability installs live in
     # --rtw-deps via tools/capability_registry.py; this fallback is the
     # convenience path and tracks upstream @latest).
@@ -445,7 +443,7 @@ else
         GO_FALLBACK_NAMES=(subfinder httpx nuclei katana ffuf amass)
         for i in "${!GO_FALLBACK_TOOLS[@]}"; do
             tool_name="${GO_FALLBACK_NAMES[$i]}"
-            # B-4: httpx is identity-checked like the verification loop —
+            # httpx is identity-checked like the verification loop —
             # a pip-installed Python `httpx` on PATH is NOT the Go tool and
             # must not make the go fallback print "already installed".
             if [ "$tool_name" = "httpx" ] && [ "$(command -v httpx 2>/dev/null)" != "" ] \
@@ -475,7 +473,7 @@ echo "[*] Installing tools via Go..."
 GO_TOOLS=(
     "github.com/lc/gau/v2/cmd/gau@v2.2.4"
     # dalfox v3.x is a Rust rewrite (Cargo.toml, no go.mod) and is not
-    # go-installable — v2.13.0 is the latest tag still on the Go module line.
+    # go-installable; v2.13.0 is the latest tag still on the Go module line.
     "github.com/hahwul/dalfox/v2@v2.13.0"
     # subjack's own v2.x/v3.0.0 tags are invalid Go modules (go.mod module
     # path lacks the required /v2, /v3 suffix for those major versions), so
@@ -507,7 +505,7 @@ for i in "${!GO_TOOLS[@]}"; do
     fi
 done
 
-# dnsx — projectdiscovery DNS resolution (Commit 1; @latest per spec, unlike
+# dnsx — projectdiscovery DNS resolution (@latest, unlike
 # the pinned GO_TOOLS above — dnsx moves fast and has no stable pin here).
 if command -v dnsx &>/dev/null; then
     log_ok "dnsx already installed ($(command -v dnsx))"
@@ -522,12 +520,9 @@ else
 fi
 
 # anew — tomnomnom stream utility the delegated reconFTW capabilities
-# hard-require at runtime (QA B4-01): reconFTW's shared axiom.sh pipes every
-# delegated phase through anew. It used to be skipped by BOTH installers
-# ("Rhodawk-side" per --rtw-deps, absent from this script), so CAP_FAVICON /
-# CAP_JS_SOURCEMAPS / CAP_VHOSTS silently failed with `anew: command not
-# found` even though doctor reported the capabilities ready. @latest per
-# the QA-verified spec command. (regulator, checked per B4-01, is NOT a
+# hard-require at runtime: reconFTW's shared axiom.sh pipes every delegated
+# phase through anew, so BOTH install paths ship it (--rtw-deps and the
+# default path below). @latest per the spec command. (regulator is NOT a
 # PATH tool — reconFTW git-clones crampet/regulator, a Python repo tool,
 # and invokes it from the cloned directory, so it cannot take a go-install
 # entry and its absence cannot break a delegated phase.)
@@ -546,13 +541,11 @@ fi
 # h1scope — HackerOne scope sync (uv, pipx fallback)
 install_h1scope
 
-# ── sisakulint fetch helpers (B1-02) ─────────────────────────────────────────
-# The repo was TRANSFERRED: sisaku-security/sisakulint → gh-intel/sisakulint.
-# GitHub keeps serving the old URLs via redirect, but `/releases/latest` now
-# 301s to `gh-intel/sisakulint/releases/latest` — a Location header WITHOUT
-# any version tag — so the old redirect-scrape returned an empty string and
-# every install died with "Could not fetch latest sisakulint version". The
-# unauthenticated GitHub API is additionally rate-limited on shared IPs.
+# ── sisakulint fetch helpers ─────────────────────────────────────────────────
+# gh-intel/sisakulint is the current repo (the pre-transfer sisaku-security
+# URLs still resolve via redirect). `/releases/latest` 301s to a Location
+# header WITHOUT any version tag, and the unauthenticated GitHub API is
+# rate-limited on shared IPs — a bare redirect-scrape is not reliable.
 # Three independent strategies below, first match wins:
 #   A. HEAD redirect on the CURRENT repo name (Location carries /tag/vX.Y.Z)
 #   B. scrape the latest-release HTML page (follows redirects, no rate limit)
@@ -608,10 +601,8 @@ download_sisakulint_release() {
 }
 
 # sisakulint — GitHub Actions SAST (binary download) + cicd_scanner wrapper.
-# B1-04 (QA Batch 1): BOTH were unconditional — a default ./install_tools.sh
-# run logged "cicd_scanner skipped (use --with-cicd-scanner)" yet STILL
-# attempted sisakulint and counted it in the final Missing table. The whole
-# group is gated behind --with-cicd-scanner now.
+# B1-04: the whole group is gated behind --with-cicd-scanner: a default run
+# neither attempts sisakulint nor counts it in the final Missing table.
 if [ "$INSTALL_CICD_SCANNER" = true ]; then
     echo ""
     echo "[*] Installing sisakulint..."
@@ -662,7 +653,7 @@ if [ "$INSTALL_CICD_SCANNER" = true ]; then
     elif [ -n "$SISAKULINT_CURRENT" ]; then
         log_warn "Could not fetch latest version — keeping sisakulint v${SISAKULINT_CURRENT}"
     elif command -v go &>/dev/null; then
-        # B1-02 fallback: the upstream module go-installs from
+        # Fallback: the upstream module go-installs from
         # github.com/gh-intel/sisakulint (main package at cmd/sisakulint).
         echo "    Could not fetch/download a release — trying go install fallback..."
         if go install github.com/gh-intel/sisakulint/cmd/sisakulint@latest 2>/dev/null; then
@@ -678,13 +669,12 @@ if [ "$INSTALL_CICD_SCANNER" = true ]; then
 
     # cicd_scanner — sisakulint wrapper script
     SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-    # Audit R-13: the script lives at rhodawk/tools/cicd_scanner.sh since the
-    # v2.0 package rename — the old root-level tools/ path never existed here,
-    # so --with-cicd-scanner silently did nothing (the -f guard skipped it).
+    # The wrapper lives at rhodawk/tools/cicd_scanner.sh (the root-level
+    # tools/ path does not exist in this repo).
     CICD_SCANNER_SRC="$SCRIPT_DIR/rhodawk/tools/cicd_scanner.sh"
     CICD_WRAPPER_OK=0
     if ! command -v sisakulint &>/dev/null; then
-        # B1-02: installing the wrapper without sisakulint produced a BROKEN
+        # Installing the wrapper without sisakulint would produce a BROKEN
         # binary that failed at first use — skip it and say why instead.
         log_err "cicd_scanner NOT installed: its only dependency (sisakulint) is missing."
         log_err "Install sisakulint (see above), then re-run: bash install_tools.sh --with-cicd-scanner"
@@ -701,7 +691,7 @@ if [ "$INSTALL_CICD_SCANNER" = true ]; then
             chmod +x "$HOME/bin/cicd_scanner"
             log_ok "cicd_scanner installed to ~/bin/cicd_scanner"
             # ~/bin may not be on PATH — the wrapper is INSTALLED either way;
-            # the B1-02 exit gate below tracks CICD_WRAPPER_OK, not PATH lookup.
+            # the exit gate below tracks CICD_WRAPPER_OK, not PATH lookup.
             if [[ ":$PATH:" != *":$HOME/bin:"* ]]; then
                 log_warn "Add ~/bin to your PATH: export PATH=\$HOME/bin:\$PATH"
             fi
@@ -721,7 +711,7 @@ if [ "$INSTALL_CREDENTIAL_ATTACK" = true ]; then
     log_warn "First run may take 10–20 min: brew auto-update + downloads ~500MB."
     log_warn "Output below comes from brew/pipx/go/curl directly — slow lines are normal."
 
-    # --- uv/pipx bootstrap FIRST (B1-03): the Linux fallbacks below install
+    # --- uv/pipx bootstrap FIRST: the Linux fallbacks below install
     # theHarvester via uv/pipx, so the bootstrap must precede the tool loop.
     if command -v uv &>/dev/null; then
         log_ok "uv found ($(command -v uv)) — using it for isolated Python tool installs"
@@ -740,11 +730,8 @@ if [ "$INSTALL_CREDENTIAL_ATTACK" = true ]; then
         fi
     fi
 
-    # --- Linux fallbacks for the brew tools (B1-03) ---
-    # The old loop invoked `brew install` UNCONDITIONALLY — on a Linux box
-    # without Homebrew every iteration died with "brew: command not found"
-    # (rc 127, swallowed by the if-guard) and the script still exited 0.
-    # brew is now guarded, and Linux falls back to:
+    # --- Linux fallbacks for the brew tools ---
+    # brew is guarded, and Linux falls back to:
     #   hashcat      → apt-get (in Ubuntu/Debian repos)
     #   theHarvester → uv/pipx from the upstream git repo (the PyPI package
     #                  named "theHarvester" is a 0.0.1 squatter with NO
@@ -943,7 +930,7 @@ echo "[*] Installing Python dependencies..."
 if [ -f requirements.txt ] && command -v uv &>/dev/null; then
     UV_PIP_ARGS=()
     UV_PIP_TARGET_PY=""
-    # v2.3.3 (live-VPS Issue 8): the managed standalone venv wins when it
+    # The managed standalone venv wins when it
     # exists and is healthy — `uv pip install --system` against Ubuntu
     # 24.04+ / Debian 12+ dies with "error: The interpreter at /usr is
     # externally managed" (PEP 668) even though ./install.sh --agent
@@ -1006,10 +993,10 @@ MISSING=0
 
 # B-5 (v2.3.3 QA): pipx / uv tool installs land in the user bin dir
 # (~/.local/bin), which is NOT on PATH in non-interactive/piped shells —
-# trevorspray and friends were verified with `command -v` against a PATH
-# that could never contain them and got counted as NOT FOUND (false red)
-# while the credential-attack gate ALSO flagged them. Put the pipx/uv bin
-# dir on PATH for the verification pass (and the group gates below).
+# verifying with `command -v` against such a PATH would count trevorspray
+# and friends as NOT FOUND (false red) while the credential-attack gate
+# ALSO flags them. Put the pipx/uv bin dir on PATH for the verification
+# pass (and the group gates below).
 for _user_bin in "$HOME/.local/bin" "$HOME/bin"; do
     if [ -d "$_user_bin" ] && ! printf '%s' ":$PATH:" | \
             grep -q ":$_user_bin:"; then
@@ -1018,14 +1005,14 @@ for _user_bin in "$HOME/.local/bin" "$HOME/bin"; do
 done
 unset _user_bin
 
-# B-4 (v2.3.3 QA) + PR47 (fix 6a): the ProjectDiscovery identity check,
+# The ProjectDiscovery identity check,
 # mirrored from recon_engine.sh `_resolve_pd_httpx`. The PD Go binary's
 # `-version` output contains the literal substring "projectdiscovery"; the
-# PYTHON httpx CLI (pip-installed) does not — without this check the pip
-# shadow binary was "verified" as Go httpx (false green: live-host probing
-# silently broken).
+# PYTHON httpx CLI (pip-installed) does not — a pip shadow binary must
+# never "verify" as Go httpx (false green: live-host probing silently
+# broken).
 #
-# PR47 (fix 6a): an explicit RHODAWK_HTTPX_BIN pin is AUTHORITATIVE. When
+# An explicit RHODAWK_HTTPX_BIN pin is AUTHORITATIVE. When
 # set, ONLY that path is validated — a non-PD pin fails closed instead of
 # silently falling through to $HOME/go/bin/httpx or the hardcoded
 # /usr/local/bin / /opt/homebrew candidates (a root VPS with a real PD httpx
@@ -1064,7 +1051,7 @@ _pd_httpx_ok() {
 
 for tool in "${ALL_TOOLS[@]}"; do
     if [ "$tool" = "httpx" ]; then
-        # B-4: identity-checked (Go ProjectDiscovery httpx ONLY)
+        # identity-checked (Go ProjectDiscovery httpx ONLY)
         _httpx_bin="$(_pd_httpx_ok)" || true  # set -e: absence is a verdict, not a crash
         if [ -n "$_httpx_bin" ]; then
             log_ok "httpx: $_httpx_bin (ProjectDiscovery Go binary verified)"
@@ -1107,14 +1094,14 @@ fi
 echo ""
 echo "============================================="
 echo "  Installed: $INSTALLED / ${#ALL_TOOLS[@]}"
-# B1-04: `set -e` + a trailing `[ ... ] && echo` made a Missing: 0 run end
-# with status 1 (the failed test WAS the last command) — use a real if.
+# Under `set -e` a trailing `[ ... ] && echo` would make a Missing: 0 run end
+# with status 1 (the failed test IS the last command) — use a real if.
 if [ "$MISSING" -gt 0 ]; then
     echo "  Missing: $MISSING (check errors above)"
 fi
 echo "============================================="
 
-# B1-02/B1-03: an EXPLICITLY requested tool group (--with-cicd-scanner /
+# An EXPLICITLY requested tool group (--with-cicd-scanner /
 # --with-credential-attack) that still has missing binaries must not exit 0
 # pretending success. Default-tool gaps stay non-fatal (warnings only).
 REQUEST_FAILED=0
@@ -1145,9 +1132,9 @@ if [ "$REQUEST_FAILED" -eq 1 ]; then
     log_err "Fix the reported dependency, then re-run with the same --with-* flag(s)."
     exit 1
 fi
-# B-4 (v2.3.3 QA): a TOTAL install failure on a DEFAULT run (no --with-*
-# group requested, so B1-02/B1-03 above do not apply) — 0 of the default
-# core tools present used to end with the green "Installed: 0 / 12" banner
+# A TOTAL install failure on a DEFAULT run (no --with-* group requested, so
+# the explicit-group gates above do not apply) — 0 of the default core
+# tools present must never end with the green "Installed: 0 / 12" banner
 # AND exit 0, the exact false-green an operator cannot distinguish from
 # success in a piped log. Fail closed on it; partial gaps stay non-fatal
 # (warnings only).

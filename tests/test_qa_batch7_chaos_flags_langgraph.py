@@ -1,13 +1,13 @@
-"""QA batch 7 — `proxy chaos-test --mode enclave` flag forwarding +
+"""`proxy chaos-test --mode enclave` flag forwarding +
 `--report` host/container copy-back, and langgraph version-skew import
 resilience.
 
 Covers:
   * engine._proxy_chaos_test assembles --policy/--count/--seed/--workers/
     --max-seconds/--fail-fast into argv BEFORE the auto-exec block, so the
-    enclave runner command carries every flag (the flags used to be
-    appended only AFTER exec_in_runner and were silently dropped when
-    `--mode enclave` auto-execed into the runner).
+    enclave runner command carries every flag (flags appended only AFTER
+    exec_in_runner are silently dropped when
+    `--mode enclave` auto-execs into the runner).
   * `--report <host_path>` crosses the host/container boundary: the runner
     command carries a container-writable path inside the bind-mounted
     runner home (compose maps <session>/runner-home ↔
@@ -19,9 +19,10 @@ Covers:
     authoritative exit code.
   * rhodawk.agent imports cleanly with _LANGGRAPH_OK = False when
     langgraph.graph raises TypeError / langchain_core.messages raises
-    AttributeError AT IMPORT TIME (version-skewed system installs) — it
-    used to crash `import rhodawk.agent` even without --langgraph, and a
-    partial failure used to leave the already-bound langgraph names set.
+    AttributeError AT IMPORT TIME (version-skewed system installs) —
+    `import rhodawk.agent` must work even without --langgraph, and a
+    partial import failure must not leave the already-bound langgraph
+    names set.
 
 Offline-deterministic: no network, no docker, no LLM.
 """

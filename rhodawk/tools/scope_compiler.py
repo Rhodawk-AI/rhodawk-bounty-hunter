@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""scope_compiler.py — unified, lossless scope compiler (Commit 2).
+"""scope_compiler.py — unified, lossless scope compiler.
 
 Replaces `scope_aggregator.sh`'s lossy intake (substring handle matching,
 stripped `*.` wildcards, first-50 truncation) with a typed, hashed
@@ -524,11 +524,10 @@ def fetch_bounty_targets_program(handle: str,
 def fetch_bounty_targets_entry(handle: str, platform: str = "hackerone",
                                fetch_fn=None) -> dict:
     """Exact case-insensitive per-platform lookup in the bounty-targets-data
-    dump (mission fix 7). Handle keys per platform:
+    dump. Handle keys per platform:
       hackerone → entry["handle"]; bugcrowd → url slug or exact name;
       intigriti → entry["handle"] or entry["id"]; yeswehack → entry["id"].
-    Substring matches ("shop" vs "shopify") are the bug this replaces, never
-    a feature.
+    Substring matches ("shop" vs "shopify") never count as a match.
     """
     if fetch_fn is None:
         fetch_fn = _rest_request
@@ -864,13 +863,13 @@ def _h1_env_pair() -> tuple[str, str]:
 
 
 def _load_data_home_env() -> None:
-    """Second-chance credential load for relocated data homes (v2.0.1).
+    """Second-chance credential load for relocated data homes.
 
     credentials.load_credentials() reads the standard vault
     ($RHODAWK_HOME/.env when set — else ~/.rhodawk/.env — plus explicit env
     vars and $RHODAWK_CREDENTIALS_FILE). There is no hardcoded host fallback
-    path: with $RHODAWK_HOME set, nothing outside it is ever read (QA
-    Stage-1 isolation fix). When $RHODAWK_HOME points somewhere else,
+    path: with $RHODAWK_HOME set, nothing outside it is ever read
+    (isolated-environment contract). When $RHODAWK_HOME points somewhere else,
     scope-compile must still find the HackerOne credentials BEFORE falling
     back to keyless mode — export H1_USERNAME / H1_API_TOKEN / H1_TOKEN
     from $RHODAWK_HOME/.env into the process environment. Values are only
@@ -917,7 +916,7 @@ def fetch_program_scope(handle_or_url: str, *, creds: dict | None = None,
     # simply raised ProgramNotFoundError for them).
     platform = detect_platform(handle_or_url)
     if platform != "hackerone":
-        # v2.3.2 (fix 9): pass the DEFAULT HTTP fetcher here — the old code
+        # pass the DEFAULT HTTP fetcher here — the old code
         # forwarded `bounty_targets_fn` (which defaults to
         # fetch_bounty_targets_program, an H1 HANDLE-MATCHER with an
         # incompatible signature) as fetch_bounty_targets_entry's fetch_fn.
@@ -927,7 +926,7 @@ def fetch_program_scope(handle_or_url: str, *, creds: dict | None = None,
         # not found in bounty-targets-data" — 100% of Bugcrowd / Intigriti /
         # YesWeHack compiles failed and the DATASET URL was printed as the
         # missing program name.
-        # v2.3.2: an EXPLICITLY provided bounty_targets_fn is forwarded as
+        # an EXPLICITLY provided bounty_targets_fn is forwarded as
         # the per-platform dump fetcher (hermetic test loaders inject one);
         # the DEFAULT (the H1 handle-matcher fetch_bounty_targets_program,
         # incompatible signature) must NEVER be forwarded — the entry lookup
@@ -956,8 +955,8 @@ def fetch_program_scope(handle_or_url: str, *, creds: dict | None = None,
     auth_mode = creds.get("auth_mode", "keyless_public")
     if auth_mode != "authenticated_rest":
         # Relocated data home ($RHODAWK_HOME/.env): second chance before
-        # declaring the run keyless (v2.0.1 — a READY vault must never
-        # silently drop scope-compile down to the public GraphQL path).
+        # declaring the run keyless — a READY vault must never
+        # silently drop scope-compile down to the public GraphQL path.
         _load_data_home_env()
         env_user, env_token = _h1_env_pair()
         if env_user and env_token:
@@ -1038,18 +1037,14 @@ def compile_from_patterns(handle: str, allow_patterns, exclude_patterns=(),
                           bbscope_cache=None) -> dict:
     """Seal a valid CompiledScopeManifest from explicit operator patterns.
 
-    v2.3.2 (fix 10): `--sandbox` requires a compiled manifest, but
-    scope-compile only accepted platform program handles — self-owned /
-    private targets had NO legitimate route to a hash-sealed authority
-    (hand-crafting compiled_scope.json is a tamper trap). This is the
-    deliberate, audited route: the manifest is sealed with the standard
-    save() (SHA-256 chain) under auth_mode="cli_flags", exactly like the
-    engine's ephemeral --scope-domain manifests.
+    ``--sandbox`` requires a compiled manifest; this entrypoint is the
+    legitimate route for self-owned / private targets (hand-crafting
+    compiled_scope.json is a tamper trap): the manifest is sealed with the
+    standard save() (SHA-256 chain) under auth_mode="cli_flags", exactly
+    like the engine's ephemeral --scope-domain manifests.
 
-    B4-03: the reconciliation flags (--h1scope-csv/--huntdeck-db/
-    --bbscope-cache) used to be wired ONLY into compile_and_save — pattern
-    mode silently ignored them (exit 0, `sources: cli-patterns`, CSV
-    exclusions dropped). They now run through the SAME asymmetric merge as
+    The reconciliation flags (--h1scope-csv/--huntdeck-db/
+    --bbscope-cache) run through the SAME asymmetric merge as
     platform-handle mode: allowlist intersection + denylist union, with
     every dropped/extended pattern recorded in drift_audit.
 
@@ -1130,12 +1125,12 @@ def compile_from_patterns(handle: str, allow_patterns, exclude_patterns=(),
 
 def resolve_output_paths(handle: str, output=None) -> dict:
     """Primary manifest path (--output / RECON_OUT_DIR / <data home>/recon/<handle>) + mirror."""
-    # Layer 2 + B-7: every runtime write anchors to $RHODAWK_HOME (the
+    # Every runtime write anchors to $RHODAWK_HOME (the
     # engine._data_home / hunt._bh_home contract) — the mirror lives under
     # <home>/scope and the standalone primary default under
-    # <home>/recon/<handle>. The old CWD-relative `Path("recon") / handle`
-    # wrote a recon tree into whatever directory the operator (or a model)
-    # happened to stand in — including the package source tree.
+    # <home>/recon/<handle>, never a CWD-relative `Path("recon") / handle`
+    # that would write a recon tree into whatever directory the operator
+    # (or a model) happens to stand in — including the package source tree.
     home_env = os.environ.get("RHODAWK_HOME", "").strip()
     data_home = Path(home_env).expanduser() if home_env else Path.home() / ".rhodawk"
     if output:
@@ -1233,7 +1228,7 @@ def compile_and_save(handle_or_url: str, *, output=None,
         "manifest_sha256": manifest.manifest_sha256[:16],
         "drift_count": len(manifest.drift_audit),
     }
-    # v2.0.1: surface WHY an authenticated run fell back to keyless mode
+    # surface WHY an authenticated run fell back to keyless mode
     # (pre-redacted — HTTP status codes only, never the token itself).
     if fetched.get("auth_fallback_reason"):
         summary["auth_fallback_reason"] = fetched["auth_fallback_reason"]
@@ -1243,14 +1238,12 @@ def compile_and_save(handle_or_url: str, *, output=None,
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def flatten_cli_patterns(values) -> list:
-    """v2.3.3 (live-VPS Issue 5): normalize repeatable and/or
-    comma-separated CLI pattern flags into ONE ordered, deduplicated list.
-
-    ``rhodawk scope-compile --domain A --domain B`` used to overwrite A
-    with B (plain argparse dest semantics) — only the LAST flag value
-    survived and scope checks silently failed against the dropped
-    patterns. Accepts ``None`` (flag never given), a single string (legacy
-    comma-separated form) or a list of strings (``action="append"``):
+    """Normalize repeatable and/or
+    comma-separated CLI pattern flags into ONE ordered, deduplicated list
+    (plain argparse ``dest`` semantics keep only the LAST ``--domain`` flag
+    and silently drop the rest). Accepts ``None`` (flag never given), a
+    single string (legacy comma-separated form) or a list of strings
+    (``action="append"``):
     splits each item on commas, strips whitespace, ignores empty entries
     and deduplicates while preserving first-seen order."""
     if values is None:
@@ -1275,7 +1268,7 @@ def main(argv: list[str] | None = None) -> int:
                     "(full program URL auto-detection; authenticated REST "
                     "remains HackerOne-only).",
     )
-    # v2.3.3 (fix 5): OPTIONAL like the engine subparser — pattern mode
+    # OPTIONAL like the engine subparser — pattern mode
     # derives the handle from the first --domain value (or --handle).
     parser.add_argument("handle", nargs="?", default="",
                         help="program handle or full program URL — the "
@@ -1293,11 +1286,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="HuntDeck SQLite DB (opened read-only)")
     parser.add_argument("--bbscope-cache", default=None, dest="bbscope_cache",
                         help="bbscope '-o tu' cache for reconciliation")
-    # v2.3.2 (fix 10): pattern mode — seal a manifest for a custom /
+    # pattern mode — seal a manifest for a custom /
     # self-owned target without any platform handle. Mutually exclusive
     # with the platform branch: --domain/--patterns given ⇒ --handle names
     # the authority (default "private").
-    # v2.3.3 (fix 5): REPEATABLE — `--domain A --domain B` accumulates all
+    # REPEATABLE — `--domain A --domain B` accumulates all
     # values (each may also carry comma-separated items); the plain
     # last-flag-wins overwrite silently dropped earlier patterns.
     parser.add_argument("--domain", "--patterns", dest="patterns",
@@ -1317,7 +1310,7 @@ def main(argv: list[str] | None = None) -> int:
                              "(default: the first --domain value)")
     args = parser.parse_args(argv)
 
-    # v2.3.3: handle is now optional (pattern mode derives it) — fail with
+    # handle is now optional (pattern mode derives it) — fail with
     # one actionable line when NEITHER a handle nor patterns were given.
     if not args.patterns and not (args.handle or "").strip():
         print("scope compile failed: pass a program handle (or full program "
@@ -1348,7 +1341,7 @@ def main(argv: list[str] | None = None) -> int:
             h1scope_csv=args.h1scope_csv, huntdeck_db=args.huntdeck_db,
             bbscope_cache=args.bbscope_cache)
     except (ScopeCompilerError, ValueError) as exc:
-        # v2.2.2 P2: an upstream platform fetch failure (offline host, HTTP
+        # An upstream platform fetch failure (offline host, HTTP
         # 5xx, rate limit) must never fail silently after "[*] Compiling
         # scope..." — the human-readable reason goes to STDERR before the
         # non-zero exit; the machine-readable JSON stays on stdout for

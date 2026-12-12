@@ -1,4 +1,4 @@
-"""v2.3.3 QA — BUG-005 regression: `cerebras` and `mistral` must work across
+"""QAregression: `cerebras` and `mistral` must work across
 setup, providers, models, brain and agent.
 
 They were documented in README.md (2 of the 14 providers) and fully wired in

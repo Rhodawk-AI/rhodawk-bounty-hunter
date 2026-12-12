@@ -61,7 +61,7 @@ def _base_env(tmp_path: Path) -> dict:
     return env
 
 
-# ── Issue #1 + #2 + #3: --agent claude non-interactive / README / branding ──
+# ── --agent claude non-interactive / README / branding ──────────────────────
 
 def test_claude_install_noninteractive_exit0_no_readme_no_stale_branding(tmp_path):
     env = _base_env(tmp_path)
@@ -72,13 +72,13 @@ def test_claude_install_noninteractive_exit0_no_readme_no_stale_branding(tmp_pat
         f"exit={proc.returncode}\nSTDOUT tail:\n{proc.stdout[-800:]}\n"
         f"STDERR:\n{proc.stderr[-500:]}")
     out = proc.stdout
-    # Issue #1: stdin closed -> the Burp prompt must be skipped cleanly, not
+    # stdin closed -> the Burp prompt must be skipped cleanly, not
     # aborted by `read` at EOF under set -e.
     assert "Set up Burp MCP now?" not in out
-    # Issue #3: zero stale branding.
+    # zero stale branding.
     assert "Claude Bug Bounty" not in out
     assert "RhodawkAI Bounty Hunter for Claude Code" in out
-    # Issue #2: commands/agents installed, but never README.md.
+    # commands/agents installed, but never README.md.
     root = tmp_path / "home" / ".claude"
     installed_cmds = [p.name for p in (root / "commands").glob("*")]
     installed_agents = [p.name for p in (root / "agents").glob("*")]
@@ -87,8 +87,8 @@ def test_claude_install_noninteractive_exit0_no_readme_no_stale_branding(tmp_pat
     assert not any(n.lower() == "readme.md" for n in installed_cmds), installed_cmds
     assert not any(n.lower() == "readme.md" for n in installed_agents), installed_agents
     assert list((root / "skills").glob("*")), "skills/ empty"
-    # PreToolUse scope guard registered in settings.json (Issue #1 keeps the
-    # rest of the installer running to completion).
+    # PreToolUse scope guard registered in settings.json (the rest of the
+    # installer must keep running to completion).
     settings = json.loads((root / "settings.json").read_text(encoding="utf-8"))
     blob = json.dumps(settings.get("hooks", {}).get("PreToolUse", []))
     assert "hook_scope_guard.py" in blob
@@ -96,9 +96,9 @@ def test_claude_install_noninteractive_exit0_no_readme_no_stale_branding(tmp_pat
 
 @pytest.mark.skipif(not hasattr(pty, "openpty"), reason="pty unavailable")
 def test_claude_install_tty_eof_does_not_abort(tmp_path):
-    """Second half of Issue #1: with a TTY on stdin the Burp prompt IS shown,
-    but EOF/Ctrl+D at the prompt degrades to "no" (guarded read) instead of
-    killing the installer with exit 1."""
+    """With a TTY on stdin the Burp prompt IS shown, but EOF/Ctrl+D at the
+    prompt degrades to "no" (guarded read) instead of killing the installer
+    with exit 1."""
     env = _base_env(tmp_path)
     master, slave = pty.openpty()
     os.close(master)  # the child's read() sees EOF immediately
@@ -120,7 +120,7 @@ def test_claude_install_tty_eof_does_not_abort(tmp_path):
     assert (tmp_path / "home" / ".claude" / "settings.json").exists()
 
 
-# ── Issue #4: --agent mcp uses the managed venv, never bare system pip ──────
+# ── --agent mcp uses the managed venv, never bare system pip ────────────────
 
 def test_mcp_agent_reuses_managed_venv_no_bare_pip(tmp_path):
     # B-14: creating a real `python -m venv` needs ensurepip (python3-venv);
@@ -154,7 +154,7 @@ def test_mcp_agent_reuses_managed_venv_no_bare_pip(tmp_path):
     assert subprocess.run(
         [str(venv_dir / "bin" / "python"), "-c", "import mcp.server"],
         capture_output=True).returncode == 0
-    # Issue #4 ordering: final "Done." AFTER the reconFTW setup
+    # ordering: final "Done." AFTER the reconFTW setup
     done_at = out.find("Done. rhodawk MCP is ready:")
     rtw_at = out.find("reconFTW already present")
     assert rtw_at != -1 and done_at != -1 and rtw_at < done_at, (
@@ -179,7 +179,7 @@ def test_mcp_agent_skip_deps_still_done_after_reconftw(tmp_path):
     assert rtw_at != -1 and done_at != -1 and rtw_at < done_at
 
 
-# ── Issue #6: install_tools.sh --help / unknown flags / banner ───────────────
+# ── install_tools.sh --help / unknown flags / banner ─────────────────────────
 
 def test_install_tools_help_exit0_before_any_install(tmp_path):
     proc = subprocess.run([str(INSTALL_TOOLS), "--help"], cwd=REPO,

@@ -1,7 +1,6 @@
 """Shared helper for delimiting untrusted (target-controlled) content
-before it enters an LLM prompt. See SECURITY-REVIEW-2026-08-22.md
-finding #3 — nothing in this codebase previously distinguished trusted
-instruction text from untrusted scanned content in a prompt."""
+before it enters an LLM prompt: trusted instruction text and untrusted
+scanned content are never mixed in a prompt without an explicit boundary."""
 from __future__ import annotations
 
 import re

@@ -1,4 +1,4 @@
-"""Fix 7 red-to-green: scope compilation for Bugcrowd / Intigriti / YesWeHack.
+"""red-to-green: scope compilation for Bugcrowd / Intigriti / YesWeHack.
 
 Defect (rhodawk-blueprint.md gap #7 / mission item 7): scope compilation was
 HackerOne-only; a bugcrowd/intigriti/yeswehack handle raised
@@ -219,13 +219,13 @@ def test_hackerone_path_unchanged(monkeypatch):
     assert "platform" not in called
 
 
-# ── Issue #5 (v2.0.5): --help must document all four platforms ────────────────
+# ── --help must document all four platforms ────────────────
 
 def test_help_outputs_document_all_four_platforms(capsys, monkeypatch):
-    """Regression: PR #6 added Bugcrowd / Intigriti / YesWeHack via full-URL
-    auto-detection, but both CLI help surfaces (rhodawk scope-compile --help
-    and python3 -m rhodawk.tools.scope_compiler --help) still described the
-    command as HackerOne-only. Both must name every supported platform."""
+    """Bugcrowd / Intigriti / YesWeHack are supported via full-URL
+    auto-detection; both CLI help surfaces (rhodawk scope-compile --help
+    and python3 -m rhodawk.tools.scope_compiler --help) must name every
+    supported platform — never describe the command as HackerOne-only."""
     import engine as engine_module  # noqa: PLC0415  (pythonpath=rhodawk)
 
     # 1. module CLI: python3 -m rhodawk.tools.scope_compiler --help

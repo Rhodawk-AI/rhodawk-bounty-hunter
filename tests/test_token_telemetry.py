@@ -1,4 +1,4 @@
-"""v2.3.0 (Pillar A) — token telemetry + <$5/day budget gate tests.
+"""(Pillar A) — token telemetry + <$5/day budget gate tests.
 
 Covers:
   * 0600 token_ledger.jsonl under $RHODAWK_HOME/telemetry/ (0700 dir)
@@ -357,14 +357,14 @@ class TestTargetSlug:
         assert "/" not in target_slug("a/b/c")
 
 
-# ── Fix 5: BUDGET_HALTED banner shows the REAL rolling 24h spend ─────────────
+# ── BUDGET_HALTED banner shows the REAL rolling 24h spend ─────────────────────
 
 class TestFix5BudgetBannerRealSpend:
-    """Fix 5 live defect: the final banner printed '24h spend $0.0000 reached
-    --max-cost-usd 0.00' while the breaker's own message correctly said
-    '24h spend for 127.0.0.1_18080 is $0.0063 against --max-cost-usd
-    0.000001'. The banner must carry the REAL rolling 24h spend, and small
-    non-zero thresholds must keep up to 6 decimals."""
+    """The final banner must carry the REAL rolling 24h spend — never a
+    truncated '24h spend $0.0000 reached --max-cost-usd 0.00' that
+    contradicts the breaker's own message ('24h spend for 127.0.0.1_18080
+    is $0.0063 against --max-cost-usd 0.000001'). Small non-zero
+    thresholds must keep up to 6 decimals."""
 
     def test_format_cost_usd_small_nonzero_thresholds(self):
         from telemetry import format_cost_usd
@@ -436,7 +436,7 @@ class TestFix5BudgetBannerRealSpend:
         monkeypatch.delenv("BRAIN_PROVIDER", raising=False)
         monkeypatch.delenv("BRAIN_MODEL", raising=False)
 
-        # Ollama auto-discovery returns exactly one model (Fix 2 wiring)
+        # Ollama auto-discovery returns exactly one model
         import requests as _rq
 
         class _Resp:
@@ -474,11 +474,12 @@ class TestFix5BudgetBannerRealSpend:
         assert "--max-cost-usd $0.00." not in out  # threshold never rounds to 0.00
 
 
-# ── Fix 6: `rhodawk status` prints Token spend exactly once ──────────────────
+# ── `rhodawk status` prints Token spend exactly once ─────────────────────────
 
 class TestFix6StatusSpendPrefixOnce:
     def test_status_prints_token_spend_once(self, iso_home, monkeypatch, capsys):
-        """Live defect: 'Token spend: Token spend (last 1d): $0.0063 …'."""
+        """`rhodawk status` must print the Token spend exactly once — never
+        'Token spend: Token spend (last 1d): $0.0063 …'."""
         ledger = TokenLedger("target-com", home=iso_home)
         ledger.append(run_id="r", target="target.com", component="agent",
                       provider="deepseek", model="m", prompt_tokens=23_334,

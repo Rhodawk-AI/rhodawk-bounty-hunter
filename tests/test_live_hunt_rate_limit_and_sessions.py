@@ -1,4 +1,4 @@
-"""Live end-to-end QA fixes (PR #55) — `rhodawk-agent --target
+"""Live end-to-end QA fixes — `rhodawk-agent --target
 127.0.0.1:3028 --scope agentscope-lab --scope-lock` uncovered 3 real bugs:
 
   1. Integer rate-limit coercion for CLI scanners: agent.py exported
@@ -128,8 +128,8 @@ def _httpx_rate_limit_values(args_log: Path) -> list[str]:
 
 class TestEngineRateLimitCoercion:
     def test_env_float_5_0_coerced_to_5(self, rate_env, monkeypatch):
-        """RHODAWK_RATE_LIMIT=5.0 (what agent.py used to export) must reach
-        httpx as 5 — never as the Go-flag-invalid "5.0"."""
+        """RHODAWK_RATE_LIMIT=5.0 must reach httpx as 5 — never as the
+        Go-flag-invalid "5.0"."""
         monkeypatch.setenv("RHODAWK_RATE_LIMIT", "5.0")
         proc = run_engine(
             ["target.goodscope.example", "--scope-domain", "*.goodscope.example"])

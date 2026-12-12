@@ -1,4 +1,4 @@
-"""QA Batch 5/7 (Ubuntu 24.04) regression tests — agent / MCP / proxy.
+"""/7 (Ubuntu 24.04) regression tests — agent / MCP / proxy.
 
 Covers the 5 verified bugs reported by independent QA (`rhodawk-qa-b1`):
 
@@ -74,10 +74,10 @@ def _load_mcp_server():
         spec.loader.exec_module(mod)
     except (ImportError, SystemExit) as exc:
         # The `mcp` SDK is an OPTIONAL extra (pyproject [project.optional-
-        # dependencies].mcp since BUG-001): server.py raises SystemExit(2)
+        # dependencies].mcp): server.py raises SystemExit(2)
         # when `mcp.server.mcpserver` is absent. Swallowing the failure here
         # keeps pytest COLLECTION alive — executing server.py eagerly at
-        # module scope with the SDK missing previously aborted the whole
+        # module scope with the SDK missing would abort the whole
         # suite with INTERNALERROR (SystemExit: 2). The MCP-dependent tests
         # below skip via the module-level `mcp_server is None` mark.
         sys.modules.pop("rhodawk_mcp_server_b57", None)
@@ -372,7 +372,8 @@ class TestB604ResumeAndListModels:
 
     def test_list_models_provider_error_exits_1(self, monkeypatch, tmp_path,
                                                 capsys):
-        """THE B6-04 symptom: an HTTP 401 used to print '(0)' and exit 0."""
+        """A provider HTTP 401 must exit 1 with an error — never print
+        '(0)' and exit 0."""
 
         class _FailingClient:
             provider = "groq"

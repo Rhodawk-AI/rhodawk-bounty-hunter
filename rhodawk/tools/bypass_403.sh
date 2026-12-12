@@ -33,7 +33,7 @@ done
 
 [ -z "$URL" ] && [ -z "$LIST" ] && { err "url or -l <file> required"; exit 2; }
 
-# ── Fail-closed scope gate (R-16) ────────────────────────────────────────────
+# ── Fail-closed scope gate ────────────────────────────────────────────
 # Same manifest contract as recon_engine.sh / vuln_scanner.sh: $RHODAWK_SCOPE_MANIFEST
 # or a resolvable compiled_scope.json must pass SHA-256 verification (a missing
 # or tampered manifest is exit 3 + JSONL audit), and the target must be inside

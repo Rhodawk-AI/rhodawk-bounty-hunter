@@ -27,9 +27,9 @@ networks:
       config:
         # 10.208.0.0/24 sits OUTSIDE Docker's default auto-IPAM address pool
         # (172.17.0.0/16 .. 172.31.0.0/16): on hosts that already run many
-        # Docker networks the old 172.28.0.0/16 default collided with
-        # existing pools ("invalid pool request: Pool overlaps with other
-        # one on this address space"). Still 100% configurable via
+        # Docker networks, a default-pool subnet can collide with existing
+        # pools ("invalid pool request: Pool overlaps with other one on this
+        # address space"). Still 100% configurable via
         # $RHODAWK_PROXY_SUBNET / $RHODAWK_PROXY_IP / --subnet.
         - subnet: ${RHODAWK_PROXY_SUBNET:-10.208.0.0/24}
   egress_net:
@@ -84,9 +84,9 @@ services:
       - "${RHODAWK_PROXY_SOCKS_PORT:-1080}"
     # Fail-closed health gate: Healthy ONLY when (1) ALL THREE planes are
     # listening (HTTP :8080, DNS :53 TCP, SOCKS5 :1080), (2) the PUBLIC CA
-    # cert exists, is non-empty AND contains real PEM content
-    # (v2.3.4 QA: a non-empty garbage/stale file must never pass — curl in
-    # the runner would die with rc=77 / CURLE_SSL_CACERT_BADFILE), AND (3)
+    # cert exists, is non-empty AND contains real PEM content (a non-empty
+    # garbage/stale file must never pass — curl in the runner would die with
+    # rc=77 / CURLE_SSL_CACERT_BADFILE), AND (3)
     # the hash-chained audit ledger exists and is non-empty — i.e. the
     # 3-plane supervisor actually initialized (a bare mitmdump without the
     # enforcement addon, or a supervisor missing one plane, must never
@@ -108,7 +108,7 @@ services:
     container_name: ${RHODAWK_ENCLAVE_PROJECT:-rhodawk-enclave}-runner
     user: "${RHODAWK_RUNNER_USER:-10002:10002}"
     # `docker compose exec` does NOT run ENTRYPOINT, so every proxy/CA env
-    # var is set HERE (live-Docker Fix 1): every `rhodawk proxy exec -- <cmd>`
+    # var is set HERE: every `rhodawk proxy exec -- <cmd>`
     # inherits them automatically. All values derive from the same
     # $RHODAWK_PROXY_IP / $RHODAWK_PROXY_PORT knobs as scope-proxy above.
     init: true
@@ -154,7 +154,7 @@ services:
       - ALL
     restart: "no"
 
-  # v2.2.0: the FULL reconFTW runner (profile "reconftw"). Attached ONLY to
+  # the FULL reconFTW runner (profile "reconftw"). Attached ONLY to
   # pentest_net (internal: true) — every packet crosses the 3-plane PEP:
   #   HTTP/HTTPS :8080 (HTTP_PROXY/HTTPS_PROXY), Scoped DNS :53 (dns:),
   #   Scoped SOCKS5 :1080 (ALL_PROXY socks5:// / proxychains.conf).
@@ -165,7 +165,7 @@ services:
       context: ${RHODAWK_BUILD_CONTEXT:-../..}
       dockerfile: docker/enclave/Dockerfile.reconftw
       args:
-        # v2.3.2: digest-pinned default (see Dockerfile.reconftw header).
+        # digest-pinned default (see Dockerfile.reconftw header).
         RECONFTW_IMAGE: "${RHODAWK_RECONFTW_IMAGE:-six2dez/reconftw:main@sha256:77d70fa6452db6603eb1f001f92547a1ad8a7240c2e57bd4ad196a66865e73c7}"
     image: ${RHODAWK_RECONFTW_RUNNER_IMAGE:-rhodawk-enclave-reconftw:latest}
     container_name: ${RHODAWK_ENCLAVE_PROJECT:-rhodawk-enclave}-reconftw

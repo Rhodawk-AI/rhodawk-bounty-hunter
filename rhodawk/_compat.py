@@ -1,22 +1,19 @@
-"""_compat.py — v2.0.0 rename compatibility helpers.
+"""_compat.py — rename compatibility helpers.
 
 Two jobs, both tiny and side-effect-light:
 
 1. ``get_env(new_name, *legacy_names, default=None)`` — read a ``RHODAWK_*``
-   environment variable first; if unset, probe the pre-2.0 variable families
-   this release renamed (the long package-prefix family and the short
-   ``BB``-derived families) and honor the first hit with a ONE-LINE stderr
-   deprecation notice (printed once per legacy name per process). The
-   retired prefixes are plain explicit constants below (B-10: the previous
-   fragment-assembly and its "branding gate scans for them verbatim"
-   rationale were brittle and false — the only branding gate in the repo
-   scans for the retired product NAME, never these env-var prefixes).
+   environment variable first; if unset, probe the legacy variable families
+   (the long package-prefix family and the short ``BB``-derived families)
+   and honor the first hit with a ONE-LINE stderr deprecation notice (printed
+   once per legacy name per process). The retired prefixes are plain explicit
+   constants below.
 
 2. ``ensure_home_migrated()`` — one-time data-directory migration from the
-   pre-2.0 ``~/.<old-name>/`` home to ``~/.rhodawk/`` (chmod 700 dir / 600
+   legacy ``~/.<old-name>/`` home to ``~/.rhodawk/`` (chmod 700 dir / 600
    files enforced after the move). Idempotent: no-op when the legacy
-   directory is absent or the new one already exists. The tightening pass
-   never touches symlinks (chmod would follow them) and never touches any
+   directory is absent or the new one already exists. The migration never
+   touches symlinks (chmod would follow them) and never touches any
    ``venv/`` subtree — the standalone-install venv must keep its +x bits —
    nor any ``hooks/`` subtree, which holds the durable PreToolUse
    scope-guard copy (mode 0700, needs its +x to keep gating tool calls),
@@ -32,14 +29,12 @@ import shutil
 import sys
 from pathlib import Path
 
-# B-10: the pre-2.0 prefixes, spelled out explicitly. These strings are only
-# ever USED to look up legacy environment variables and the legacy data
-# directory — no branding gate in this repository forbids them (the single
-# static branding check, tests/test_install_polish.py, scans for the retired
-# product NAME only). The old "".join(fragment) assembly made the table hard
-# to read and audit for no protective effect.
+# The legacy prefixes, spelled out explicitly. These strings are only used to
+# look up legacy environment variables and the legacy data directory — the
+# static branding check (tests/test_install_polish.py) scans for the retired
+# product NAME only.
 _OLD_PKG_PREFIX = "BUGHUNTER"
-# Historical short families (three spellings were in use before the collapse).
+# Legacy short families — all three spellings remain honored.
 _OLD_SHORT_PREFIXES = (
     "BBHUNT_",
     "BBHUNTER_",
@@ -50,7 +45,7 @@ _NOTIFIED: set[str] = set()
 
 
 def _legacy_candidates(new_name: str) -> list[str]:
-    """Derive the pre-2.0 spellings of a RHODAWK_* variable name."""
+    """Derive the legacy spellings of a RHODAWK_* variable name."""
     prefix = "RHODAWK_"
     if not new_name.startswith(prefix):
         return []
@@ -73,7 +68,7 @@ def get_env(new_name: str, *legacy_names: str, default=None):
         if value is not None:
             if legacy not in _NOTIFIED:
                 _NOTIFIED.add(legacy)
-                print(f"[rhodawk] env var {legacy} is deprecated since v2.0.0 "
+                print(f"[rhodawk] env var {legacy} is deprecated "
                       f"— use {new_name}", file=sys.stderr)
             return value
     return default
@@ -83,9 +78,10 @@ def data_home() -> Path:
     """The shared runtime data home: ``$RHODAWK_HOME`` when set, else
     ``~/.rhodawk``.
 
-    Single authority for every subsystem that writes runtime data (v2.1.0: the proxy audit chain, CA dirs and enclave state all derive
-    their paths from here — no module may hardcode ``/root/.rhodawk`` or any
-    other absolute home). Mirrors ``engine._data_home()`` and
+    Single authority for every subsystem that writes runtime data: the proxy
+    audit chain, CA dirs and enclave state all derive their paths from here
+    — no module may hardcode ``/root/.rhodawk`` or any other absolute home.
+    Mirrors ``engine._data_home()`` and
     ``credentials.vault_dir()``; kept here so low-level modules that must not
     import the engine (rhodawk/proxy/config.py, rhodawk/proxy/audit.py)
     share the exact same contract without a circular import.
@@ -97,7 +93,7 @@ def data_home() -> Path:
 
 
 def ensure_home_migrated() -> None:
-    """Migrate the pre-2.0 data home to ~/.rhodawk once (best effort)."""
+    """Migrate the legacy data home to ~/.rhodawk once (best effort)."""
     home = Path.home()
     legacy = home / ("." + _OLD_PKG_PREFIX.lower())  # .bughunter
     new = home / ".rhodawk"
@@ -114,33 +110,19 @@ def ensure_home_migrated() -> None:
         try:
             os.chmod(new, 0o700)
             for child in new.rglob("*"):
-                # P0 fix (v2.0.5): NEVER chmod() a symlink — os.chmod follows
-                # links, so this walk re-permissioned the TARGET of e.g.
+                # NEVER chmod a symlink — os.chmod follows links, so
+                # chmodding here would re-permission the TARGET of e.g.
                 # venv/bin/python3 -> /usr/bin/python3.
                 if child.is_symlink():
                     continue
-                # P0 fix (v2.0.5): the standalone-install venv under the data
-                # home (~/.rhodawk/venv) is program data, not secrets. The old
-                # blanket 0o600 here stripped +x from venv/bin/* and the
-                # installed CLI self-destructed on its next startup
-                # (`rhodawk status` ok, then `rhodawk doctor` -> exit 126).
-                # Skip every venv subtree; wherever it appears.
-                # Layer 1 polish (audit item 3): hooks/ holds the durable
-                # PreToolUse scope-guard copy (0700, needs +x) — same
-                # program-data reasoning, same skip.
-                # Root-host enclave fix: ~/.rhodawk/proxy/ is owned and
-                # permissioned by rhodawk/proxy/enclave.py, which enforces
-                # EXACT per-subdirectory modes — ca-priv/ 0700/0600, audit/
-                # 0700/0600, runner-home/ 0700, ca-pub/ 0755/0644, staging/
-                # 0755/0644. ca-pub (the CA cert every scoped runner reads)
-                # and staging/compiled_scope.json (read by the non-root
-                # runner uid) are deliberately world-readable; the blanket
-                # 0700/0600 here locked them down, and on root hosts every
-                # `rhodawk proxy exec` (which calls this on startup) then
-                # locked the non-root runner (e.g. uid=10002) out of its own
-                # CA cert and compiled scope. enclave.py re-asserts its own
-                # modes on every proxy op, so leave the whole proxy/ tree
-                # alone here.
+                # The standalone-install venv under the data home
+                # (~/.rhodawk/venv) is program data, not secrets — it must
+                # keep its +x bits. hooks/ holds the durable PreToolUse
+                # scope-guard copy (0700, needs +x) — same program-data
+                # reasoning. ~/.rhodawk/proxy/ is owned by enclave.py, which
+                # enforces exact per-subdirectory modes (incl. world-readable
+                # ca-pub/ and staging/ for the non-root runner uid) — leave
+                # all three subtrees alone here.
                 rel_parts = child.relative_to(new).parts
                 if "venv" in rel_parts \
                         or "hooks" in rel_parts \

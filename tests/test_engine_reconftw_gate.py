@@ -1,8 +1,8 @@
-"""D4 (v2.2.1) regression — an explicit ``--engine reconftw`` passed
-WITHOUT ``--sandbox`` (and without $RHODAWK_SANDBOX=1) used to be silently
-ignored: the native pipeline ran and exited 0, the exact opposite of the
-containment the operator asked for. Both ``rhodawk recon`` and
-``rhodawk hunt`` must now fail closed BEFORE any scope resolution or
+"""D4 regression — an explicit ``--engine reconftw`` passed
+WITHOUT ``--sandbox`` (and without $RHODAWK_SANDBOX=1) must never be
+silently ignored: the native pipeline would run and exit 0, the exact
+opposite of the containment the operator asked for. Both ``rhodawk recon``
+and ``rhodawk hunt`` must fail closed BEFORE any scope resolution or
 spawn: exit 2 + a clear remediation line on stderr."""
 import argparse
 import os

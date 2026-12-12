@@ -1,4 +1,4 @@
-"""v2.0.6 final blind-audit regression tests (B-1, B-3, B-7, B-9, B-10).
+"""final blind-audit regression tests (B-1, B-3, B-7, B-9, B-10).
 
 Covers the six defects closed after the second (blind) audit pass:
 

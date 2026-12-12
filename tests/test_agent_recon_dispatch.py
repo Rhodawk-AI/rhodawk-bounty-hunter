@@ -1,11 +1,11 @@
-"""D1 (v2.2.1) regression — the ReAct agent's run_recon dispatch passes
+"""D1 regression — the ReAct agent's run_recon dispatch passes
 max_urls=<int> to tools.hunt.run_recon.
 
-The production signature used to be
-``run_recon(domain, quick=False, scope_lock=False)``, so EVERY agent
-run_recon call raised ``TypeError: run_recon() got an unexpected keyword
-argument 'max_urls'`` (agent.py dispatches ``h.run_recon(domain,
-scope_lock=..., max_urls=...)``).
+The production ``run_recon`` signature must accept ``max_urls`` (agent.py
+dispatches ``h.run_recon(domain,
+scope_lock=..., max_urls=...)``); a signature lacking it raises
+``TypeError: run_recon() got an unexpected keyword
+argument 'max_urls'`` on every agent run_recon call.
 
 The stub below mirrors the REAL production signature (no ``**kwargs``) so
 any future argument-name drift between agent.py and tools/hunt.py fails

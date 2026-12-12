@@ -6,7 +6,7 @@
 #
 # Why not pydictor in this script: pydictor shines with social/OSINT inputs
 # (birthdays, employee names, internal project codes). With only website-crawled
-# words it overlaps hashcat rules. PR #3 will wire pydictor into the OSINT path.
+# words it overlaps hashcat rules. pydictor fits the OSINT path instead.
 #
 # Usage:
 #   tools/wordlist_engine.sh <target>
@@ -99,7 +99,7 @@ if [ ! -f "$RULE_FILE" ]; then
 fi
 
 # Output layout — fits existing recon/<target>/ convention
-# ── Fail-closed scope gate (R-16) ────────────────────────────────────────────
+# ── Fail-closed scope gate ────────────────────────────────────────────
 # Same manifest contract as recon_engine.sh: a resolvable compiled_scope.json
 # must pass SHA-256 verification before generation runs for the target
 # (missing/tampered = exit 3 + JSONL audit).
@@ -188,7 +188,7 @@ printf "  %-12s %d words   %s\n" "Cleaned:" "$CLEAN_COUNT" "$CLEAN"
 printf "  %-12s %d candidates   %s\n" "Ranked:" "$RANKED_COUNT" "$RANKED"
 echo ""
 echo "  Next steps:"
-echo "    - PR #4 will filter via HIBP k-anonymity (rank by leak prevalence)"
-echo "    - Feed straight to spray (after PR #5):"
+echo "    - /breach-check filters via HIBP k-anonymity (rank by leak prevalence)"
+echo "    - Feed straight to spray:"
 echo "        trevorspray --passes $RANKED -u <login-url> --delay 1800"
 echo "============================================="

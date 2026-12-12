@@ -1,4 +1,4 @@
-"""Tests for the MCP runtime's reconFTW delegation (Fix 3).
+"""Tests for the MCP runtime's reconFTW delegation.
 
 `rhodawk mcp serve` is the 4th runtime. run_rtw_capability must:
 - go through the SAME PolicyEngine gate as every other active MCP tool

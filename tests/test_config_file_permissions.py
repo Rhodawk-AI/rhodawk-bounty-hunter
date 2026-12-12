@@ -15,7 +15,7 @@ import engine
 class TestConfigFilePermissions:
     def test_saved_config_is_owner_only_readable(self, tmp_path, monkeypatch):
         fake_config = tmp_path / "config.json"
-        # v2.2.2: save_config honors $RHODAWK_CONFIG_FILE (engine/brain path
+        # save_config honors $RHODAWK_CONFIG_FILE (engine/brain path
         # parity) — point the override at the test fixture path.
         monkeypatch.setenv("RHODAWK_CONFIG_FILE", str(fake_config))
         engine.save_config({"ANTHROPIC_API_KEY": "sk-test"})

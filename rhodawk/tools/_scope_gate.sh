@@ -2,7 +2,7 @@
 # =============================================================================
 # _scope_gate.sh — shared fail-closed scope gate for the active shell tools.
 #
-# Sourced (never executed). Mirrors recon_engine.sh's Commit 3 gate so every
+# Sourced (never executed). Mirrors recon_engine.sh's pre-flight gate so every
 # downstream scanner inherits the same contract:
 #
 #   rhodawk_scope_gate_init <recon_dir_or_""> <target_or_"">
@@ -11,7 +11,7 @@
 #         2. <recon_dir>/scope/compiled_scope.json (session artifact);
 #         3. ${RHODAWK_HOME:-~/.rhodawk}/recon/<target>/scope/compiled_scope.json
 #            (target-derived default, same keying as rtw_adapter.manifest_path);
-#         4. v2.0.7: the shared Python resolver
+# 4. the shared Python resolver
 #            (scope_checker.py --resolve-manifest <target>) — auto-matches the
 #            UNIQUE compiled manifest covering the target under
 #            ${RHODAWK_HOME:-~/.rhodawk}, so `scope-compile <handle>` +
@@ -69,10 +69,10 @@ _rhodawk_scope_audit_block() {
 
 rhodawk_scope_gate_init() {
     _SCOPE_GATE_TARGET="${2:-}"
-    # Worker-scope seam (live ephemeral-worker fix): list-mode invocations
+    # Worker-scope seam: list-mode invocations
     # (param_discovery.sh -l <file>, secrets_hunter.sh --js-bundle <dir>,
-    # cve_scan.sh pass "" as the target) previously resolved NOTHING and the
-    # gate fail-closed with `target '<none>'` even though the parent
+    # cve_scan.sh pass "" as the target) would resolve NOTHING and the
+    # gate would fail closed with `target '<none>'` even though the parent
     # (rhodawk-agent / engine.py) had verified a compiled manifest. Fall back
     # to the normalized run target the parent exports as RHODAWK_TARGET
     # (flows through safe_scanner_env()). No security change: the target only
@@ -85,7 +85,7 @@ rhodawk_scope_gate_init() {
     _SCOPE_GATE_MANIFEST="${RHODAWK_SCOPE_MANIFEST:-}"
     _SCOPE_GATE_ACTIVE=0
 
-    # v2.1.4 Bug #2: link-local / cloud metadata targets are forbidden scan
+    # link-local / cloud metadata targets are forbidden scan
     # targets on EVERY gate — 169.254.0.0/16 (cloud metadata), fe80::/10,
     # fd00:ec2::254 and metadata.google.internal are hard-blocked here too
     # (0 probes), even when a manifest/env authority names them. The only
@@ -129,7 +129,7 @@ rhodawk_scope_gate_init() {
     fi
     if [ -z "$_SCOPE_GATE_MANIFEST" ] && [ -n "$_SCOPE_GATE_TARGET" ] \
         && command -v python3 >/dev/null 2>&1; then
-        # v2.0.7 P0: same shared resolver recon_engine.sh uses — scope-compile
+        # Same shared resolver recon_engine.sh uses — scope-compile
         # keys manifests by program handle while scanners often only know the
         # session target, so auto-match the unique manifest covering the
         # target under $RHODAWK_HOME. Exit 0 = resolved; 2 = none (fall

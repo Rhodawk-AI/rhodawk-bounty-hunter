@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """reconftw_compiler.py — deterministic manifest-to-reconFTW bundle
-compiler (v2.2.0, Component 2B).
+compiler.
 
 Transforms a SHA-256-verified ``CompiledScopeManifest`` into a locked,
 self-contained reconFTW run bundle under
@@ -126,12 +126,10 @@ ACTIVE_EXPLOIT_MODULES = ("VULNS_GENERAL", "SQLI", "XSS", "SSRF_CHECKS",
 _RATE_KEYS = ("HTTPX_RATELIMIT", "FFUF_RATE", "NUCLEI_RATELIMIT",
               "KATANA_RATELIMIT")
 
-# v2.3.3 (live-VPS Issue 3): upstream reconftw.cfg ships SUBBRUTE=true (and
+# Upstream reconftw.cfg ships SUBBRUTE=true (and
 # SUBPERMUTE/SUBREGEXPERMUTE=true) with DNSX_THREADS=100 / DNSX_RATE_LIMIT=500
-# and a 6h DNS_BRUTE_TIMEOUT. Against the enclave's SINGLE Plane-2 DNS
-# forwarder that is an unbounded multi-hour hammer (live: `timeout -k 10s 6h
-# dnsx ... -t 100 -rl 500` spun at 5% CPU with ZERO audit-chain DNS queries
-# while the run hung forever at `RUN sub_brute`). Heavy DNS bruteforce /
+# and a 6h DNS_BRUTE_TIMEOUT — against the enclave's SINGLE Plane-2 DNS
+# forwarder that is an unbounded multi-hour hammer. Heavy DNS bruteforce /
 # permutation loops are therefore OFF by default and strictly capped when
 # explicitly opted in via RHODAWK_RECONFTW_ENABLE_SUBBRUTE=1.
 SUBBRUTE_ENV = "RHODAWK_RECONFTW_ENABLE_SUBBRUTE"
@@ -166,14 +164,13 @@ class ReconftwBundle:
     disabled_modules: tuple = ()
     manifest_sha256: str = ""
     max_rps: float = 5.0
-    # v2.3.3 (live-VPS Issue 3): heavy DNS bruteforce state — False unless
+    # Heavy DNS bruteforce state — False unless
     # RHODAWK_RECONFTW_ENABLE_SUBBRUTE=1 was set at compile time.
     subbrute_enabled: bool = False
-    # v2.3.2 fix (live-VPS): reconftw.sh validates -i/-x with a MIME/text
+    # reconftw.sh validates -i/-x with a MIME/text
     # check (`file`) that FAILS on 0-byte files ("inode/x-empty") BEFORE
-    # Phase 0. A manifest with exclude_patterns=[] produced a 0-byte
-    # out_of_scope.txt and every run died with "[FAIL] Out of Scope file is
-    # not a text file" (rc=3). The artifact is still written on disk (audit
+    # Phase 0, so an empty pattern list must never put a 0-byte file on the
+    # argv. The artifact is still written on disk (audit
     # trail); the flag only controls whether it is PASSED on the argv —
     # scope stays fully enforced via the 3-plane PEP + recon_fusion.
     pass_in_scope_file: bool = True
@@ -191,27 +188,23 @@ class ReconftwBundle:
                       base_dir: str | Path | None = None) -> list:
         """The canonical reconftw.sh argument vector for this bundle.
 
-        ``base_dir`` (v2.3.2 Live-Docker): rewrites the bundle-internal file
+        ``base_dir``: rewrites the bundle-internal file
         references to the path the files live at WHERE THE ARGV IS USED
         (the in-container mount) while keeping the host-side defaults.
 
-        v2.3.2 fix (live-VPS): ``-i`` / ``-x`` are passed ONLY when the
+        ``-i`` / ``-x`` are passed ONLY when the
         underlying pattern list is non-empty — upstream validates them with
-        a MIME/text check that fails on 0-byte files, so an empty
-        ``manifest.exclude_patterns`` crashed the run before Phase 0. The
+        a MIME/text check that fails on 0-byte files. The
         files themselves always stay on disk.
 
-        v2.3.3 fix (live-VPS Issue 4): ``-o`` is NEVER passed. Upstream
+        ``-o`` is NEVER passed. Upstream
         modules/modes.sh calls core.sh output() (``cp -r`` + ``rm -rf`` of
         the /reconftw/Recon/<domain> workspace) BEFORE build_hotlist,
         the RESULTS summary, write_perf_summary (.log/) and
-        generate_consolidated_report (report/) run — so passing ``-o`` deleted
-        the workspace out from under those writers ("mkdir: cannot create
-        directory '.tmp'", "hotlist.txt: No such file or directory",
-        ".log/perf_summary.json: No such file or directory",
-        "[FAIL] Failed to create directories: report") and the RESULTS
-        summary read the already-deleted tree (Subdomains: 0 / Web hosts: 0
-        → EMPTY_SURFACE). Without ``-o`` reconftw.sh keeps its default
+        generate_consolidated_report (report/) run — passing ``-o`` would
+        delete the workspace out from under those writers and the RESULTS
+        summary would read the already-deleted tree (Subdomains: 0 / Web
+        hosts: 0 → EMPTY_SURFACE). Without ``-o`` reconftw.sh keeps its default
         workspace intact for the WHOLE run; the enclave entrypoint shim
         syncs that workspace into the bind-mounted bundle output dir after
         reconftw.sh exits (RHODAWK_RECONFTW_OUTPUT_DIR, set by
@@ -276,18 +269,18 @@ def _render_cfg(bundle_meta: dict) -> str:
         "# ── containment: the 3-Plane PEP is the ONLY egress route ──",
         f"PROXY=true",
         f"proxy_url={_quote(bundle_meta['proxy_url'])}",
-        # v2.3.2 (live-VPS P0): upstream reconftw.cfg documents proxy_url as
+        # Upstream reconftw.cfg documents proxy_url as
         # Burp-REPLAY-only — "does not carry scan traffic". The actual scan
         # transport is proxychains, gated by PROXYCHAINS=true: without it,
-        # every proxychains-wrapped tool inside the air-gapped runner tried
-        # DIRECT egress on internal pentest_net and failed. PROXYCHAINS_CONF
+        # every proxychains-wrapped tool inside the air-gapped runner tries
+        # DIRECT egress on internal pentest_net and fails. PROXYCHAINS_CONF
         # stays empty so proxychains' default lookup honors the
         # PROXYCHAINS_CONF_FILE the entrypoint shim exports (the locked
         # bundle conf: strict_chain → socks5 PEP:1080, proxy_dns).
         "PROXYCHAINS=true",
         'PROXYCHAINS_BIN=""',
         'PROXYCHAINS_CONF=""',
-        # v2.3.2: pin DNS resolver selection to dnsx (Plane 2) — upstream's
+        # pin DNS resolver selection to dnsx (Plane 2) — upstream's
         # "auto" mode calls _is_behind_nat() (undefined in the pinned
         # revision → "command not found" → DEGRADED runs); the enclave also
         # ships a build-time stub, this cfg key removes the caller entirely.
@@ -306,12 +299,12 @@ def _render_cfg(bundle_meta: dict) -> str:
         f"resolvers={_quote(bundle_meta['resolvers_path'])}",
         f"resolvers_trusted={_quote(bundle_meta['resolvers_trusted_path'])}",
         "",
-        "# ── heavy DNS bruteforce: OFF by default (v2.3.3 live-VPS Issue 3) "
+        "# ── heavy DNS bruteforce: OFF by default "
         "──",
         "# The ONLY resolver is the single Plane-2 forwarder — upstream's",
         "# SUBBRUTE=true + DNSX_THREADS=100 + DNSX_RATE_LIMIT=500 + a 6h",
-        "# DNS_BRUTE_TIMEOUT hammered it with the full upstream wordlist and",
-        "# stalled every -r/-z run at `RUN sub_brute` for hours. Opt in with",
+        "# DNS_BRUTE_TIMEOUT would hammer it with the full upstream wordlist.",
+        "# Opt in with",
         f"# {SUBBRUTE_ENV}=1 (caps below stay in force).",
         f"SUBBRUTE={'true' if bundle_meta['subbrute_enabled'] else 'false'}",
         "SUBPERMUTE=false",
@@ -324,7 +317,7 @@ def _render_cfg(bundle_meta: dict) -> str:
         f"DNS_BRUTE_TIMEOUT={bundle_meta['dns_brute_timeout']}",
         f"DNS_RESOLVE_TIMEOUT={bundle_meta['dns_resolve_timeout']}",
         "",
-        "# ── probe routing through Plane 1 (v2.3.3 follow-up) ──",
+        "# ── probe routing through Plane 1 ──",
         "# favirecon_tech honors FAVIRECON_PROXY explicitly (unlike httpx/",
         "# katana/subfinder/nuclei, whose proxy wiring comes from the",
         "# entrypoint shim's $HOME/.config/<tool>/config.yaml files) —",
@@ -389,7 +382,7 @@ def compile_bundle(manifest_path, target: str,
     path: missing/tampered manifest, metadata target, out-of-scope target,
     missing policy overlay.
 
-    ``container_base`` (Live-Docker Fix 2, v2.2.0): when the bundle is
+    ``container_base``: when the bundle is
     compiled FOR a container run, the run dir is bind-mounted at a
     DIFFERENT absolute path inside the container (the runner data mount
     root is the container's $RHODAWK_HOME). Pass that in-container run-dir
@@ -433,7 +426,7 @@ def compile_bundle(manifest_path, target: str,
         raise ReconftwCompilerError(
             "no target given — reconftw -d requires the verified root "
             "target", RECONFTW_EXIT_MANIFEST)
-    # v2.3.2 (fix 8 / hidden issue H4): normalize scheme://user@host:port/
+    # / hidden issue H4): normalize scheme://user@host:port/
     # path inputs. The old code evaluated scope as
     # f"https://{raw_target}/" — for `http://127.0.0.1:18080` that rendered
     # the nonsense URL "https://http://127.0.0.1:18080/" (guaranteed
@@ -529,7 +522,7 @@ def compile_bundle(manifest_path, target: str,
 
     max_rps = float(manifest.max_rps or 5.0)
     rate_cap = max(1, int(math.floor(max_rps))) if max_rps > 0 else 1
-    # v2.3.3 (Issue 3): subbrute opt-in + conservative caps for the single
+    # subbrute opt-in + conservative caps for the single
     # Plane-2 forwarder (env flag ONLY — never a CLI default).
     subbrute_enabled = os.environ.get(SUBBRUTE_ENV, "").strip().lower() \
         in ("1", "true", "yes", "on")
@@ -551,7 +544,7 @@ def compile_bundle(manifest_path, target: str,
         "target": scope_target,
         "mode": mode,
         "proxy_url": f"http://{pep_ip}:{http_port}/",
-        # v2.3.3 follow-up: Plane 1 URL for favirecon's FAVIRECON_PROXY
+        # Plane 1 URL for favirecon's FAVIRECON_PROXY
         # (no trailing slash — upstream cfg example form).
         "favirecon_proxy": f"http://{pep_ip}:{http_port}",
         "resolvers_path": resolvers_ref,
@@ -671,7 +664,7 @@ def main(argv=None) -> int:
         if bundle.disabled_modules:
             print(f"    modules disabled: "
                   f"{', '.join(bundle.disabled_modules)}")
-        # v2.3.3 (Issue 3): always surface the heavy-DNS-bruteforce state so
+        # always surface the heavy-DNS-bruteforce state so
         # operator behavior is 100% transparent. (Computed OUTSIDE the
         # f-string — multiline expressions inside braces are a PEP 701
         # py3.12-only syntax and SyntaxError on 3.10/3.11.)

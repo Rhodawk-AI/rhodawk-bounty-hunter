@@ -211,7 +211,7 @@ def test_email_change_race(token: str, email1: str, email2: str, count: int = 10
 
 def main():
     parser = argparse.ArgumentParser(description="HackerOne Race Condition Tester")
-    # Audit R-08: env fallback so tokens stay off the command line (`ps`).
+    # Env fallback so tokens stay off the command line (`ps`).
     parser.add_argument("--token-a", default=os.environ.get("RHODAWK_H1_TOKEN_A"),
                         help="Account A Bearer token (or set RHODAWK_H1_TOKEN_A)")
     parser.add_argument("--token-b", default=os.environ.get("RHODAWK_H1_TOKEN_B"),

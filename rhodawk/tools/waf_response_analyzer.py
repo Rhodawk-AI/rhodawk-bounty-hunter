@@ -358,9 +358,8 @@ _INSECURE_CTX: ssl.SSLContext | None = None
 
 def _insecure_ssl_context() -> ssl.SSLContext:
     """Despite the legacy name (kept to avoid touching call sites), this
-    now returns a normal verifying context. It used to disable
-    verification unconditionally — see SECURITY-REVIEW-2026-08-22.md
-    finding #9 — which exposed every fetched WAF response to MITM."""
+    returns a normal verifying context — every fetched WAF response stays
+    TLS-verified against MITM."""
     global _INSECURE_CTX
     if _INSECURE_CTX is None:
         _INSECURE_CTX = ssl.create_default_context()

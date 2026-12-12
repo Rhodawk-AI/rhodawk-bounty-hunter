@@ -1,4 +1,4 @@
-"""v2.3.0 (Pillar A) — multi-provider agent contract tests.
+"""(Pillar A) — multi-provider agent contract tests.
 
 Covers:
   * test_zero_ghost_tools — reflection over 100% of agent.py::TOOLS:
@@ -206,7 +206,7 @@ class TestZeroGhostTools:
             # module owns the signature; excluded from the hunt check here.
             "run_rtw_capability": ("skip", ""),
         }
-        # QA batch 8 (Finding 3): schema kwargs consumed by
+        # (Finding 3): schema kwargs consumed by
         # ToolDispatcher.dispatch() itself — never forwarded to the hunt
         # backing callable. run_recon's `force` bypasses the freshness gate
         # before h.run_recon(...) is (or isn't) called.
@@ -295,8 +295,8 @@ class TestZeroGhostTools:
         assert not failures, "dispatch failures:\n" + "\n".join(failures)
 
     def test_vuln_scan_accepts_full_kwarg(self, fake_hunt, memory, checker):
-        """The original v2.2.2 bug: dispatch('run_vuln_scan', {'full': True})
-        raised TypeError — must now reach hunt.run_vuln_scan(..., full=True)."""
+        """dispatch('run_vuln_scan', {'full': True}) must reach
+        hunt.run_vuln_scan(..., full=True) — never raise TypeError."""
         dispatcher = ToolDispatcher("target.com", memory, scope_checker=checker)
         result = dispatcher.dispatch("run_vuln_scan", {"full": True})
         assert "raised exception" not in result
@@ -814,7 +814,7 @@ class TestScopeProxySandboxWiring:
         assert checker.is_in_scope("https://sub.target.com")
         assert not checker.is_in_scope("https://blog.target.com")
         assert checker.manifest_sha256  # attached by from_manifest
-        # manifest max_rps auto-populated for child scanners — PR #55: as an
+        # manifest max_rps auto-populated for child scannersas an
         # INTEGER ceiling (2.5 -> 3), because httpx -rate-limit / ffuf -rate
         # are Go flag ints that reject float strings like "2.5"
         assert os.environ.get("RHODAWK_RATE_LIMIT") == "3"
@@ -938,10 +938,10 @@ class TestScopeProxySandboxWiring:
         assert "SKIPPED" in runner("read_recon_summary", {}, "target.com")
 
 
-# ── 8. v2.3.0 live-VPS verification fixes 1–4 ────────────────────────────────
+# ── 8. Metadata & envelope-framing gates ─────────────────────────────────────
 
 class TestFix1UnconditionalMetadataBlock:
-    """Fix 1: 169.254.0.0/16 / fe80::/10 / fd00:ec2::254 /
+    """169.254.0.0/16 / fe80::/10 / fd00:ec2::254 /
     metadata.google.internal are refused at startup — scope or no scope —
     BEFORE any session directory exists (audit row + SCOPE REFUSED + exit 3).
     Live defect: `rhodawk-agent --target 169.254.169.254 --max-steps 1`
@@ -1008,7 +1008,7 @@ class TestFix1UnconditionalMetadataBlock:
 
 
 class TestFix2OllamaEmptyModelFailFast:
-    """Fix 2: Ollama reachable with NO pulled models must fail fast (exit 1,
+    """Ollama reachable with NO pulled models must fail fast (exit 1,
     actionable guidance, no session dir) instead of booting the loop with
     model="" → HTTP 400 {"error": "model is required"} → exit 0. A Step-1
     fatal provider error must also never exit 0."""
@@ -1127,7 +1127,7 @@ class TestFix2OllamaEmptyModelFailFast:
 
 
 class TestFix3SharedSlugNormalizer:
-    """Fix 3: one shared slug (127.0.0.1:18080 → 127.0.0.1_18080) across
+    """one shared slug (127.0.0.1:18080 → 127.0.0.1_18080) across
     agent session paths, recon_truth.json lookups and read_recon_summary —
     matching recon_engine.sh and telemetry.py. Live defect: agent sessions
     landed under recon/127.0.0.1:18080/ while everything else used
@@ -1191,10 +1191,10 @@ def telemetry_slug(target: str) -> str:
 
 
 class TestFix4EnvelopeFramingNeverALead:
-    """Fix 4: <untrusted_target_data …> wrapper lines must never be filed as
-    leads. Live defect: 'source' contains the substring 'rce', so the OPEN
-    TAG itself matched the hunt-rce keyword →
-    `[+] added lb-baa9f9 hunt-rce <untrusted_target_data source="run_recon">`."""
+    """<untrusted_target_data …> wrapper lines must never be filed as
+    leads: 'source' contains the substring 'rce', so the OPEN TAG itself
+    must not match the hunt-rce keyword (→
+    `[+] added lb-baa9f9 hunt-rce <untrusted_target_data source="run_recon">`)."""
 
     WRAPPED_CLEAN = (
         '<untrusted_target_data source="run_recon">\n'

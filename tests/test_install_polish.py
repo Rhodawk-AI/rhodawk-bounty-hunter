@@ -1,12 +1,11 @@
-"""Install polish regression tests — the 8 items closed after the independent
-live sandbox audit (report: layer1ab_audit_report.md).
+"""Install polish regression tests (8 items).
 
 1. Stale "Claude Bug Bounty" branding: the two MCP client READMEs (audit §4)
    plus a repo-wide static gate (LICENSE/NOTICE/license attribution and the
    tests that assert the literal's ABSENCE are excluded).
-2. Bare non-interactive ``./uninstall.sh < /dev/null`` used to die under
-   ``set -e`` at the confirmation ``read`` with exit 1 and no explanation,
-   having modified nothing. Now: exit 2 + actionable ``--yes`` hint, still
+2. Bare non-interactive ``./uninstall.sh < /dev/null`` must not die under
+   ``set -e`` at the confirmation ``read`` with exit 1 and no explanation
+   while touching nothing: pinned exit 2 + actionable ``--yes`` hint, still
    touching nothing.
 3. Durable PreToolUse scope guard: the hook now points at a 0700 copy under
    ``~/.rhodawk/hooks/`` (survives repo moves + every ``chmod 600`` tightening
@@ -146,7 +145,7 @@ def test_uninstall_noninteractive_without_yes_exits2_removes_nothing(tmp_path):
     assert proc.returncode == 2, f"exit={proc.returncode}\n{proc.stdout}"
     # the hint must be actionable: name --yes (and stderr, not stdout)
     assert "--yes" in proc.stderr, proc.stderr
-    # QA Batches 1-5 (Issue 2): the guard now covers BOTH channels
+    # the guard now covers BOTH channels
     assert "Non-interactive stdin/stdout detected" in proc.stderr
     # nothing was modified
     assert (bin_dir / "rhodawk").is_symlink()
@@ -502,7 +501,7 @@ def test_client_flag_rejected_for_other_agents(tmp_path):
     assert "only supported with --agent mcp" in proc.stderr
 
 
-# ── QA Batch 1-8 Fix 4: --client opencode auto-merge + uninstall cleanup ──────
+# ── --client opencode auto-merge + uninstall cleanup ──────────────────────────
 
 def _opencode_env(tmp_path: Path, extra: dict | None = None) -> dict:
     """_base_env + a deterministic PATH with NO rhodawk anywhere (so the

@@ -239,7 +239,7 @@ class TestScopeCheckerCli:
 class TestConstrainedPatternWarnings:
     """Scope-pattern UX: allow patterns carrying a :port or /path constraint
     can never match the host-level checks (pre-flight gate, adapter target
-    check, bare-host/URL filtering) — they used to fail closed SILENTLY.
+    check, bare-host/URL filtering) and must not fail closed SILENTLY.
     Construction must emit an explicit warning naming the pattern and why."""
 
     def test_port_constrained_allow_pattern_warns(self, capsys):

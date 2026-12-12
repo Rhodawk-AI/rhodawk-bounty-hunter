@@ -1,29 +1,12 @@
 #!/usr/bin/env python3
 """js_extract.py — universal JS endpoint + secret extractor for recon Phase 5.
 
-The Phase 5 extraction used to be a line-oriented ``sed`` over
-``curl -s`` output. On modern minified SPA bundles (Vite / Webpack / Rolldown
-/ esbuild / Angular / React / Vue) that fails four universal ways:
-
-  1. Minified bundles are huge SINGLE-line files; ``sed`` is line-oriented
-     with a greedy ``.*`` — at most 1 match per line survives (hundreds of
-     API routes on the same line were silently discarded), and multi-MB
-     lines stall or break the whole pipeline step.
-  2. ``curl -s`` sent no ``Accept-Encoding`` and never verified Content-Type
-     or the body, so the SPA catch-all ``index.html`` served for unknown JS
-     paths polluted parsing, and every JS file was downloaded TWICE (once
-     for endpoints, once for secrets).
-  3. The regex demanded 2+ slashes, missing template literals and relative
-     API strings (``'/api/v1/users'``, ``"/rest/products/search"``,
-     ``"/graphql"``, ``/api/items/${id}``).
-  4. Extracted strings were never passed through the universal noise filter,
-     so static assets, MIME-type artifacts, JS member tokens and crawler
-     loops landed in ``js/endpoints.txt``.
-
-This helper fixes all four, target-agnostically (any SPA, any host:port):
+Built for modern minified SPA bundles (Vite / Webpack / Rolldown / esbuild /
+Angular / React / Vue), target-agnostically (any SPA, any host:port):
 
   * fetches each unique bundle EXACTLY ONCE (``--compressed`` / gzip +
-    deflate, hard byte cap, bounded timeout, ``RHODAWK_AUTH_ARGS`` honored);
+    deflate, hard byte cap, bounded timeout, ``RHODAWK_AUTH_ARGS`` honored) —
+    huge single-line minified bundles are scanned in full, never truncated;
   * skips SPA catch-all HTML fallback pages (Content-Type or body sniff);
   * runs ``re.findall`` over the FULL text — identical behavior on
     single-line minified and formatted multi-line bundles — capturing
@@ -35,12 +18,12 @@ This helper fixes all four, target-agnostically (any SPA, any host:port):
     files, MIME-type artifacts, JS member tokens, crawler path loops,
     framework bundles) while keeping real routes (``/api/...``, ``/rest/``,
     ``/graphql``, ``/v1/...``, ``/auth/...``, ``/admin/...``, ...);
-  * runs the existing potential-secrets regex over the SAME in-memory body
+  * runs the potential-secrets regex over the SAME in-memory body
     so each JS file is fetched exactly once.
 
-The candidate list itself is sanitized BEFORE any fetch (live VPS finding:
-crawler artifacts can occupy hundreds of entries of ``urls/js_files.txt``
-and starve the real bundles):
+The candidate list itself is sanitized BEFORE any fetch (crawler artifacts
+can occupy hundreds of entries of ``urls/js_files.txt`` and starve the real
+bundles):
 
   * template-expression junk paths (percent-encoded ``%7B``/``%7D``/``%60``/
     ``%5C`` or literal ``{{ }}``/``${...}``) and recursive crawler path
@@ -48,8 +31,7 @@ and starve the real bundles):
     universally — never fetched;
   * the remaining bundles are sorted by PATH DEPTH ascending (shallow
     root/asset bundles like ``/main.js``, ``/chunk-*.js``, ``/assets/app.js``
-    first), then alphabetically — deep nested crawler artifacts can no
-    longer beat real bundles on string order;
+    first), then alphabetically;
   * ``--limit`` counts SUCCESSFULLY PARSED bundles (default 50), so HTML
     fallback answers never consume the budget, and ``--max-fetches``
     (default 150) bounds total attempts as a safety cap.
@@ -193,7 +175,7 @@ def extract_routes_from_text(text: str, base_host: str | None = None) -> list[st
     return sorted(routes)
 
 
-# ── Potential-secret scan (same pattern as the legacy Phase 5 grep) ──────────
+# ── Potential-secret scan (same pattern as the Phase 5 grep) ──────────
 _SECRET_RE = re.compile(
     r'(api[_-]?key|api[_-]?secret|access[_-]?token|auth[_-]?token|'
     r'client[_-]?secret|password|secret[_-]?key)["\s]*[:=]["\s]*'
@@ -309,7 +291,7 @@ def dedupe_urls(urls: list[str]) -> list[str]:
 
 
 # ── Candidate-bundle sanitization (BEFORE any fetch) ─────────────────────────
-# Live VPS finding: the crawler that produced urls/js_files.txt can emit
+# The crawler that produced urls/js_files.txt can emit
 # hundreds of artifact "bundle" URLs — nested SPA routes with percent-encoded
 # template expressions (%7B/%7D/%60/%5C) or literal {{ }} / ${...} junk, and
 # recursive relative-path loops (/a/b/a/b/...). Alphabetically (or in crawl

@@ -25,7 +25,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=8.4.2"]
-# BUG-001 (v2.3.3 QA): the `mcp` SDK moved out of the core dependencies into
+# the `mcp` SDK moved out of the core dependencies into
 # this OPTIONAL extra. The SDK (>=2.2.0) transitively requires httpx2 ->
 # httpcore2 -> h11>=0.16 (and httpx2 itself needs Python >=3.11), while
 # mitmproxy 10.x (what `[proxy]` resolves to on Python 3.10-3.11) pins
@@ -38,7 +38,7 @@ test = ["pytest>=8.4.2"]
 # explicitly when you want the MCP server: `pipx install
 # 'rhodawk-bounty-hunter[mcp]'` (needs Python >=3.11 — httpx2's floor).
 mcp = ["mcp>=2.2.0"]
-# v2.1.0: mitmproxy + dnspython power the air-gapped scope
+# mitmproxy + dnspython power the air-gapped scope
 # enforcement proxy. Deliberately OPTIONAL — core `pipx install
 # rhodawk-bounty-hunter` stays lightweight and tests/check_wheel_clean.py
 # stays clean; only the Docker PEP image and `rhodawk proxy start` pay for
@@ -46,14 +46,14 @@ mcp = ["mcp>=2.2.0"]
 # enclave/chaos_egress_test) runs fine WITHOUT this extra (dnspython
 # degrades to socket.getaddrinfo; mitmproxy is lazy-imported in addon.py).
 #
-# v2.3.4 QA (Issue 2): `[mcp,proxy]` combined in ONE environment resolves
+# `[mcp,proxy]` combined in ONE environment resolves
 # ONLY on Python >= 3.12 — on 3.10-3.11 mitmproxy 11.x pins h11<=0.14 while
 # mcp>=2.2.0 requires h11>=0.16 (pipx: resolution-too-deep; uv: silent
 # downgrade to 2.0.8). The env markers below make the <3.12 resolution
 # deterministic (mitmproxy <12 on old interpreters) while keeping >=3.12
 # unconstrained; global requires-python stays ">=3.10" for the core.
 proxy = ["mitmproxy>=10.0.0,<12; python_version<'3.12'", "mitmproxy>=10.0.0; python_version>='3.12'", "dnspython>=2.6.0"]
-# v2.2.1 (D2): the `ollama` Python client powers the optional `rhodawk-agent`
+# the `ollama` Python client powers the optional `rhodawk-agent`
 # ReAct runtime. Deliberately OPTIONAL — core dependencies stay minimal
 # (requests only); only `rhodawk-agent` (and the --langgraph backend) pay
 # for it. 0.4 is the first release with the `Client(host=...)` API agent.py
@@ -77,11 +77,11 @@ include-package-data = true
 where = ["."]
 include = ["rhodawk*"]
 
-# Explicit package data (release audit R-01): the previous "**/*" wildcard
-# pulled in ANY file present in rhodawk/ at build time — including runtime
-# output (recon/, findings/, ...) that a test run or hunt left in the source
-# tree. Ship only the read-only data the package actually contains; MANIFEST.in
-# prunes the runtime directories as a second layer, and
+# Explicit package data: a "**/*" wildcard would pull ANY file present in
+# rhodawk/ into the wheel at build time — including runtime output (recon/,
+# findings/, ...) that a test run or hunt leaves in the source tree. Ship
+# only the read-only data the package actually contains; MANIFEST.in prunes
+# the runtime directories as a second layer, and
 # tests/test_wheel_cleanliness.py is the hard gate.
 [tool.setuptools.package-data]
 rhodawk = [

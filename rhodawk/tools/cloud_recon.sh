@@ -42,7 +42,7 @@ done
 OUT_DIR="${CLOUD_OUT_DIR:-${RHODAWK_HOME:-$HOME/.rhodawk}/findings/cloud/$(date +%Y%m%d_%H%M%S)}"
 mkdir -p "$OUT_DIR"
 
-# ── Fail-closed scope gate (R-16) ────────────────────────────────────────────
+# ── Fail-closed scope gate ────────────────────────────────────────────
 # Bucket/keyword enumeration is passive, but the gate still applies: a
 # resolvable compiled_scope.json (env RHODAWK_SCOPE_MANIFEST) must pass
 # SHA-256 verification before the run (missing/tampered = exit 3 + audit).

@@ -1,4 +1,4 @@
-"""D6 (v2.2.1) regression — the contradictory "--scope-domain patterns
+"""D6 regression — the contradictory "--scope-domain patterns
 IGNORED (manifest wins)" warning must NOT fire when the manifest itself
 was compiled FROM those same --scope-domain flags (the engine builds an
 ephemeral manifest with auth_mode == "cli_flags" before invoking

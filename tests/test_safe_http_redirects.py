@@ -36,7 +36,7 @@ class TestIsBlockedRedirectTarget:
         assert _is_blocked_redirect_target("8.8.8.8") is False
 
     def test_blocks_ipv4_mapped_variants_deterministically(self):
-        """D9 (v2.2.1): ::ffff:a.b.c.d must classify via its UNWRAPPED
+        """D9:::ffff:a.b.c.d must classify via its UNWRAPPED
         IPv4 form — Python 3.12.3 changed IPv6Address flag semantics for
         some mapped ranges, so the flags on the mapped object directly are
         interpreter-dependent. Every supported Python (3.10-3.12+) must

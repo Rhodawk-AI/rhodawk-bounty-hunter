@@ -76,11 +76,11 @@ if [ ${#MISSING[@]} -gt 0 ]; then
     exit 1
 fi
 
-# umask 077 (R-18): OSINT output enumerates real employee identities —
+# umask 077: OSINT output enumerates real employee identities —
 # PII-grade material, never world-readable.
 umask 077
 
-# ── Fail-closed scope gate (R-16) ────────────────────────────────────────────
+# ── Fail-closed scope gate ────────────────────────────────────────────
 # Same manifest contract as recon_engine.sh: a resolvable compiled_scope.json
 # must pass SHA-256 verification before the run (missing/tampered = exit 3 +
 # JSONL audit).
@@ -118,7 +118,7 @@ fi
 
 HARVESTER_JSON="$OUT_DIR/${HARVESTER_BASENAME}.json"
 if [ -f "$HARVESTER_JSON" ]; then
-    # Audit R-15: path via sys.argv[1], never interpolated into the code string
+    # Path via sys.argv[1], never interpolated into the code string
     python3 -c "
 import json, sys
 with open(sys.argv[1]) as f:
@@ -217,7 +217,7 @@ fi
 echo ""
 echo "  Next steps:"
 echo "    - Manually review $NAMES — drop obvious false positives"
-echo "    - Combine with /wordlist-gen output for spray (PR #5):"
+echo "    - Combine with /wordlist-gen output for spray:"
 echo "        cat $USERNAMES > users.txt"
 echo "        cat recon/${TARGET}/wordlists/ranked.txt $PERSONAL_PW > passes.txt"
 echo "============================================="

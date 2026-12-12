@@ -1,5 +1,4 @@
-"""addon.py — thin mitmproxy addon bridging flows to the policy engine
-(Component 5).
+"""addon.py — thin mitmproxy addon bridging flows to the policy engine.
 
 This is the ONLY module in rhodawk.proxy that imports ``mitmproxy``, and it
 does so lazily/guardedly: importing this module without the ``[proxy]``
@@ -209,13 +208,14 @@ class ScopeEnforcementAddon:
         except Exception:
             headers = {}
         host = (req.host or "").lower()
-        # P0-2 (v2.2.2): server_connect pins server.address to the verified
+        # server_connect pins server.address to the verified
         # IP while PRESERVING the original hostname as TLS SNI. On the
         # decrypted requests that follow over that pinned connection,
         # req.host reflects the pinned IP — while the LOGICAL HTTP target
         # stays in the Host/:authority header (req.pretty_host). Evaluate
         # the policy against the logical host, or every in-scope HTTPS flow
-        # died in Gate 0 with SNI_HOST_MISMATCH:<sni> host=<pinned-ip>.
+        # over a pinned connection fails Gate 0 with
+        # SNI_HOST_MISMATCH:<sni> host=<pinned-ip>.
         # Security: this only fires when req.host is an IP literal the
         # CLIENT did not send (pretty_host is a hostname). A client that
         # explicitly sends `Host: <ip>` yields pretty_host == that same IP,
@@ -384,22 +384,22 @@ class ScopeEnforcementAddon:
 # Strict child-env allowlist when the shared credentials builder is
 # unavailable: os.system basics + RHODAWK_* wiring ONLY. Never a full
 # os.environ fallback — an operator shell carrying LLM/platform/VCS secrets
-# must never reach the proxy child (v2.2.0 fail-closed fix: the previous
-# ``except ImportError: env = os.environ.copy()`` fell back to the RAW
-# environment whenever credentials.py could not be imported).
+# must never reach the proxy child; the strict allowlist stays fail-closed
+# even when credentials.py cannot be imported.
 _STRICT_ENV_BASE_KEYS = ("PATH", "HOME", "LANG", "TZ", "TMPDIR",
                          "SHELL", "TERM")
 
 
 def resolve_mitmdump() -> "str | None":
-    """Resolve the Plane 1 ``mitmdump`` binary (v2.2.2 P1-1).
+    """Resolve the Plane 1 ``mitmdump`` binary.
 
     ``pipx install 'rhodawk-bounty-hunter[proxy]'`` puts ``mitmdump`` inside
     the managed venv's bin dir NEXT TO the ``rhodawk`` entry point — it is
     never on the operator's PATH, so a bare ``shutil.which("mitmdump")``
-    broke ``rhodawk proxy start`` for every pipx/standalone-venv install.
+    misses it and ``rhodawk proxy start`` would fail for every
+    pipx/standalone-venv install.
 
-    v2.3.3 (live-VPS Issue 6): resolution order —
+    Resolution order —
       1. ``Path(sys.executable).parent / "mitmdump"``  (the raw interpreter
          dir — covers ./install.sh --agent standalone where the launched
          console-script shebang already points at the managed venv);
@@ -449,16 +449,16 @@ def run_local_proxy(config: ProxyConfig) -> int:
     Raises a clean, actionable error when the ``[proxy]`` extra (mitmproxy)
     is not installed. Returns the mitmdump process exit code.
 
-    v2.3.2 orphan fix: the child runs in its OWN process group
+    The child runs in its OWN process group
     (``start_new_session=True``), SIGTERM/SIGINT are FORWARDED to that
-    group, and a ``finally`` block guarantees ``os.killpg`` teardown. The
-    old ``subprocess.call`` left the ``mitmdump -s .../addon.py`` grandchild
-    alive whenever the ``rhodawk proxy start`` wrapper was SIGTERM'd from a
-    script (default disposition kills the parent only — the verify scripts
-    leaked one orphan mitmdump per run).
+    group, and a ``finally`` block guarantees ``os.killpg`` teardown — a
+    plain ``subprocess.call`` would leave the ``mitmdump -s .../addon.py``
+    grandchild alive whenever the ``rhodawk proxy start`` wrapper is
+    SIGTERM'd from a script (the default disposition kills the parent
+    only).
     """
     addon_path = Path(__file__).resolve().parent / "addon.py"
-    # v2.2.2 P1-1: resolve mitmdump from the active venv/pipx bin dir first
+    # resolve mitmdump from the active venv/pipx bin dir first
     # (it is not on PATH there), then $PATH — clean RuntimeError when both
     # fail, which the CLI turns into an actionable exit 1.
     mitm_bin = resolve_mitmdump()
@@ -479,12 +479,12 @@ def run_local_proxy(config: ProxyConfig) -> int:
         "RHODAWK_PROXY_AUDIT_LOG": str(config.audit_log_path),
     }
     if config.policy_path:
-        # v2.3.1 fix (live-VPS bug 4): forward the --policy overlay to the
+        # Forward the --policy overlay to the
         # addon child. ProxyConfig.from_env() already reads
-        # $RHODAWK_PROXY_POLICY_FILE, but the host-mode launcher never set
-        # it — `rhodawk proxy start --policy <overlay>` silently ran the
-        # PEP un-overlaid (the lab allow-path's loopback relaxation never
-        # reached Gate 6).
+        # $RHODAWK_PROXY_POLICY_FILE; the host-mode launcher must set it
+        # too, or `rhodawk proxy start --policy <overlay>` would silently
+        # run the PEP un-overlaid (the lab allow-path's loopback relaxation
+        # never reaching Gate 6).
         overrides["RHODAWK_PROXY_POLICY_FILE"] = str(config.policy_path)
     try:
         from rhodawk.tools.credentials import safe_scanner_env
@@ -538,8 +538,8 @@ def run_local_proxy(config: ProxyConfig) -> int:
 # The script MODULE namespace itself is registered as the mitmproxy addon and
 # mitmproxy NEVER auto-instantiates classes defined in a script. Without the
 # module-level `addons` list below, mitmdump runs as a bare forwarding proxy
-# with ZERO enforcement and an empty audit dir while still reporting Healthy
-# (the live-Docker bug this fixes — silent fail-open). Instantiating here
+# with ZERO enforcement and an empty audit dir while still reporting Healthy —
+# a silent fail-open. Instantiating here
 # registers the addon AND fails closed BEFORE the listener binds when
 # manifest verification or audit-chain init fails: `sys.exit(3)` inside the
 # constructor raises SystemExit during module exec, which survives mitmproxy's

@@ -33,9 +33,9 @@ Six-step decision flow (no LLM judgment at any step):
    reconFTW and the fork must not weaken it. Blocked calls are logged to
    hunt-memory/audit.jsonl and NO reconFTW subprocess is spawned.
 6. Invoke via reconFTW's own supported single-function interface — ALL 7
-   capabilities (live-run Step 1B fix: the previous `source reconftw.sh
-   --source-only` subshells silently no-op'd for sub_permut / cdnprovider /
-   jschecks — rc=0 in 0.1s with empty workdirs):
+   capabilities (subprocess only; `source reconftw.sh --source-only`
+   subshells silently no-op for sub_permut / cdnprovider / jschecks — rc=0
+   in 0.1s with empty workdirs):
        bash <RTW_HOME>/reconftw.sh -d <target> -c <fn> -f <workdir>/rtw_override.cfg \
             -o <workdir> --no-banner
    (subprocess, never sourced into this process). Capabilities that want a
@@ -53,9 +53,7 @@ modules/vulns.sh is never in scope: Rhodawk's verifier spine is the only thing
 allowed to promote a finding, and reconFTW's raw scanner output never
 bypasses it.
 
-Honesty accounting (live-run Step 1B fix — the pre-seeded input lines used to
-be counted as findings, so a 0.1s no-op reported COMPLETED_WITH_FINDINGS with
-findings_count: 2):
+Honesty accounting (pre-seeded input lines are never counted as findings):
   - the exact pre-seeded line set is snapshotted BEFORE launch;
   - net_new_count = output lines − seed lines, recorded on the manifest, and
     COMPLETED_WITH_FINDINGS requires returncode == 0 AND net_new_count > 0;
@@ -123,7 +121,7 @@ except ImportError:  # pragma: no cover - scope_checker always ships with the fo
     ScopeChecker = None
     ScopeError = Exception
 
-# B-1: the reconFTW delegation must never receive vault/platform/LLM secrets.
+# The reconFTW delegation must never receive vault/platform/LLM secrets.
 try:
     from tools.credentials import safe_scanner_env  # noqa: E402
 except ImportError:  # pragma: no cover
@@ -148,7 +146,7 @@ RESULT_SKIPPED_SILENT = "SKIPPED_SILENT"
 RESULT_DEGRADED = "DEGRADED"
 
 # reconFTW skip/error markers scanned in the delegated function's combined
-# stdout+stderr (Step 1B fix 3 — silent 0.1s no-ops are surfaced, not scored).
+# stdout+stderr — silent 0.1s no-ops are surfaced, not scored.
 RTW_SKIP_MARKERS = ("skip", "reason: config", "command not found",
                     "no candidate", "api key")
 
@@ -183,11 +181,11 @@ RTW_OVERRIDE_BASE = {
     "FAVIRECON_RATE_LIMIT": str(RATE_LIMIT_RPS),
     "FAVIRECON_CONCURRENCY": str(THREADS_CAP),
     "INTERLACE_THREADS": str(THREADS_CAP),
-    # v2.3.3 (live-VPS Issue 7): pin the DNS resolver to dnsx — the "auto"
+    # Pin the DNS resolver to dnsx — the "auto"
     # mode calls _is_behind_nat(), which upstream ships undefined in some
-    # revisions (live: "/root/Tools/reconftw/modules/utils.sh: line 1493:
-    # _is_behind_nat: command not found" → the delegated sub_permut run was
-    # recorded SKIPPED_SILENT). dnsx never needs the NAT probe; the delegate
+    # revisions ("utils.sh: line 1493: _is_behind_nat: command not found"
+    # → the delegated sub_permut run records SKIPPED_SILENT). dnsx never
+    # needs the NAT probe; the delegate
     # wrapper's guarded stub (write_delegate_wrapper) is belt-and-braces for
     # any other caller.
     "DNS_RESOLVER": "dnsx",
@@ -205,7 +203,7 @@ RTW_OVERRIDE_BASE = {
 }
 
 # Per-function gate flags — the REQUESTED function's flag(s) are written to
-# the override cfg explicitly (Step 1B fix 1) so a silent config-gate skip is
+# the override cfg explicitly so a silent config-gate skip is
 # impossible for the capability actually being delegated.
 FUNCTION_GATE_FLAGS = {
     "sub_asn": ["ASN_ENUM"],
@@ -276,7 +274,7 @@ def build_scope_checker(domains: List[str], excluded: List[str]):
 
 
 def build_scope_checker_from_manifest(manifest_path: str):
-    """PR47 (fix 3): build a fail-closed checker from a COMPILED manifest.
+    """build a fail-closed checker from a COMPILED manifest.
 
     A SHA-256-verified compiled manifest (--scope-manifest /
     RHODAWK_SCOPE_MANIFEST, forwarded by recon_engine.sh) is a FIRST-CLASS
@@ -304,7 +302,7 @@ def load_scope_from_config() -> Tuple[List[str], List[str]]:
     scope_domains / scope_excluded_domains), so harness and ReAct runtimes
     inherit the program scope Rhodawk already knows about.
 
-    B-6: resolves through data_home() (honoring $RHODAWK_HOME) instead of
+    Resolves through data_home() (honoring $RHODAWK_HOME) instead of
     hardcoding Path.home() / ".rhodawk" — same contract as every other
     runtime read; blank-container testing never falls back to the real home."""
     try:
@@ -384,9 +382,9 @@ def write_override_cfg(workdir: Path,
 
 def build_cli_command(spec: CapabilitySpec, target: str, workdir: Path,
                       cfg: Path) -> List[str]:
-    """Step 6 (the ONLY invocation mode — Step 1B removed the brittle
-    --source-only subshells): reconFTW's supported single-function interface.
-    Subprocess, never sourced into this process."""
+    """Step 6 (the ONLY invocation mode): reconFTW's supported
+    single-function interface. Subprocess, never sourced into this process,
+    and never --source-only subshells (those silently no-op)."""
     return [
         "bash", str(rtw_script()),
         "-d", target,
@@ -397,19 +395,19 @@ def build_cli_command(spec: CapabilitySpec, target: str, workdir: Path,
     ]
 
 
-# v2.3.3 (live-VPS Issue 7): the generated prelude wrapper's file name.
+# The generated prelude wrapper's file name.
 DELEGATE_WRAPPER_NAME = "rtw_delegate.sh"
 
 
 def delegate_wrapper_text(inner_argv: List[str]) -> str:
-    """v2.3.3 (live-VPS Issue 7): the deterministic bash prelude wrapping
+    """The deterministic bash prelude wrapping
     every delegated reconFTW single-function run.
 
     Upstream defines ``_is_behind_nat()`` in reconftw.sh/core.sh but CALLS
     it from modules/utils.sh (DNS resolver auto-selection) — in delegated
-    single-function mode the definition is not always in scope, so the
-    live native run died with "utils.sh: line 1493: _is_behind_nat:
-    command not found" and CAP_DNS_PERMUT was recorded SKIPPED_SILENT. The
+    single-function mode the definition is not always in scope, so a native
+    run dies with "utils.sh: line 1493: _is_behind_nat:
+    command not found" and CAP_DNS_PERMUT is recorded SKIPPED_SILENT. The
     wrapper defines a SAFE fallback (``return 1`` = not behind NAT; the
     scoped resolver stays dnsx via the override cfg's DNS_RESOLVER=dnsx)
     ONLY when upstream didn't already declare it, EXPORTS it (``exec bash``
@@ -420,7 +418,7 @@ def delegate_wrapper_text(inner_argv: List[str]) -> str:
     return "\n".join([
         "#!/usr/bin/env bash",
         "# rtw_delegate.sh — generated by rhodawk/tools/rtw_adapter.py",
-        "# (v2.3.3 live-VPS Issue 7). Guarded _is_behind_nat fallback for",
+        "# Guarded _is_behind_nat fallback for",
         "# delegated reconFTW single-function runs, then the real command.",
         "declare -F _is_behind_nat >/dev/null 2>&1 || _is_behind_nat() { return 1; }",
         "export -f _is_behind_nat 2>/dev/null || true",
@@ -431,7 +429,7 @@ def delegate_wrapper_text(inner_argv: List[str]) -> str:
 
 
 def write_delegate_wrapper(workdir: Path, inner_argv: List[str]) -> Path:
-    """Write the Issue-7 prelude wrapper into the ephemeral workdir and
+    """Write the prelude wrapper into the ephemeral workdir and
     return its path. 0700, regenerated on every call (deterministic text)."""
     workdir.mkdir(parents=True, exist_ok=True)
     wrapper = workdir / DELEGATE_WRAPPER_NAME
@@ -545,7 +543,7 @@ def upsert_entry(manifest: dict, entry: dict) -> None:
 def harvest_outputs(workdir: Path) -> List[str]:
     """Every RESULT file reconFTW produced in the workdir (relative paths).
 
-    v2.3.2 (fix 12): dot-prefixed scratch trees are NEVER harvested —
+    dot-prefixed scratch trees are NEVER harvested —
     upstream's intermediate candidates live in ``.tmp/`` (e.g.
     ``.tmp/gotator1.txt``, the UNRESOLVED permutation output written BEFORE
     ``puredns``/``dnsx`` resolve it into ``.tmp/permute1.txt``), run
@@ -632,7 +630,7 @@ def publish_outputs(spec: CapabilitySpec, target: str, workdir: Path,
     return published
 
 
-# ── Standardized outputs for the recon_engine.sh merge (Fix 1b) ──────────────
+# ── Standardized outputs for the recon_engine.sh merge ──────────────
 
 _URL_LINE_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://\S+$")
 _HOST_LINE_RE = re.compile(
@@ -688,7 +686,7 @@ def write_standard_outputs(recon_dir: Path, rtw_function: str, workdir: Path,
     return counts
 
 
-# ── Honest accounting (Step 1B fixes 2+3) ─────────────────────────────────────
+# ── Honest accounting ─────────────────────────────────────────────
 
 def _snapshot_seed_lines(workdir: Path, seeded: List[str]) -> set:
     """Exact set of pre-seeded lines (stripped), snapshotted BEFORE
@@ -733,7 +731,7 @@ def _drop_seed_lines(workdir: Path, outputs: List[str],
 
 
 def _detect_skip_reason(stdout_text: str, stderr_text: str) -> str:
-    """Step 1B fix 3: scan the delegated function's combined stdout/stderr for
+    """Scan the delegated function's combined stdout/stderr for
     reconFTW skip/error markers. Returns the exact extracted reason or ""."""
     blob = f"{stdout_text or ''}\n{stderr_text or ''}"
     for raw in blob.splitlines():
@@ -748,7 +746,7 @@ def _detect_skip_reason(stdout_text: str, stderr_text: str) -> str:
 
 
 def format_health_table(manifest: dict) -> str:
-    """Step 1B fix 4: the recon health table —
+    """The recon health table —
     Capability | Function | Status | Duration | Net-New | Reason — from the
     latest manifest entry per capability. Printed at the end of
     recon_engine.sh so a 0.1s silent no-op can never hide behind rc=0."""
@@ -786,7 +784,7 @@ def _remove_path(p: Path) -> None:
 
 
 def _kill_process_group(pid: int) -> None:
-    """v2.2.0 orphan containment: SIGKILL the delegation's ENTIRE process
+    """orphan containment: SIGKILL the delegation's ENTIRE process
     group (reconftw.sh was started with start_new_session=True, so its
     pgid == its pid and every tool grandchild belongs to that group).
     Best-effort and narrowly scoped: the group may already be gone, and a
@@ -959,7 +957,7 @@ def run_capability(capability_id: str, target: str,
     # scope_domains) the delegation is refused — no reconFTW subprocess, block
     # logged to audit.jsonl. The only opt-out is --no-scope-check
     # (allow_unscoped), for local demo testing.
-    # PR47 (fix 3): a verified compiled manifest is checked FIRST — it is the
+    # a verified compiled manifest is checked FIRST — it is the
     # single scope authority (mirroring the engine's B3 filter); a tampered
     # manifest BLOCKS here and never falls back to config.json patterns.
     if checker is None and not allow_unscoped and scope_manifest:
@@ -986,7 +984,7 @@ def run_capability(capability_id: str, target: str,
         if not decision.get("in_scope", False):
             reason = ("out-of-scope target blocked BEFORE reconFTW subprocess: "
                       f"{decision.get('reason', 'not on program allowlist')}")
-            # v2.3.2 (fix 12): IP-literal targets are only ever authorized by
+            # IP-literal targets are only ever authorized by
             # IP/CIDR scope rules — give the operator the actionable one-liner
             # instead of the generic "matches no in-scope rule" (domain-only
             # scopes can never authorize an IP, and the self-scoped engine
@@ -1035,31 +1033,31 @@ def run_capability(capability_id: str, target: str,
     workdir.mkdir(parents=True, exist_ok=True)
     seeded = seed_files(spec, recon_dir, workdir)
     cfg = write_override_cfg(workdir, spec)
-    # Step 1B fix 2: snapshot the EXACT pre-seeded line set BEFORE launching
+    # Snapshot the EXACT pre-seeded line set BEFORE launching
     # reconftw.sh — outputs are diffed against it (net_new_count), so seeded
-    # inputs can never be counted or published as delegate findings again.
+    # inputs are never counted or published as delegate findings.
     seed_lines = _snapshot_seed_lines(workdir, seeded)
 
     argv = build_cli_command(spec, target, workdir, cfg)
-    # v2.3.3 (Issue 7): spawn THROUGH the generated prelude wrapper — it
+    # spawn THROUGH the generated prelude wrapper — it
     # guarantees _is_behind_nat is defined (guarded stub) before any
-    # upstream module runs, so delegated sub_permut and friends can never
-    # die with "_is_behind_nat: command not found" again.
+    # upstream module runs, so delegated sub_permut and friends never
+    # die with "_is_behind_nat: command not found".
     spawn_argv = ["bash", str(write_delegate_wrapper(workdir, argv))]
 
-    # B-1: explicit caller-supplied env is honored as-is; the default is now
+    # Explicit caller-supplied env is honored as-is; the default is
     # the redacted shared builder instead of a raw os.environ.copy() (vault /
     # platform / LLM secrets must never reach the reconFTW delegation).
     child_env = env if env is not None else safe_scanner_env()
-    # Live-run fix: reconftw.sh resolves its lib/ + modules/ base from
-    # $SCRIPTPATH. When the invoking shell carried a stale SCRIPTPATH (or
-    # reconFTW's compiled-in default /opt/reconftw), sub_permut and
-    # tls_ip_pivots sourced /opt/reconftw/modules/utils.sh instead of the
-    # RTW_HOME checkout. Pin it to OUR RTW_HOME on every delegated call.
+    # reconftw.sh resolves its lib/ + modules/ base from
+    # $SCRIPTPATH: a stale SCRIPTPATH (or reconFTW's compiled-in default
+    # /opt/reconftw) makes sub_permut and tls_ip_pivots source
+    # /opt/reconftw/modules/utils.sh instead of the RTW_HOME checkout.
+    # Pin it to OUR RTW_HOME on every delegated call.
     child_env["SCRIPTPATH"] = str(rtw_script().parent)
     started_iso = _utcnow()
     t0 = time.time()
-    # Step 3 fix: reconftw.sh -c ignores -o and hardcodes
+    # reconftw.sh -c ignores -o and hardcodes
     # ${SCRIPTPATH}/Recon/$domain. Pre-create the bookkeeping DIRECTORIES the
     # single-function mode appends into (.log/_.txt, .called_fn/.status_<fn>),
     # bridge the seeded workdir in via <RTW_HOME>/Recon/<domain> -> <workdir>
@@ -1068,7 +1066,7 @@ def run_capability(capability_id: str, target: str,
     _ensure_rtw_bookkeeping_dir(workdir / ".called_fn")
     recon_link, recon_backup = _bridge_recon_dir(target, workdir)
     try:
-        # v2.2.0: start_new_session=True puts reconftw.sh + its whole tool
+        # start_new_session=True puts reconftw.sh + its whole tool
         # tree in their OWN process group, so the timeout path below can
         # killpg the ENTIRE group — a timed-out delegation never leaks
         # orphaned grandchildren (subfinder/httpx/ffuf...) that keep
@@ -1134,15 +1132,15 @@ def run_capability(capability_id: str, target: str,
         published = []
         standard_counts = {}
     else:
-        # Step 5 (post-call) — filter every output file to scope.
+        # Post-call — filter every output file to scope.
         filter_stats = filter_outputs_to_scope(workdir, checker, target)
         # Re-harvest: filtering may have emptied files.
         outputs = harvest_outputs(workdir)
-        # Step 1B fix 2 — seed diffing: strip the pre-seeded lines from the
+        # Seed diffing: strip the pre-seeded lines from the
         # harvested outputs (files rewritten net-new-only), then count.
         outputs, net_new_count = _drop_seed_lines(workdir, outputs, seed_lines)
         findings = net_new_count
-        # Step 1B fix 3 — silent-skip detection from stdout/stderr.
+        # Silent-skip detection from stdout/stderr.
         skip_reason = _detect_skip_reason(stdout_text, stderr_tail)
         if skip_reason:
             # The function reported a skip/error marker: never score it as a
@@ -1153,12 +1151,11 @@ def run_capability(capability_id: str, target: str,
         else:
             status = RESULT_COMPLETED_EMPTY
 
-        # v2.3.2 (fix 12): DEGRADED / SKIPPED_SILENT runs NEVER publish or
-        # standardize. The live run detected "_is_behind_nat: command not
-        # found" (→ DEGRADED) and then published the harvest anyway — the
-        # engine's blind file-existence merge then flooded the probe list
-        # with unverified output. Honesty accounting must gate publishing,
-        # not just the manifest row. The raw workdir stays on disk for
+        # DEGRADED / SKIPPED_SILENT runs NEVER publish or
+        # standardize — publishing a degraded harvest would flood the
+        # engine's blind file-existence merge with unverified output.
+        # Honesty accounting must gate publishing, not just the manifest
+        # row. The raw workdir stays on disk for
         # operator inspection; nothing reaches <recon_dir>/rtw/<fn>/.
         if status in (RESULT_COMPLETED_WITH_FINDINGS, RESULT_COMPLETED_EMPTY):
             published = publish_outputs(spec, target, workdir, recon_dir, outputs)
@@ -1201,7 +1198,7 @@ def run_all(target: str, **kwargs) -> List[dict]:
     return results
 
 
-# Phase grouping (Fix 1): subdomain/infra capabilities run in Phase 1.5 —
+# Phase grouping: subdomain/infra capabilities run in Phase 1.5 —
 # BEFORE httpx probing — so newly discovered subdomains get probed this run.
 # Web/JS/TLS capabilities run in Phase 5.5 — after URL collection, before
 # directory fuzzing.
@@ -1216,15 +1213,14 @@ def run_phase(phase: str, target: str, **kwargs) -> List[dict]:
                "5.5": PHASE_5_5_CAPABILITIES}.get(str(phase))
     if cap_ids is None:
         raise ValueError(f"unknown phase: {phase} (expected '1.5' or '5.5')")
-    # v2.3.2 (fix 12) + PR48 (fix 1c, defense in depth beside recon_engine.sh's
-    # TARGET_TYPE guards): Phase 1.5's DNS permutation / ASN / CDN delegation
+    # Defense in depth beside recon_engine.sh's
+    # TARGET_TYPE guards: Phase 1.5's DNS permutation / ASN / CDN delegation
     # is meaningless on an IP, loopback or CIDR target — upstream's sub_permut
     # treats the ADDRESS as a domain name and the engine merge then floods
     # the probe list with bogus hosts — and Phase 5.5's virtualhosts fuzzing
-    # derives Host permutations from the target's DOMAIN (the live pi-lab L1
-    # receipt run had Phase 5.5 virtualhosts eat the whole 120s budget
-    # against the 5-route 127.0.0.1:<port> lab). Skip the whole group without
-    # spawning reconftw.sh.
+    # derives Host permutations from the target's DOMAIN and can eat the
+    # whole 120s budget against a small 127.0.0.1:<port> lab. Skip the whole
+    # group without spawning reconftw.sh.
     if str(phase) in ("1.5", "5.5"):
         try:
             from target_normalize import detect_target_type
@@ -1256,10 +1252,8 @@ def _default_recon_dir(target_host: str) -> Path:
 
     Priority: $RECON_OUT_DIR (set per-session by engine.py), then the data
     home ($RHODAWK_HOME, else ~/.rhodawk). The package/install directory is
-    deliberately NOT used for runtime output: preferring it when writable
-    made a plain `pytest` run (and any hunt from a git clone) write recon/
-    artifacts into the source tree, which then leaked into built wheels
-    (release audit R-01).
+    deliberately NOT used for runtime output: recon/ artifacts must never
+    land in the source tree, where they would leak into built wheels.
     """
     env_dir = os.environ.get("RECON_OUT_DIR")
     if env_dir:

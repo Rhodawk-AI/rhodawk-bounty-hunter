@@ -1,8 +1,8 @@
-"""Regression tests for the universal JS endpoint extractor (live VPS bug 1).
+"""Regression tests for the universal JS endpoint extractor.
 
-The Phase 5 extraction used to be a line-oriented ``sed`` over ``curl -s``
-output, which fails on modern minified SPA bundles (Vite / Webpack / Rolldown
-/ esbuild / Angular / React / Vue — any framework, any host:port):
+A line-oriented ``sed`` over ``curl -s`` output fails on modern minified
+SPA bundles (Vite / Webpack / Rolldown / esbuild / Angular / React / Vue —
+any framework, any host:port):
 
   1. minified bundles are huge single-line files; a greedy ``.*`` keeps at
      most ONE match per line (hundreds of API routes on the same line were
@@ -176,7 +176,7 @@ _BUNDLE_JS = (
 
 class _SpaServer:
     """Loopback SPA: real JS bundles + a catch-all index.html fallback (the
-    exact shape that used to pollute the old extractor)."""
+    shape that pollutes naive line-oriented extractors)."""
 
     def __init__(self):
         self.hits = []
@@ -317,7 +317,7 @@ class TestFetchPipeline:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Bug 1 (live VPS follow-up) — candidate-bundle sanitization + ordering
+# Bug 1 — candidate-bundle sanitization + ordering
 # ══════════════════════════════════════════════════════════════════════════════
 # The crawler that produces urls/js_files.txt can emit hundreds of artifact
 # "bundle" URLs (percent-encoded template expressions, recursive relative-path

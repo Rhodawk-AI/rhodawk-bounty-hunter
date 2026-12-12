@@ -1,4 +1,4 @@
-"""Fix 2 red-to-green: the PreToolUse scope guard must check curl/wget
+"""red-to-green: the PreToolUse scope guard must check curl/wget
 target hosts against a RESOLVABLE scope manifest.
 
 Defect (rhodawk-blueprint.md gap #4 / mission item 2, README "Honest
@@ -39,7 +39,7 @@ def _manifest(tmp_path: Path, patterns: list[str]) -> str:
 
 def _run_hook(command: str, manifest: str | None = None, tool: str = "Bash"):
     payload = {"tool_name": tool, "tool_input": {"command": command}}
-    # BUG-2 (v2.3.4 QA): RHODAWK_HOME previously pointed at the shared,
+    # RHODAWK_HOME previously pointed at the shared,
     # never-cleaned /tmp/hooktest-home — every run of the suite leaked
     # hook state into /tmp. A per-call TemporaryDirectory keeps the hook
     # isolated and self-cleaning.
@@ -154,8 +154,8 @@ def test_mcp_tool_names_still_classified_active(tmp_path):
     assert proc.returncode == 0  # manifest resolves + verifies → allow
 
 
-# ── Layer 1B Issue #5 (SECURITY): direct active-scanner invocations ──────────
-# Live defect: `nuclei -u https://example.com` classified readonly → exit 0
+# ── SECURITY: direct active-scanner invocations ──────────────────────────────
+# `nuclei -u https://example.com` classified readonly must NOT exit 0
 # (ALLOW) with zero scope manifest present. Direct scanner invocations must
 # run the SAME fail-closed gate as the engine: no manifest → block, tampered
 # manifest → block, valid manifest → explicit URL/host targets checked.
@@ -192,7 +192,7 @@ def test_scanner_benign_probes_not_blocked(cmd):
 
 def test_scanner_oos_target_blocked_with_valid_manifest(tmp_path):
     """A direct scanner with an out-of-scope -u target is blocked EVEN when a
-    valid manifest for a different program is present (Issue #5)."""
+    valid manifest for a different program is present."""
     manifest = _manifest(tmp_path, ["127.0.0.1", "*.target-scope.test"])
     proc = _run_hook("ffuf -u https://evil.com/FUZZ -w /tmp/words.txt",
                      manifest=manifest)

@@ -1,4 +1,4 @@
-"""QA Batch 9 (Ubuntu 24.04) regression tests — scripts & uninstaller.
+"""(Ubuntu 24.04) regression tests — scripts & uninstaller.
 
 Covers the 2 verified bugs:
 

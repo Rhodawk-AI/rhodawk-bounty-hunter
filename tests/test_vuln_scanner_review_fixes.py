@@ -1,4 +1,4 @@
-"""Regression checks for the PR #7 review fixes in tools/vuln_scanner.sh."""
+"""Regression checks for tools/vuln_scanner.sh."""
 
 from pathlib import Path
 

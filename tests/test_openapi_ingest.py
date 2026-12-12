@@ -456,7 +456,7 @@ class TestScopeSafety:
 
 
 # ---------------------------------------------------------------------------
-# 5. Rate-limit coercion (PR #55 contract)
+# 5. Rate-limit coercion
 # ---------------------------------------------------------------------------
 
 class TestRateLimitCoercion:

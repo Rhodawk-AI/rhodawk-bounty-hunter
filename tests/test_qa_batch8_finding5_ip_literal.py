@@ -1,12 +1,12 @@
-"""QA Batch 8, Finding 5 regression — Phase 2.5 IP-literal self-resolution
+"""Finding 5 regression — Phase 2.5 IP-literal self-resolution
 (recon_engine.sh).
 
-Day-0 (v2.3.4 walkthrough) defect: `rhodawk recon 127.0.0.1:3028 --fast`
-fused `recon_truth.json` with counts `origins=0, ports=0` even though nmap
+Pinned behavior: `rhodawk recon 127.0.0.1:3028 --fast` must NOT fuse
+`recon_truth.json` with counts `origins=0, ports=0` when nmap
 found the port. Root cause: Phase 2.5's resolution loop ran `dig` for EVERY
 live host — an IP-literal host has no DNS answer, so its resolution row
 carried an EMPTY ip column, and fusion's E9 joiner (correctly) refuses to
-attribute nmap rows through an empty/ambiguous join. The loop now
+attribute nmap rows through an empty/ambiguous join. The loop
 self-resolves an IP literal (`host<TAB>host<TAB>` — the literal IS the
 address) and only digs for real hostnames.
 

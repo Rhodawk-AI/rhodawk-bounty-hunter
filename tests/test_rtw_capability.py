@@ -2,16 +2,16 @@
 
 Covers capability_registry.py (boot-time tool binding) and rtw_adapter.py
 (deterministic six-step delegation), including the acceptance criteria from
-the build brief + the three structural fixes:
+the build brief + these structural pins:
 
 - capabilities.json reports RTW_AVAILABLE only when RTW_HOME/reconftw.sh is
-  executable AND the capability's backing binaries are present (Fix 1/§3).
+  executable AND the capability's backing binaries are present.
 - Fail-closed scope: no scope patterns → no reconFTW subprocess, block audited
-  (Fix 2); --no-scope-check / allow_unscoped is the explicit demo opt-out.
+  --no-scope-check / allow_unscoped is the explicit demo opt-out.
 - Out-of-scope target: zero subprocess spawned, block logged to audit.jsonl.
 - Dedup: second call inside the 7-day TTL short-circuits with zero subprocess.
-- Split phases: Phase 1.5 group vs Phase 5.5 group (Fix 1).
-- Standardized merge outputs rtw_subdomains.txt / rtw_urls.txt (Fix 1b).
+Split phases: Phase 1.5 group vs Phase 5.5 group.
+Standardized merge outputs rtw_subdomains.txt / rtw_urls.txt.
 """
 
 import json
@@ -388,8 +388,7 @@ class TestHonestAccounting:
     def test_seeded_only_output_is_completed_empty(self, full_state, tmp_path):
         """rc == 0 and net_new_count == 0 (the function only echoed the seeds
         back) → COMPLETED_EMPTY with findings_count 0 — never
-        COMPLETED_WITH_FINDINGS. This is exactly the rhodawkai.com 0.1s
-        no-op that used to report findings_count: 2."""
+        COMPLETED_WITH_FINDINGS, even for a 0.1s no-op run."""
         self._stub(tmp_path,
                    'mkdir -p "$out/subdomains"\n'
                    'printf "seed1.goodscope.example\\nseed2.goodscope.example\\n" '
@@ -461,7 +460,7 @@ class TestHonestAccounting:
 
 class TestAdapterAcceptance:
     def test_fail_closed_without_scope(self, full_state, rtw_repo):
-        """Fix 2: no scope patterns → fail closed. No reconFTW subprocess, the
+        """no scope patterns → fail closed. No reconFTW subprocess, the
         block is audited, and the caller can continue."""
         guard = NoSubprocess()
         original = adp.subprocess.run
@@ -533,7 +532,7 @@ class TestAdapterAcceptance:
     def test_dedup_second_call_zero_subprocess(self, full_state, rtw_repo, monkeypatch):
         """Acceptance: same capability twice inside the 7-day TTL → the second
         call short-circuits to cache with zero subprocess spawn."""
-        # v2.2.0: the delegation spawns via subprocess.Popen
+        # the delegation spawns via subprocess.Popen
         # (start_new_session=True) — count THAT seam, not subprocess.run.
         real_popen = adp.subprocess.Popen
         calls = []
@@ -618,7 +617,7 @@ class TestManifestShape:
         assert (workdir / "hits.txt").read_text().strip() == ""
 
     def test_standardized_outputs_written(self, full_state, rtw_repo, tmp_path):
-        """Fix 1b: the bash-merge buckets land at
+        """the bash-merge buckets land at
         <recon_dir>/rtw/<function>/rtw_subdomains.txt and rtw_urls.txt."""
         recon_dir = tmp_path / "recon-std" / "t.goodscope.example"
         result = adp.run_capability("CAP_ASN_ENUM", TARGET, recon_dir=recon_dir,
@@ -706,7 +705,7 @@ class TestManifestShape:
         assert h1 != h2
 
     def test_phase_split(self, rtw_repo, full_state, monkeypatch):
-        """Fix 1: run_phase('1.5') touches only the 3 infra capabilities,
+        """run_phase('1.5') touches only the 3 infra capabilities,
         run_phase('5.5') only the 4 web/JS/TLS ones."""
         calls = []
 
@@ -827,7 +826,7 @@ class TestRuntimePinVerification:
                                     "COMPLETED_EMPTY"), result["reason"]
 
 
-# ── Fix 5 (QA Stage 2-4): -version probe noise ────────────────────────────────
+# ── -version probe noise ────────────────────────────────────────
 
 def _make_probe_tool(tmp_path, name, *, exit_code, stdout, stderr=""):
     """A stand-in binary for probe_version tests.
@@ -848,7 +847,7 @@ def _make_probe_tool(tmp_path, name, *, exit_code, stdout, stderr=""):
 
 
 def test_probe_version_rejects_error_text_and_usage_banners(tmp_path):
-    """Fix 5 (QA Stage 2-4): tools that do not support -version must not
+    """tools that do not support -version must not
     surface error text or usage banners as their version — live repro:
     'jq: Unknown option -version', 'anew: flag provided but not defined:
     -version', 'puredns: Usage:', \"jsluice: unknown shorthand flag: 'v'
@@ -884,7 +883,7 @@ def test_probe_version_accepts_clean_version_lines(tmp_path):
 def test_install_capability_display_falls_back_to_installed(tmp_path,
                                                             monkeypatch,
                                                             capsys):
-    """Fix 5: a tool whose version probe comes back empty displays a plain
+    """a tool whose version probe comes back empty displays a plain
     'installed' instead of error text / usage banners."""
     noisy = _make_probe_tool(tmp_path, "noisy-tool", exit_code=2, stdout="",
                              stderr="noisy-tool: Unknown option -version\n")

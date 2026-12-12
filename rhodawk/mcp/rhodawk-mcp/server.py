@@ -18,8 +18,8 @@ from typing import Any
 _DIR = Path(__file__).resolve().parent
 # B-2: _DIR.parents[1] is the rhodawk/ PACKAGE dir (the flat `memory.*` /
 # `tools.*` imports inside redact.py, adapters.py etc. resolve against it),
-# while parents[2] is the repository ROOT. Server.py used to treat the
-# package dir as "_REPO": on a plain clone (non-editable venv) the repo root
+# while parents[2] is the repository ROOT. Treating the package dir as
+# "_REPO" breaks plain clones (non-editable venv): the repo root
 # was never on sys.path, so `import rhodawk` stayed dead and
 # .claude-plugin/plugin.json was unresolvable — serverInfo.version fell back
 # to the stale "0.1.0". Both anchors go on sys.path.
@@ -153,7 +153,7 @@ def _resolve_scope(scope_domains: list[str] | None,
     call that names a target without any scope source can no longer invent
     its own allowlist from the very string it was asked to attack.
 
-    B-2 (v2.3.3 QA): the caller-supplied-scope transparency audit moved INTO
+    B-2: the caller-supplied-scope transparency audit moved INTO
     this shared path. Every ACTIVE tool (rhodawk_recon, rhodawk_hunt,
     rhodawk_hunt_class, rhodawk_research, rhodawk_run_rtw_capability) passes
     ``audit_caller_scope=True`` with its identity, so a caller-supplied
@@ -315,7 +315,7 @@ def rhodawk_scope_check(
     if denied:
         return denied
     # B7-01: pass the FULL checker (manifest exclude_patterns included) —
-    # a bare allowlist rebuild used to report an excluded host as in_scope.
+    # a bare allowlist rebuild would report an excluded host as in_scope.
     result = adapters.scope_check(target, scope, checker=POLICY._checker)
     result["scope_source"] = source
     return redact_obj(result)

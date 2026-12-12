@@ -1,4 +1,4 @@
-"""BUG-7 (v2.3.4 QA batch 1) regression tests — README install docs.
+"""regression tests — README install docs.
 
 Missing from README.md's Install section:
 1. the existing ./install.sh flags (--non-interactive, --yes/-y,
@@ -57,7 +57,7 @@ class TestReadmeDocumentsPipxForceNote:
 
 
 class TestReadmeMcpProxyRequiresPython312:
-    """QA Batch 1-8 (Issue 2): installing ``[mcp,proxy]`` in ONE environment
+    """installing ``[mcp,proxy]`` in ONE environment
     resolves ONLY on Python >= 3.12 — on 3.10-3.11 mitmproxy 11.x pins
     ``h11<=0.14`` while ``mcp>=2.2.0`` requires ``h11>=0.16`` (pipx dies with
     ``resolution-too-deep``, uv silently downgrades the package to 2.0.8

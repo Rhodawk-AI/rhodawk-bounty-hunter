@@ -178,13 +178,13 @@ def safe_target_dirname(raw: str) -> str | None:
 
 
 def target_slug(raw: str) -> str | None:
-    """BUG-008 (v2.3.3 QA): THE canonical target -> artifact-directory slug,
+    """THE canonical target -> artifact-directory slug,
     shared by the CLI (engine.py), the MCP server (mcp/rhodawk-mcp/adapters
     .py) and recon_engine.sh (which keys its standalone default the same way
     via this helper). The normalized host, suffixed with ``_<port>`` when the
-    target carries an explicit port (C10 — ``127.0.0.1:8082`` and
-    ``127.0.0.1:8083`` previously collided on the bare host name and
-    overwrote each other's artifacts); portless targets keep the bare-host
+    target carries an explicit port (``127.0.0.1:8082`` and
+    ``127.0.0.1:8083`` get distinct slugs so they never overwrite each
+    other's artifacts); portless targets keep the bare-host
     name. Returns None for anything unsafe (same contract as
     safe_target_dirname — None means reject the target)."""
     host, port = normalize_target(raw)

@@ -100,7 +100,7 @@ def curl_request(url, method="GET", headers=None, data=None, timeout=10):
     return status, resp_headers, body
 
 
-# ── Scope + rate-limit infrastructure (R-21) ─────────────────────────────────
+# ── Scope + rate-limit infrastructure ─────────────────────────
 # The fuzzer actively sends crafted requests, so it runs ONLY under a verified
 # scope manifest, never against private/metadata hosts, and never faster than
 # the manifest/env allows.
@@ -670,7 +670,7 @@ def main():
         parser.print_help()
         sys.exit(1)
 
-    # R-21: a verified manifest is REQUIRED before this tool touches the
+    # A verified manifest is REQUIRED before this tool touches the
     # network — it drives both scope membership and the rate ceiling.
     try:
         scope_checker = _resolve_scope_checker(args)

@@ -1,4 +1,4 @@
-"""config.py — scope-proxy configuration & policy overlay (Component 1).
+"""config.py — scope-proxy configuration & policy overlay.
 
 Everything is dynamic: targets come from the SHA-256-verified
 ``CompiledScopeManifest``, engagement-specific rules from an optional
@@ -76,7 +76,7 @@ PROXY_TRANSPORT_ENV_VARS: tuple = (
     "NODE_EXTRA_CA_CERTS",
 )
 
-# v2.2.0 Plane 1b: curated read-only passive-intel / OSINT API preset. These
+# Plane 1b: curated read-only passive-intel / OSINT API preset. These
 # hosts are reachable ONLY for GET/HEAD (mutations -> 403
 # PASSIVE_INTEL_MUTATION_FORBIDDEN), never receive the mandatory X-Bug-Bounty
 # header stamping, and always pass DNSGuard (fail-closed). Operators override
@@ -109,7 +109,7 @@ DEFAULT_PASSIVE_INTEL_HOSTS: tuple = (
     "rdap.afrinic.net",
 )
 
-# v2.2.0 Plane 2 fallback upstream resolver pool, used ONLY when no
+# Plane 2 fallback upstream resolver pool, used ONLY when no
 # non-loopback upstream can be derived from /etc/resolv.conf (e.g. the
 # dual-homed PEP container whose resolv.conf points at a Docker bridge).
 # Configurable via $RHODAWK_PROXY_DNS_UPSTREAMS (comma-separated).
@@ -204,7 +204,7 @@ class ProxyPolicyOverlay:
     # fixtures) may enable it.
     allow_loopback_targets: bool = False
 
-    # ── v2.2.0 Plane 1b: read-only passive-intel allowlist ──────────────
+    # ── Plane 1b: read-only passive-intel allowlist ──────────────
     # Extra passive-intel hosts APPENDED to the curated default preset
     # (DEFAULT_PASSIVE_INTEL_HOSTS). GET/HEAD only; mutations -> 403.
     passive_intel_hosts: list[str] = field(default_factory=list)
@@ -213,14 +213,14 @@ class ProxyPolicyOverlay:
     replace_passive_intel_hosts: list = None
     # Master switch for the whole Plane 1b passive-intel allowlist.
     allow_passive_intel: bool = True
-    # ── v2.2.0 Plane 1b/3c: explicit OOB collaboration hosts ────────────
+    # ── Plane 1b/3c: explicit OOB collaboration hosts ───────────
     # DEFAULT EMPTY. Populated ONLY via policy overlay / CLI --collab-host /
     # $RHODAWK_COLLAB_HOST (interactsh-style OOB polling). Never a default.
     collab_hosts: list[str] = field(default_factory=list)
     # Extra non-web ports passive-intel hosts may be reached on for L4
     # (Plane 3), e.g. [43] for RDAP/WHOIS. Empty = HTTP ports only.
     passive_intel_l4_extra_ports: list[int] = field(default_factory=list)
-    # ── v2.2.0 Plane 3: origin-only non-web-port protection ─────────────
+    # ── Plane 3: origin-only non-web-port protection ─────────
     # Block non-web ports (anything outside 80/443) toward CDN edges.
     cdn_block_non_web_ports: bool = True
     # Extra IPv4/IPv6 CIDRs classified as shared CDN edges (beyond
@@ -270,7 +270,7 @@ class ProxyPolicyOverlay:
             raise PolicyOverlayError(
                 "policy overlay burst_multiplier must be > 0")
         self.allow_loopback_targets = bool(self.allow_loopback_targets)
-        # ── v2.2.0 field normalization (fail-closed coercion) ───────────
+        # ── field normalization (fail-closed coercion) ───────────
         self.passive_intel_hosts = [h.strip().lower() for h in _coerce_str_list(
             self.passive_intel_hosts, "passive_intel_hosts") if h.strip()]
         if self.replace_passive_intel_hosts is not None:
@@ -356,7 +356,7 @@ class ProxyConfig:
     dns_timeout: float = 2.0
     max_cname_hops: int = 8
     fsync_audit: bool = True
-    # ── v2.2.0 3-Plane supervisor knobs ─────────────────────────────────
+    # ── 3-Plane supervisor knobs ─────────────────────────────────
     # Plane 2 upstream resolvers (empty = derive from /etc/resolv.conf
     # non-loopback nameservers, else DEFAULT_DNS_UPSTREAM_POOL).
     dns_upstreams: tuple = ()

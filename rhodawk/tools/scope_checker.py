@@ -86,14 +86,14 @@ def _warn(msg: str) -> None:
     print(f"WARNING: scope checker {msg}", file=sys.stderr)
 
 
-# v2.1.4 Bug #16: the hermetic chaos-test fixture ships an INTENTIONAL
+# the hermetic chaos-test fixture ships an INTENTIONAL
 # path-constrained exclusion (app.inscope.example/private); the construction
 # warning it fires drowned line 1 of a passing 100/100 run. The suppression is
 # opt-in and scoped to the internal fixture builder — real operator manifests
 # keep warning.
 _PATTERN_WARNINGS_SUPPRESSED = False
 
-# v2.3.2 (fix 11): process-wide once-per-pattern memo. ScopeChecker is
+# process-wide once-per-pattern memo. ScopeChecker is
 # re-constructed on EVERY load (engine pre-flight, resolver auto-match, the
 # rtw_adapter, _scope_gate.sh calls, the PEP) — a manifest with a
 # path-constrained pattern (e.g. https://hackerone.com/mcp from H1's
@@ -131,7 +131,7 @@ class suppressed_pattern_warnings:
 
 def metadata_target_block_reason(target: str) -> str:
     """Return a block reason when ``target`` is a link-local / cloud-metadata
-    endpoint (v2.1.4 Bug #2): 169.254.0.0/16 (incl. 169.254.169.254), IPv6
+    endpoint: 169.254.0.0/16 (incl. 169.254.169.254), IPv6
     link-local fe80::/10, the AWS IPv6 metadata endpoint fd00:ec2::254, and
     metadata.google.internal. Returns "" when the target is not forbidden.
 
@@ -403,14 +403,13 @@ def extract_host_port(url: str) -> str:
 
 
 def apex_wildcard_hint(target: str, allow_patterns) -> str:
-    """QA Batches 1-5 (Issue 3): actionable hint for the classic
-    "authorize *.example.com, then scan the apex example.com" mistake.
-
-    README workflows repeatedly showed `recon target.com --scope-domain
-    '*.target.com'`, but the fail-closed matching rule (deliberate, tested:
+    """Actionable hint for the classic
+    "authorize *.example.com, then scan the apex example.com" mistake:
+    the fail-closed matching rule (deliberate, tested:
     *_domain_matches anchors wildcards to subdomains ONLY so a wildcard can
-    never silently widen the apex) blocks the apex — rc=3 with a block line
-    that used to name the patterns without explaining the mismatch.
+    never silently widen the apex) blocks the apex with rc=3, and this hint
+    explains the apex-vs-wildcard mismatch instead of only naming the
+    patterns.
 
     Returns "" unless the target parses as a domain AND a `*.<target>`
     wildcard is present in allow_patterns (i.e. the subdomain space IS
@@ -446,7 +445,7 @@ class ScopeChecker:
 
     @classmethod
     def from_manifest(cls, manifest_path_or_obj) -> "ScopeChecker":
-        """Build a checker from a typed CompiledScopeManifest (Commit 3 wiring).
+        """Build a checker from a typed CompiledScopeManifest.
 
         Accepts either a filesystem path to a compiled manifest or an already
         constructed ``CompiledScopeManifest`` object. The manifest is loaded
@@ -537,15 +536,15 @@ class ScopeChecker:
         # checks this checker is used for (the pre-flight gate, the adapter's
         # target check, and bare-host/URL filtering all evaluate default-port
         # bare hosts). The rule is retained (a URL with the exact port/path
-        # still matches), but every host-level check fails closed against it,
-        # which previously happened SILENTLY. Warn at construction, naming
+        # still matches), but every host-level check fails closed against it.
+        # Warn at construction, naming
         # the pattern and the reason, so a misconfigured scope surfaces
         # immediately instead of "everything got dropped and nothing said why".
         for rule in self._allow_domain_rules:
             if rule.get("port") is not None or rule.get("path"):
-                # v2.3.2: _warn_once — identical repeat constructions (every
-                # manifest load re-runs this loop) used to re-print the
-                # identical warning on stderr; the semantics are unchanged.
+                # _warn_once keeps identical repeat constructions (every
+                # manifest load re-runs this loop) from re-printing the
+                # identical warning on stderr.
                 _warn_once(
                     f"allow pattern {rule['raw']!r} carries a :port or /path "
                     "constraint — host-level checks (pre-flight gate, adapter "
@@ -709,7 +708,7 @@ class ScopeChecker:
         return len(in_scope), len(out_of_scope)
 
 
-# ── Shared manifest resolver (v2.0.7 P0) ─────────────────────────────────
+# ── Shared manifest resolver ─────────────────────────────────
 # scope-compile keys the compiled manifest by PROGRAM HANDLE
 # (<data_home>/recon/<handle>/scope/compiled_scope.json, mirrored at
 # <data_home>/scope/<handle>_compiled_scope.json) while recon/scanner
@@ -872,7 +871,7 @@ def resolve_scope_manifest(target: str, explicit_manifest: str | None = None,
             tampered.append(str(cand))
             continue
         try:
-            # PR47 (fix 4): auto-discovery probes EVERY manifest under the
+            # auto-discovery probes EVERY manifest under the
             # data home. Pattern-construction warnings from UNRELATED
             # manifests that do not cover this target are pure stderr noise
             # on every run (a host with many program handles printed dozens
@@ -959,14 +958,13 @@ def main(argv: list[str] | None = None) -> int:
         metavar="TARGET",
         help="exit 0 when TARGET is a link-local/cloud metadata endpoint "
              "(169.254.0.0/16, fe80::/10, fd00:ec2::254, "
-             "metadata.google.internal — forbidden scan target, v2.1.4 "
-             "Bug #2); exit 1 otherwise. Shared by engine.py pre-flight, "
+             "metadata.google.internal — forbidden scan target); exit 1 otherwise. Shared by engine.py pre-flight, "
              "recon_engine.sh and _scope_gate.sh so the gates never disagree.",
     )
     parser.add_argument(
         "--manifest",
         default=None,
-        help="Path to a compiled_scope.json manifest (Commit 2 artifact). "
+        help="Path to a compiled_scope.json manifest. "
              "Allow/exclude patterns and excluded classes are taken from the "
              "manifest (SHA-256 verified; tampered manifests fail with exit 3) "
              "instead of --domain/--exclude-domain flags.",

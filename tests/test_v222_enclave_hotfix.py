@@ -1,4 +1,4 @@
-"""v2.2.2 enclave allow-path & audit-integrity hotfix — regression suite.
+"""enclave allow-path & audit-integrity hotfix — regression suite.
 
 Covers every P0/P1/P2 defect confirmed by the two live Docker E2E audits,
 all deterministic and offline (loopback asyncio only, RFC 2606/5737 fixtures).
@@ -406,7 +406,7 @@ class TestEmptySurfaceDegraded:
         assert truth["counts"]["unique_urls"] == 0
 
     def test_no_candidates_stays_ok(self, tmp_path, monkeypatch):
-        """Backwards-compat contract (v2.2.1 B7): an empty/missing-input run
+        """Backwards-compat contract: an empty/missing-input run
         with no enumerated candidates is NOT degraded."""
         monkeypatch.setattr(rf, "_missing_core_tools", lambda: [])
         recon_dir = tmp_path / "recon"

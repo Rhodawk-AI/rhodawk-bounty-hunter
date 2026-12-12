@@ -1,10 +1,10 @@
-"""test_pr48_live_pi_agent_enclave_polish.py — PR48 last-mile live-execution
+"""test_pr48_live_pi_agent_enclave_polish.pylast-mile live-execution
 defect regressions (final main sign-off on Ubuntu 24.04), deterministic +
 offline.
 
 Four fixes, one regression area each:
 
-  Fix 1 (pi-test --mode live L1 120s timeout + BrokenPipeError):
+  (pi-test --mode live L1 120s timeout + BrokenPipeError):
     the real agent ignored the operator guidance, called run_recon, and
     Phase 5.5 virtualhosts fuzzing (rtw/.work/virtualhosts) against the
     5-route 127.0.0.1:<port> lab ate the whole 120s budget (rc=124); the
@@ -19,14 +19,14 @@ Four fixes, one regression area each:
       ip/local/cidr targets (mirrors the Phase 1.5 fix-12 guard) and the
       rtw_adapter.run_phase guard now covers Phase 5.5 too (defense in
       depth)
-  Fix 2 (rhodawk-agent --sandbox still ran brain.py inside the enclave):
+  (rhodawk-agent --sandbox still ran brain.py inside the enclave):
     EnclaveToolRunner built `rhodawk <phase> <domain> --scope-manifest ...`
     with NO --scan-only, so the runner-side pipeline invoked brain.py which
     tried http://localhost:11434 inside the air-gapped container
     ("[Brain] Ollama connection failed ... [!] No LLM provider available").
     The dispatcher now appends --scan-only for BOTH mapped phases (recon +
     hunt), matching `rhodawk recon --sandbox` / `rhodawk hunt --sandbox`.
-  Fix 3 (nuclei-templates missing in the runner): vuln_scanner.sh Check 2
+  (nuclei-templates missing in the runner): vuln_scanner.sh Check 2
     died with "[FTL] Could not run nuclei: no templates provided for scan"
     because Dockerfile.runner baked the nuclei binary but NO template
     corpus. The runner now bakes nuclei-templates at build time into a
@@ -38,7 +38,7 @@ Four fixes, one regression area each:
     $HOME/nuclei-templates symlink) — and the build FAILS CLOSED unless
     `nuclei -tl` run AS hunter (su hunter -c) resolves >100 templates and
     the exact Check 2 selector (`-tags sqli`) matches >0.
-  Fix 4 (EOL NVIDIA NIM model): qwen/qwen2.5-coder-32b-instruct returned
+  (EOL NVIDIA NIM model): qwen/qwen2.5-coder-32b-instruct returned
     HTTP 410 Gone (retired 2026-05-12) — removed from every catalog /
     default / doc; the active nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
     takes its slot while nvidia/nemotron-3-ultra-550b-a55b stays the
@@ -91,7 +91,7 @@ def _run_live_region() -> str:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Fix 1 — L1 120s timeout + BrokenPipeError
+# L1 120s timeout + BrokenPipeError
 # ══════════════════════════════════════════════════════════════════════════════
 
 
@@ -161,9 +161,9 @@ class TestFix1PiLabLiveTimeoutAndBrokenPipe:
 
     def test_engine_phase_5_5_skips_domain_only_targets(self):
         """recon_engine.sh Phase 5.5 must gate on TARGET_TYPE BEFORE the
-        _rtw_ready check — virtualhosts fuzzing is domain-only, and on the
-        live L1 run it ate the whole 120s budget against 127.0.0.1:<port>
-        (consistent with Phase 1.5's v2.3.2 fix-12 skip)."""
+        _rtw_ready check — virtualhosts fuzzing is domain-only and would
+        otherwise eat the whole 120s budget against 127.0.0.1:<port>
+        (consistent with the Phase 1.5 skip)."""
         i = ENGINE_SRC.index('log_info "Phase 5.5')
         j = ENGINE_SRC.index("elif _rtw_ready", i)
         seg = ENGINE_SRC[i:j]
@@ -203,7 +203,7 @@ class TestFix1PiLabLiveTimeoutAndBrokenPipe:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Fix 2 — EnclaveToolRunner passes --scan-only for both mapped phases
+# EnclaveToolRunner passes --scan-only for both mapped phases
 # ══════════════════════════════════════════════════════════════════════════════
 
 
@@ -257,7 +257,7 @@ class TestFix2AgentSandboxScanOnly:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Fix 3 — Dockerfile.runner bakes nuclei-templates for UID 10002
+# Dockerfile.runner bakes nuclei-templates for UID 10002
 # ══════════════════════════════════════════════════════════════════════════════
 
 
@@ -350,7 +350,7 @@ class TestFix3RunnerNucleiTemplates:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Fix 4 — EOL NVIDIA NIM model replaced with active models
+# EOL NVIDIA NIM model replaced with active models
 # ══════════════════════════════════════════════════════════════════════════════
 
 

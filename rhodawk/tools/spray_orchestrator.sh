@@ -96,7 +96,7 @@ esac
 # Target host extraction
 TARGET_HOST="$(echo "$TARGET_URL" | sed -E 's|^https?://([^/:]+).*|\1|')"
 
-# ── Fail-closed scope gate (R-16) ────────────────────────────────────────────
+# ── Fail-closed scope gate ────────────────────────────────────────────
 # A password spray is the most account-lockout-dangerous tool in the kit: the
 # same manifest contract as recon_engine.sh applies, and the target host must
 # be inside the verified manifest BEFORE the pre-flight confirmation UI.
@@ -111,14 +111,14 @@ if ! rhodawk_scope_gate_check "$TARGET_URL"; then
     log_err "Target is outside the verified scope manifest — 0 requests sent"
     exit 3
 fi
-# Defense in depth (mission fix 3): forward the verified manifest so the
+# Defense in depth: forward the verified manifest so the
 # spawned spray modules enforce the SAME contract themselves — they are
-# runnable standalone and previously had NO internal scope check.
+# runnable standalone and must not run without an internal scope check.
 if [ -n "${_SCOPE_GATE_MANIFEST:-}" ]; then
     export RHODAWK_SPRAY_SCOPE_MANIFEST="$_SCOPE_GATE_MANIFEST"
 fi
 
-# umask 077 (R-18): spray audit logs contain usernames against a live target.
+# umask 077: spray audit logs contain usernames against a live target.
 umask 077
 
 # Counts

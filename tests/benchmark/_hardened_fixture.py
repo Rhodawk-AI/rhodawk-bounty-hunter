@@ -245,9 +245,9 @@ def _find_free_port() -> int:
 
 def main() -> int:
     # Bind BEFORE announcing: printing "serving on ..." before the socket
-    # bind made a busy port lie to the user and then crash with a raw
-    # unhandled OSError traceback. Ported from the retired demo app's BUG-3
-    # fix (same contract, fixture naming/env vars).
+    # bind would make a busy port lie to the user and then crash with a raw
+    # unhandled OSError traceback (same contract as the retired demo app,
+    # fixture naming/env vars included).
     try:
         httpd = ThreadingHTTPServer((HOST, PORT), HardenedFixtureHandler)
     except OSError as exc:

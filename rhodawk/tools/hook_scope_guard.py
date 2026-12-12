@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""hook_scope_guard.py -- deterministic PreToolUse scope guard (Commit 4).
+"""hook_scope_guard.py -- deterministic PreToolUse scope guard.
 
 Wired from ``hooks/hooks.json`` as a Claude Code ``PreToolUse`` hook. Every
 tool call that could touch the network arrives as JSON on stdin:
@@ -25,12 +25,12 @@ Behaviour (fail-closed, deterministic -- no judgment calls):
       3. ``tool_input["manifest_path"]`` (MCP tools carry it);
       4. ``$RHODAWK_SCOPE_MANIFEST`` environment variable;
       5. target-derived default location, anchored to the runtime data home
-         (B-4: never an attacker-plantable ``Path.cwd()``):
+         (never an attacker-plantable ``Path.cwd()``):
          ``${RHODAWK_HOME:-~/.rhodawk}/recon/<target>/scope/compiled_scope.json``;
       6. otherwise: a ``recon/*/scope/compiled_scope.json`` glob under the
          data home (``$RHODAWK_HOME`` — CWD only when it lives INSIDE the
          data home) plus the ``scope/*_compiled_scope.json`` mirror root
-         (v2.0.8 §3.3 parity with ``scope_checker.resolve_scope_manifest``:
+         parity with ``scope_checker.resolve_scope_manifest``:
          a manifest compiled with a custom ``--output`` leaves ONLY the
          ``$RHODAWK_HOME/scope/<handle>_compiled_scope.json`` mirror, and the
          hook must allow exactly what ``rhodawk recon`` allows) -- allowed
@@ -45,12 +45,12 @@ Behaviour (fail-closed, deterministic -- no judgment calls):
     -> ``exit 2`` with a ``SCOPE_HOOK_BLOCK`` message on stderr (Claude Code
     surfaces stderr + exit 2 back to the model as a tool-call block).
 
-B-3: raw network one-liners in Bash calls are ACTIVE work, not read-only —
+Raw network one-liners in Bash calls are ACTIVE work, not read-only —
 ``nc`` / ``ncat`` / ``socat`` / ``openssl s_client`` and
 ``python[23] -c "import urllib|requests|http.client|httpx|socket ..."``
 classify as ``active`` and require the same verified manifest as scanners.
-B-3/B-4: ``curl`` / ``wget`` to a NON-loopback host with NO resolvable
-manifest now fails closed (``exit 2``); loopback and non-URL fetches stay
+``curl`` / ``wget`` to a NON-loopback host with NO resolvable
+manifest fails closed (``exit 2``); loopback and non-URL fetches stay
 allowed, and ``RHODAWK_HOOK_ALLOW_UNSCOPED_FETCH=1`` is the explicit opt-in
 for authorized unscoped fetches.
 
@@ -80,13 +80,12 @@ import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
-# ── durable-copy repo resolution (live-sandbox P0 fix) ────────────────────
+# ── durable-copy repo resolution ────────────────────
 # install.sh copies this guard to ~/.rhodawk/hooks/hook_scope_guard.py and
 # records the source repo in ~/.rhodawk/hooks/.repo_root (0600). The copy is
-# NOT two directories below the package, so the historical "flat import"
-# fallback below resolves nothing and the module import crashed with an
-# exit-1 ModuleNotFoundError traceback before main() could fail closed.
-# Resolution order here: $RHODAWK_REPO_DIR, then the .repo_root record. When
+# NOT two directories below the package, so the "flat import" fallback below
+# would resolve nothing. Resolution order here: $RHODAWK_REPO_DIR, then the
+# .repo_root record. When
 # a valid repo is found, BOTH the repo root and the rhodawk/ package dir go
 # on sys.path so `rhodawk._compat`, `contracts.scope` (rhodawk/contracts)
 # and `scope_checker` all import cleanly — even under bare system python3,
@@ -206,7 +205,7 @@ _MANIFEST_IN_COMMAND_RE = re.compile(
     r"(?:--scope-manifest|--manifest)[\s=](\"[^\"]+\"|'[^']+'|\S+)"
 )
 
-# v2.1.4 Bug #6: option flags whose NEXT token is a VALUE — skipped (together
+# option flags whose NEXT token is a VALUE — skipped (together
 # with the value) when parsing the positional target of an active Bash CLI
 # call. Boolean flags (--quick, --no-scope-check, ...) need no skipping.
 _HOOK_VALUE_FLAGS = frozenset((
@@ -220,7 +219,7 @@ _HOOK_VALUE_FLAGS = frozenset((
 # (rhodawk recon|r|hunt|h|full-hunt <target>, or the engine scripts).
 _HOOK_ACTIVE_SUBCMD_RE = re.compile(r"^(?:recon|r|hunt|h|full-hunt)$")
 
-# Fix 2 (mission item 2): bare curl/wget to an arbitrary host is real
+# Bare curl/wget to an arbitrary host is real
 # network traffic toward a possibly out-of-scope target. When a scope
 # manifest IS resolvable, every explicit http(s) URL in the command must be
 # inside the verified manifest; without any manifest the documented
@@ -228,11 +227,10 @@ _HOOK_ACTIVE_SUBCMD_RE = re.compile(r"^(?:recon|r|hunt|h|full-hunt)$")
 CURL_WGET_RE = re.compile(r"\b(?:curl|wget)\b")
 _HTTP_URL_RE = re.compile(r"https?://[^\s\"'<>]+")
 
-# ── Layer 1B Issue #5 (SECURITY): direct active-scanner invocations ───────
-# Live defect: `nuclei -u https://example.com` in a Bash tool call classified
-# as "readonly" and exited 0 (ALLOW) with ZERO scope manifest present — the
-# PreToolUse gate was trivially bypassed by calling the bundled scanners
-# directly instead of through the rhodawk engine.
+# ── Direct active-scanner invocations ─────────────────────────────
+# `nuclei -u https://example.com` in a Bash tool call must classify as
+# "active", never "readonly": calling the bundled scanners directly instead
+# of through the rhodawk engine must not bypass the PreToolUse scope gate.
 ACTIVE_SCANNER_BINARIES = frozenset((
     "nuclei", "ffuf", "nmap", "masscan", "naabu", "httpx", "katana",
     "subfinder", "amass", "gau", "waybackurls", "dnsx", "sqlmap", "dalfox",
@@ -268,7 +266,7 @@ _SCANNER_INVOCATION_RE = re.compile(
     r"(?:\s+(-{1,2}(?:version|h|help|V)|version|help)(?![\w-]))?"
 )
 
-# Explicit target arguments of scanner invocations (Layer 1B Issue #5):
+# Explicit target arguments of scanner invocations:
 # -u/-url/-target/-d/-domain/-host values, checked against the verified
 # manifest in addition to every http(s) URL in the command. Bare -t/-h are
 # deliberately NOT consumed here (-t is threads in ffuf, -h is help in most
@@ -279,9 +277,9 @@ _SCANNER_TARGET_FLAG_RE = re.compile(
     re.IGNORECASE,
 )
 
-# B-3: raw network one-liners. nc/ncat/socat/`openssl s_client` are arbitrary
-# socket clients (connect, bind shells, TLS tunnels) — they were classified
-# "readonly" and bypassed the hook entirely. Same command-position + version
+# Raw network one-liners. nc/ncat/socat/`openssl s_client` are arbitrary
+# socket clients (connect, bind shells, TLS tunnels) — never read-only. Same
+# command-position + version
 # probe semantics as the scanner regex.
 _NET_CLIENT_RE = re.compile(
     r"(?:^|[\n;|&]|\$\(|`|\(|\{|['\"])\s*"
@@ -304,8 +302,8 @@ _NET_LIB_MARKERS = ("urllib", "requests", "http.client", "httpx", "socket")
 def python_net_oneliner(command: str) -> bool:
     """True when a `python[23] -c <code>` argument references a network lib.
 
-    B-3: `python3 -c "import urllib.request; ..."` fetched arbitrary hosts
-    while classified read-only. Only the quoted code of a real -c invocation
+    `python3 -c "import urllib.request; ..."` is network work, never
+    read-only. Only the quoted code of a real -c invocation
     counts; plain mentions in echo/args do not."""
     for match in _PY_C_RE.finditer(command or ""):
         code = match.group(1) or match.group(2) or ""
@@ -358,19 +356,19 @@ def classify(tool_name: str, tool_input: dict) -> str:
                 return "active"
             if ACTIVE_CLI_RE.search(command):
                 return "active"
-            # Layer 1B Issue #5: a direct scanner invocation (nuclei, ffuf,
+            # A direct scanner invocation (nuclei, ffuf,
             # nmap, ...) IS active work. Version/help/existence probes
             # (nuclei -version, which nuclei) are NOT — scanner_invocation
             # returns None for them so they stay read-only.
             if scanner_invocation(command):
                 return "active"
-            # B-3: raw network one-liners (nc/ncat/socat/openssl s_client,
+            # Raw network one-liners (nc/ncat/socat/openssl s_client,
             # python -c urllib/requests/socket/...) are active network work,
-            # not read-only — previously they bypassed the hook entirely.
+            # never read-only.
             if network_one_liner(command):
                 return "active"
             if CURL_WGET_RE.search(command):
-                # Fix 2 + B-3: bare curl/wget IS network work. Classified as
+                # Bare curl/wget IS network work. Classified as
                 # "fetch": with a RESOLVABLE manifest, out-of-scope URL hosts
                 # are blocked; without one, fetches to NON-loopback hosts now
                 # FAIL CLOSED (loopback + non-URL fetches stay allowed;
@@ -399,7 +397,7 @@ def _extract_target(command: str) -> str:
 
 
 def _bash_active_target(command: str) -> str:
-    """v2.1.4 Bug #6: positional TARGET of an active Bash CLI call, parsed
+    """positional TARGET of an active Bash CLI call, parsed
     with proper flag skipping — `rhodawk recon|r|hunt|h|full-hunt <target>`
     and `recon_engine.sh|full_hunt.sh <target>`. Flags AND their option
     values (--provider, --model, --scope-manifest, --scope-domain, --proxy,
@@ -437,7 +435,7 @@ def _bash_active_target(command: str) -> str:
 
 
 def _active_call_target(tool_name: str, tool_input: dict, command: str) -> str:
-    """v2.1.4 Bug #6: the requested target of an ACTIVE tool call.
+    """the requested target of an ACTIVE tool call.
 
     MCP-shaped payloads: tool_input["target"] (falling back to
     target_domain/domain/url/asset). Bash invocations: the positional target
@@ -472,7 +470,7 @@ def _normalize_target(raw: str) -> str:
 def _data_home() -> Path:
     """Runtime data home: $RHODAWK_HOME when set, else ~/.rhodawk.
 
-    B-4: manifest auto-discovery anchors here (and only here, plus a CWD
+    Manifest auto-discovery anchors here (and only here, plus a CWD
     that itself lives inside the data home) so a self-consistent manifest
     planted in an arbitrary working directory can never self-authorize."""
     env = get_env("RHODAWK_HOME", default="")
@@ -490,7 +488,7 @@ def _expand_relative(candidate: str):
         return
     yield Path.cwd() / p
     yield REPO_ROOT / p
-    # B-4: also try the data home for relative explicit paths — an operator
+    # Also try the data home for relative explicit paths — an operator
     # may pass a data-home-relative manifest from any working directory.
     yield _data_home() / p
 
@@ -530,14 +528,13 @@ def resolve_manifest(explicit, tool_input, command, env) -> tuple:
     target = _normalize_target(target)
     derived_missing = None
     if target:
-        # B-4: anchored to the data home — the old CWD-relative
-        # `recon/<target>/scope/compiled_scope.json` let a planted
-        # self-consistent manifest in an arbitrary working directory
-        # self-authorize any active tool.
+        # Anchored to the data home: a planted
+        # self-consistent manifest in an arbitrary working directory must
+        # never self-authorize an active tool.
         derived = _data_home() / "recon" / target / MANIFEST_REL
         if derived.is_file():
             return str(derived), None, f"target-derived ({target}, data home)"
-        # v2.0.7: the target-derived path is authoritative only while it
+        # the target-derived path is authoritative only while it
         # exists. A manifest compiled under a DIFFERENT program handle
         # (`scope-compile acme` vs target acme.example) lives elsewhere, so
         # fall through to the data-home auto-match below instead of
@@ -547,15 +544,15 @@ def resolve_manifest(explicit, tool_input, command, env) -> tuple:
         # the operator compiled for this target.
         derived_missing = derived
     # 6. exactly one manifest under recon/ (or the scope/ mirror root) —
-    # anchored to the data home (B-4); a CWD outside the data home is never
-    # trusted as a glob root. v2.0.8 §3.3: the data-home auto-match must
-    # discover BOTH the primary recon/<handle>/scope/compiled_scope.json copy
+    # anchored to the data home; a CWD outside the data home is never
+    # trusted as a glob root. The data-home auto-match discovers BOTH
+    # the primary recon/<handle>/scope/compiled_scope.json copy
     # AND the <data_home>/scope/<handle>_compiled_scope.json mirror — a
     # manifest compiled with a custom --output leaves ONLY the mirror, and
-    # the hook previously blocked (exit 2) where `rhodawk recon` succeeded.
+    # the hook must allow exactly what `rhodawk recon` allows.
     # This is the same discovery set as
-    # scope_checker.resolve_scope_manifest() (d) — the two entrypoints can
-    # no longer disagree.
+    # scope_checker.resolve_scope_manifest() (d) — the two entrypoints
+    # never disagree.
     base_roots = [_data_home()]
     try:
         cwd = Path.cwd().resolve()
@@ -579,7 +576,7 @@ def resolve_manifest(explicit, tool_input, command, env) -> tuple:
         except OSError:
             continue
     # Mirror copies (scope-compile artifacts / custom --output) live under
-    # the data home ONLY — never under an untrusted CWD (B-4 unchanged).
+    # the data home ONLY — never under an untrusted CWD.
     try:
         for found in _data_home().glob("scope/*_compiled_scope.json"):
             resolved = found.resolve()
@@ -591,7 +588,7 @@ def resolve_manifest(explicit, tool_input, command, env) -> tuple:
     if len(matches) == 1:
         return matches[0], None, "auto-detected single manifest"
     if len(matches) > 1:
-        # v2.0.7 + v2.0.8 §3.3: handle→target auto-match — several programs
+        # Handle→target auto-match — several programs
         # may live under recon/ or the scope/ mirror root at once. When
         # exactly ONE hash-verified manifest actually covers the requested
         # target, honoring it is unambiguous and strictly more precise than
@@ -666,7 +663,7 @@ def verify_manifest(raw_path: str):
     return False, (last_error or f"manifest not found: {raw_path}")
 
 
-# ── fetch (curl/wget) scope check — Fix 2 ─────────────────────────────────
+# ── fetch (curl/wget) scope check─────────────────────────────────
 
 def _load_scope_checker():
     """Import ScopeChecker from either supported import path."""
@@ -699,7 +696,7 @@ def _out_of_scope_fetch_urls(command: str, checker) -> list:
     return hosts_out
 
 
-# B-3: loopback hosts are benign fetch targets (local doctor/API servers);
+# Loopback hosts are benign fetch targets (local doctor/API servers);
 # everything else needs a manifest or the explicit opt-in.
 _LOOPBACK_HOST_RE = re.compile(
     r"^(?:localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|\[?::1\]?|0\.0\.0\.0)(?::\d+)?$",
@@ -708,7 +705,7 @@ _LOOPBACK_HOST_RE = re.compile(
 
 
 def _external_fetch_urls(command: str) -> list:
-    """http(s) URLs in a fetch command whose host is NOT loopback (B-3)."""
+    """http(s) URLs in a fetch command whose host is NOT loopback."""
     out = []
     for url in _HTTP_URL_RE.findall(command or ""):
         try:
@@ -722,7 +719,7 @@ def _external_fetch_urls(command: str) -> list:
 
 
 def _out_of_scope_scanner_targets(command: str, checker) -> list:
-    """Layer 1B Issue #5: explicit targets of a direct scanner invocation
+    """Explicit targets of a direct scanner invocation
     that the verified manifest does NOT cover — every http(s) URL in the
     command plus the values of -u/-url/-target/-d/-domain/-host. Bare-host
     values get an https:// scheme prepended for the scope check."""
@@ -770,23 +767,20 @@ def main(argv=None) -> int:
         stdin_data = "" if sys.stdin.isatty() else (sys.stdin.read() or "")
     except Exception:  # noqa: BLE001
         stdin_data = ""
-    # B-10 / LOCKED CONTRACT — empty stdin is an intentional Claude Code
+    # LOCKED CONTRACT — empty stdin is an intentional Claude Code
     # no-op, NOT a fail-closed case: hooks may legitimately be invoked with
     # stdin closed (registration probes / `--tool` CLI override runs), and an
     # empty payload carries nothing to classify, so it is allowed (exit 0)
-    # exactly like a read-only call. This allow contract is mandated by the
-    # existing regression test
-    # tests/test_prompts_and_hooks.py::TestHookScopeGuard::
+    # exactly like a read-only call. This allow contract is locked by the
+    # test tests/test_prompts_and_hooks.py::TestHookScopeGuard::
     # test_unparseable_stdin_treated_as_non_target (empty stdin + no CLI
-    # override -> exit 0) and locked again in
-    # tests/test_blind_audit_fixes.py. Only a NON-empty payload we
-    # cannot parse fails closed below (R-11).
+    # override -> exit 0). Only a NON-empty payload we
+    # cannot parse fails closed below.
     if stdin_data.strip():
-        # FAIL CLOSED (R-11): a hook payload we cannot parse is NOT treated as
+        # FAIL CLOSED: a hook payload we cannot parse is NOT treated as
         # a harmless read-only call — the only safe assumption is that it may
         # be an active network tool whose scope we cannot verify, so it is
-        # blocked (exit 2) with an actionable message. The previous fail-open
-        # behavior let malformed JSON bypass the scope gate entirely.
+        # blocked (exit 2) with an actionable message.
         try:
             parsed = json.loads(stdin_data)
         except ValueError:
@@ -799,11 +793,10 @@ def main(argv=None) -> int:
                   "object, got " + type(parsed).__name__ + ") — blocked "
                   "fail-closed.", file=sys.stderr)
             return 2
-        # v2.1.4 Bug #5: a dict payload whose tool_name is missing, empty or
-        # non-string used to classify "readonly" and silently allow (exit 0) —
-        # the same fail-open hole as the invalid-JSON one fixed in R-11: a
-        # call we cannot even NAME cannot be classified, so the only safe
-        # assumption is that it may be active work. Fail closed (exit 2).
+        # A dict payload whose tool_name is missing, empty or
+        # non-string cannot be classified at all — the same fail-closed rule
+        # as invalid JSON: a call we cannot even NAME may be active work.
+        # Fail closed (exit 2).
         # Empty stdin (no payload at all) and the --tool CLI-override runs
         # keep their locked contracts (exit 0 allow / explicit override).
         raw_tool_name = parsed.get("tool_name")
@@ -829,7 +822,7 @@ def main(argv=None) -> int:
 
     classification = classify(tool_name, tool_input)
     if classification == "fetch":
-        # Fix 2 (mission item 2): curl/wget with explicit http(s) URLs is
+        # curl/wget with explicit http(s) URLs is
         # checked against a RESOLVABLE manifest. Without any resolvable
         # manifest the allow-behavior is unchanged (manifest-less sessions
         # keep working: installers, doctor Bash, ad-hoc curls to unrelated
@@ -868,10 +861,9 @@ def main(argv=None) -> int:
                       f"program scope changed.", file=sys.stderr)
                 return 2
             return 0  # in-scope / loopback / non-URL fetch: allowed
-        # B-3 fail-closed: NO manifest resolvable + a NON-loopback fetch
-        # target. The old behavior allowed any curl/wget through (installers
-        # / doctor convenience), which let a model probe arbitrary hosts with
-        # zero scope validation. Loopback + non-URL fetches stay allowed;
+        # Fail-closed: NO manifest resolvable + a NON-loopback fetch
+        # target. A fetch without any scope validation must not probe
+        # arbitrary hosts. Loopback + non-URL fetches stay allowed;
         # RHODAWK_HOOK_ALLOW_UNSCOPED_FETCH=1 is the explicit opt-in.
         external = _external_fetch_urls(command)
         if external and get_env("RHODAWK_HOOK_ALLOW_UNSCOPED_FETCH",
@@ -905,7 +897,7 @@ def main(argv=None) -> int:
               f"(manifest source: {source}). {error}", file=sys.stderr)
         return 2
 
-    # v2.1.4 Bug #6: a verified manifest alone is NOT enough — the requested
+    # a verified manifest alone is NOT enough — the requested
     # TARGET of the active call must also be INSIDE it. Previously only direct
     # scanner invocations got a membership check, so `Bash: rhodawk recon
     # <oos-target> --scope-manifest <valid>` and MCP rhodawk_recon payloads
@@ -931,7 +923,7 @@ def main(argv=None) -> int:
                       file=sys.stderr)
                 return 2
 
-    # Layer 1B Issue #5: even with a VERIFIED manifest, the explicit
+    # Even with a VERIFIED manifest, the explicit
     # URL/host targets of a direct scanner invocation must be inside the
     # verified scope — otherwise `nuclei -u https://evil-oos.com` runs
     # unblocked on any machine that happens to hold one valid manifest.

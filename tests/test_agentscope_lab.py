@@ -276,7 +276,7 @@ def test_lab_venv_and_data_are_gitignored():
         "the lab venv (lab/agentscope/.venv) must be covered by the .venv/ rule"
 
 
-# ── v2.3.4 QA (Issue 3): Python >= 3.12 floor + pre-flight :8080 ordering ────
+# ── Python >= 3.12 floor + pre-flight :8080 ordering ─────────────────────────
 
 def test_start_sh_enforces_python_3_12_floor():
     text = START_SH.read_text(encoding="utf-8")
@@ -323,7 +323,7 @@ def _prep_lab_copy(tmp_path: Path) -> Path:
     shutil.copy(SERVE_LAB, lab / "serve_lab.py")
     # a pinned-requirements file that WOULD fail to install on this host —
     # the pre-flight must exit BEFORE any pip work even when the SDK install
-    # is doomed (the exact QA Issue 3 shape on Python 3.11)
+    # is doomed (e.g. an SDK requiring Python >= 3.12 on a 3.11 host)
     (lab / "requirements-pinned.txt").write_text(
         "av==19.0.2  # Requires-Python >=3.12 — install would fail\n",
         encoding="utf-8")

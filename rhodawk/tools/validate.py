@@ -42,10 +42,10 @@ try:
     import certifi
     _SSL_CTX = ssl.create_default_context(cafile=certifi.where())
 except ImportError:
-    # certifi isn't installed — never disable verification: see
-    # SECURITY-REVIEW-2026-08-22.md finding #9 — this fallback used to
-    # disable verification outright, silently exposing every request to
-    # MITM on any stock install, since certifi is not a declared dependency.
+    # certifi isn't installed — never disable verification: the fallback
+    # below stays a verifying
+    # context (system CA store), since certifi is not a declared dependency
+    # and a non-verifying fallback would expose every request to MITM.
     _SSL_CTX = ssl.create_default_context()
 
 # ─── Color codes ──────────────────────────────────────────────────────────────
@@ -811,9 +811,9 @@ def write_validation_json(output_dir: str, info: dict, gate_notes: dict) -> str:
     try:
         from tools.research_log import draft_from_validation, new_finding_id
         finding_id = new_finding_id()
-        # Audit R-01: default to the data home's hunt-memory, never a
-        # CWD-relative ./hunt-memory (a validation run from the repo root used
-        # to drop journal.jsonl straight into the source tree).
+        # Default to the data home's hunt-memory, never a
+        # CWD-relative ./hunt-memory (a validation run from the repo root must
+        # not drop journal.jsonl straight into the source tree).
         memory_dir = (get_env("RHODAWK_MEMORY_DIR")
                       or os.path.join(get_env("RHODAWK_HOME")
                                       or os.path.expanduser("~/.rhodawk"),

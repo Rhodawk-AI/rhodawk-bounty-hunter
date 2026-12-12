@@ -1,4 +1,4 @@
-"""v2.1.4 black-box audit fixes — regression suite (all 19 findings).
+"""black-box audit fixes — regression suite (all 19 findings).
 
 Offline-safe by construction: every subprocess test isolates HOME +
 RHODAWK_HOME into tmp_path (conftest), passes RHODAWK_NO_BIN_PATH=1 so no
@@ -78,14 +78,14 @@ def iso_home(tmp_path):
 
 # Names of the recon/attack binaries whose HOST installs (go install puts
 # them in ~/go/bin or /usr/local/bin — both reachable via the run_cli PATH
-# or the engine's own PATH re-prepend) turned the bin-less pipeline tests
-# into multi-minute live scans on developer VPSes (v2.3.2 hermetic fix).
+# or the engine's own PATH re-prepend) would turn the bin-less pipeline
+# tests into multi-minute live scans — these suites must stay hermetic.
 _SCANNER_BINARIES = (
     "subfinder", "amass", "httpx", "nmap", "nuclei", "ffuf", "dnsx",
     "puredns", "gau", "gotator", "waybackurls", "katana", "anew", "unfurl",
     "subzy", "arjun", "dalfox", "crlfuzz", "gowitness", "naabu",
     "alterx", "cdncheck", "mapcidr", "notify", "google-web-tool",
-    # v2.3.2 live-VPS fix: /usr/bin/{curl,wget,dig,host,nslookup} are REAL
+    # /usr/bin/{curl,wget,dig,host,nslookup} are REAL
     # on an Ubuntu VPS and sit on the test PATH (stub dir is first, but
     # these names were simply missing) — Phase 6.5's config-exposure curl
     # then hit live localhost services and the 90s timeout expired.
@@ -259,7 +259,7 @@ class TestBug4HuntPreflightAuthority:
         assert "RHODAWK_SCOPE_UNSAFE=1" in combined
 
     def test_unsafe_opt_out_passes_preflight(self, iso_home, tmp_path):
-        # v2.3.2 hermetic fix: with the opt-out the run enters the real
+        # hermetic fix: with the opt-out the run enters the real
         # pipeline, so PATH must not carry the host's live scanners. run_cli's
         # PATH includes /usr/local/bin (where go-installed recon tools live on
         # a VPS) and RHODAWK_NO_BIN_PATH=1 only stops the engine's own
@@ -425,7 +425,7 @@ class TestBug9SingleDecisionBanner:
 class TestBug10AgentStartupFailure:
     def test_missing_ollama_clean_exit_1_no_traceback(self, iso_home,
                                                       tmp_path):
-        # v2.3.0 CONTRACT UPDATE: the builtin ReAct agent no longer needs the
+        # CONTRACT UPDATE: the builtin ReAct agent no longer needs the
         # `ollama` pip package at all (REST /api/chat via agent_providers).
         # The startup failure that remains is an UNREACHABLE OLLAMA SERVER:
         # this test stubs the package as un-importable anyway (proving the
@@ -445,7 +445,7 @@ class TestBug10AgentStartupFailure:
                  "RHODAWK_HOME": str(iso_home),
                  "PYTHONPATH": str(stub_dir),
                  "PYTHONDONTWRITEBYTECODE": "1",
-                 # v2.3.2 hermetic fix: pin OLLAMA_HOST to a dead port HERE —
+                 # hermetic fix: pin OLLAMA_HOST to a dead port HERE —
                  # the docstring always claimed the iso_home fixture does this,
                  # but iso_home only creates a directory. On a host running a
                  # real local Ollama on :11434 the preflight probe SUCCEEDED,
@@ -464,9 +464,9 @@ class TestBug10AgentStartupFailure:
         import agent
         from agent import _agent_preflight_backend
 
-        # v2.2.2 P2: force the package-missing state in-process too — the
+        # P2: force the package-missing state in-process too — the
         # active venv may legitimately have `ollama` installed.
-        # v2.3.0: with the builtin REST loop the package is optional, so the
+        # with the builtin REST loop the package is optional, so the
         # preflight for an UNNAMED provider still probes the Ollama server
         # (unreachable here via OLLAMA_HOST) and exits 1 with the fix line.
         monkeypatch.setattr(agent, "_OLLAMA_OK", False)
@@ -582,7 +582,7 @@ class TestBug14UninstallMcp:
 
     def test_agent_mcp_removes_first_merge_bak_without_rhodawk_marker(
             self, tmp_path):
-        """QA Stage 2-4 Fix 2 (S12_uninst_mcp_merge): install.sh's atomic
+        """(S12_uninst_mcp_merge): install.sh's atomic
         merge writes settings.json.bak as a snapshot of the PRE-merge file.
         On a first merge into a user file that never contained rhodawk, the
         snapshot carries NO rhodawk string — the old grep -qi rhodawk guard
@@ -771,7 +771,7 @@ class TestBug19DocsAndConfigParity:
         import importlib
         import engine as engine_mod
         monkeypatch.setenv("RHODAWK_HOME", str(tmp_path / "home"))
-        # v2.2.2: engine.py now honors $RHODAWK_CONFIG_FILE (parity with
+        # engine.py now honors $RHODAWK_CONFIG_FILE (parity with
         # brain.py) — clear the conftest-wide override so THIS test exercises
         # the $RHODAWK_HOME-derived default path (mirrors the delenv in
         # test_brain_saved_config_honors_rhodawk_home below).

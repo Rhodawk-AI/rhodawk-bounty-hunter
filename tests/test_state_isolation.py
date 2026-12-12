@@ -1,4 +1,4 @@
-"""Regression tests for the v2.0.3 pre-launch audit fixes (G1, G2, G3, G18).
+"""Regression tests for the pre-launch audit gates (G1, G2, G3, G18).
 
 Pins the negatives that motivated each fix:
 
@@ -136,8 +136,8 @@ class TestMcpDataHomeRoots:
             assert bad not in src, f"adapters.py re-rooted runtime data at {bad}"
 
     def test_server_get_finding_resolves_against_data_home(self):
-        """rhodawk_get_finding must read under the data home (it used to
-        resolve paths against _REPO)."""
+        """rhodawk_get_finding must read under the data home — never
+        resolve paths against _REPO."""
         src = (MCP / "server.py").read_text(encoding="utf-8")
         start = src.index("def rhodawk_get_finding")
         end = src.index("def rhodawk_validate")

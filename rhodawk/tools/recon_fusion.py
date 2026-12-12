@@ -13,7 +13,7 @@ What it produces:
       counts    — subdomains, live_hosts, unique_host_clusters, origin_ips,
                   cdn_edges, open_ports, unique_urls, js_endpoints
       tool_health — per-capability status/duration/net_new_count/reason from
-                  rtw_manifest.json (the honest accounting from Step 1B)
+                  rtw_manifest.json (the honest accounting)
       hosts[]   — {host, ips, asset_class, cdn_provider, status_code, title,
                   content_length, tech, simhash, cluster_id, is_cluster_rep,
                   discovered_by[]}
@@ -67,20 +67,20 @@ CLASS_ORIGIN = "FIRST_PARTY_ORIGIN"
 _API_PATH_RE = re.compile(r"^/(api(/|$)|v[0-9]+/|rest/|graphql)")
 
 # tool_health pseudo-capability recording the canonical-fusion step itself.
-# A failed fuse used to be swallowed as a single non-fatal log line; it is now
-# persisted as a FAILED row in rtw_manifest.json so recon_truth.json's
-# tool_health (and the adapter health-table) surface it until fusion heals.
+# A failed fuse is persisted as a FAILED row in rtw_manifest.json so
+# recon_truth.json's tool_health (and the adapter health-table) surface it
+# until fusion heals.
 FUSION_CAPABILITY_ID = "FUSION"
 
-# Truth-level status (B7): "OK" or "DEGRADED" when a required input is
+# Truth-level status: "OK" or "DEGRADED" when a required input is
 # unparseable. See input_integrity().
 STATUS_OK = "OK"
 STATUS_DEGRADED = "DEGRADED"
 
-# D5 (v2.2.1): core recon binaries. A run without them produces a
-# structurally-valid but VACUOUS truth (0 hosts, empty tool_health) that used
-# to read as status "OK" — a false green. Missing CORE binaries are recorded
-# in tool_health as MISSING_TOOL rows and degrade the whole truth to
+# Core recon binaries. A run without them produces a
+# structurally-valid but VACUOUS truth (0 hosts, empty tool_health) that
+# must never read as status "OK" — a false green. Missing CORE binaries are
+# recorded in tool_health as MISSING_TOOL rows and degrade the whole truth to
 # DEGRADED (fuse() prints the actionable stderr warning). amass/katana/
 # nuclei/ffuf stay out of this set: the pipeline degrades gracefully without
 # them (subfinder+httpx+nmap are the enumeration/probing/ports spine).
@@ -92,7 +92,7 @@ def _missing_core_tools() -> List[str]:
     this to isolate from the runner environment)."""
     return [t for t in CORE_RECON_TOOLS if shutil.which(t) is None]
 
-# Recon-dir inputs tracked by the integrity block (B7). A REQUIRED input that
+# Recon-dir inputs tracked by the integrity block. A REQUIRED input that
 # is present but unparseable (binary garbage / NUL bytes / undecodable)
 # degrades the whole truth document — downstream consumers must not treat the
 # fused counts as reliable.
@@ -207,7 +207,7 @@ def param_signature(url: str) -> Tuple[str, str, str, Tuple[str, ...]]:
     return (parts.scheme.lower(), parts.netloc.lower(), parts.path or "/", keys)
 
 
-# PR47 (fix 2c): URL-corpus hygiene. Crawled corpus files (gau/wayback/katana
+# URL-corpus hygiene. Crawled corpus files (gau/wayback/katana
 # dumps, urls/all.txt, reconFTW url_extract.txt) regularly contain HTML
 # FRAGMENTS scraped from error pages ("</div>", "<body class=...>",
 # "</html>") — not URLs. They must never reach the fused URL records or
@@ -393,7 +393,7 @@ def parse_httpx_line(line: str) -> Optional[dict]:
 
 def _parse_httpx_json_line(line: str) -> Optional[dict]:
     """Parse a httpx ``-json`` output line into the SAME record shape as
-    :func:`parse_httpx_line` (v2.3.3 follow-up).
+    func:`parse_httpx_line`.
 
     reconFTW v4.1's webprobe_full writes ``webs/web_full_info.txt`` /
     ``webs/web_full_info_uncommon.txt`` as httpx JSON lines:
@@ -474,7 +474,7 @@ def _integrity_state(raw: bytes) -> str:
 
 
 def input_integrity(recon_dir: Path) -> Dict[str, str]:
-    """Per-input-file integrity for the fusion pass (B7): "ok" / "empty" /
+    """Per-input-file integrity for the fusion pass: "ok" / "empty" /
     "missing" / "unparseable". Unparseable = present with content that is not
     valid UTF-8 text or contains NUL bytes (binary garbage, truncation,
     encoding tricks). Never raises."""
@@ -581,17 +581,13 @@ def _build_scope_checker(domains, excluded):
 
 
 def _manifest_scope_overlay(scope_manifest, domains, excluded):
-    """PR47 follow-up (live CLI Bug 4): verify the compiled scope manifest
+    """Verify the compiled scope manifest
     and merge its patterns with the CLI scope flags.
 
     recon_engine.sh forwards RTW_SCOPE_ARGS to Canonical Fusion as
     ``fuse --recon-dir ... --target ... --scope-manifest
     /etc/rhodawk/compiled_scope.json --scope-domain ... --scope-exclude ...``
-    (the exact RTW_SCOPE_ARGS order built at recon_engine.sh:552-557). The
-    fuse subparser had no --scope-manifest, so every manifest-authority run
-    died with "unrecognized arguments: --scope-manifest ..." (exit 2) and
-    recon_truth.json was never regenerated (raw artifacts remained the
-    fallback).
+    (the exact RTW_SCOPE_ARGS order built at recon_engine.sh:552-557).
 
     The manifest is a FIRST-CLASS scope authority (same contract as
     rtw_adapter.build_scope_checker_from_manifest): ScopeChecker.from_manifest
@@ -767,7 +763,7 @@ def classify_recon_dir(recon_dir: Path, limit: int = 100) -> Dict[str, int]:
     comes from hosts/resolution.txt (dig output captured by bash — this
     module never touches the network). Classification evidence is the RAW
     httpx line, so a tech tag anywhere in it (Vercel apex A-record with no
-    CNAME) classifies the host as CDN_EDGE (live-run fix 2)."""
+    CNAME) classifies the host as CDN_EDGE."""
     records = _live_host_records(recon_dir)
     resolution = load_resolution(recon_dir)
 
@@ -819,7 +815,7 @@ def build_truth(recon_dir: Path, target: str,
 
     # Live hosts (Phase 2 httpx + live/ evidence) — the hosts[] rows. The RAW
     # httpx line is the classification evidence so tech tags drive CDN_EDGE
-    # regardless of the httpx output column order (live-run fixes 2+3).
+    # regardless of the httpx output column order.
     hosts: List[dict] = []
     for rec in _live_host_records(recon_dir):
         host = rec["host"]
@@ -831,14 +827,13 @@ def build_truth(recon_dir: Path, target: str,
             asset_class, provider = classify_host(host, res.get("cname", ""),
                                                   " ".join(rec["raw"]))
         discovered = set(rec["sources"]) | sub_provenance.get(host, set())
-        # Live-QA fix (pipeline bug 5): the fusion counted origins strictly
-        # from hosts/resolution.txt — on local/port-pinned runs where dig is
-        # absent or DNS fails (hosts(5)-only lab names), the ip column is
-        # empty and the origin table fused origins=0 although Phase 2.5 had
-        # just classified "1 first-party origin(s)". Fall back to the
-        # classifier's own ip column (host_classes.txt col 2), then to the
-        # host itself when it IS an IP literal (self-resolving, no dig
-        # needed) — mirroring the origin_targets.txt `ip or host` semantics
+        # An origin is identified by IP evidence with explicit fallbacks:
+        # on local/port-pinned runs where dig is absent or DNS fails
+        # (hosts(5)-only lab names), the resolution ip column is empty —
+        # fall back to the classifier's own ip column (host_classes.txt
+        # col 2), then to the host itself when it IS an IP literal
+        # (self-resolving, no dig needed) — mirroring the
+        # origin_targets.txt `ip or host` semantics
         # Phase 2.5 and Phase 3 (nmap -iL) already share.
         ip_evidence: List[str] = []
         if res.get("ip"):
@@ -885,7 +880,7 @@ def build_truth(recon_dir: Path, target: str,
     for label, path in url_sources:
         for line in _read_lines(path):
             raw = line.split()[0] if line.split() else ""
-            # PR47 (fix 2c): reject HTML fragments and other non-URL junk
+            # reject HTML fragments and other non-URL junk
             # BEFORE canonicalization — canonical_url() passes anything
             # with a scheme through, and junk must never land in urls[] /
             # recon_truth.json.
@@ -933,19 +928,16 @@ def build_truth(recon_dir: Path, target: str,
                  for p in sorted(set(_read_lines(recon_dir / "ports" / "open_ports.txt")))
                  if p.split("/")[0].isdigit()]
 
-    # B4: attribute open ports ONLY to hosts they can be joined to. The nmap
+    # Attribute open ports ONLY to hosts they can be joined to. The nmap
     # row's own hostname is kept; an IP is joined through hosts/resolution.txt
     # ONLY when exactly ONE host resolves to it — a shared IP (loopback, NAT,
-    # CDN edge) is ambiguous and must never silently borrow port rows (the E9
-    # defect put port 80 on oos.example.test via the shared lab loopback).
+    # CDN edge) is ambiguous and must never silently borrow port rows.
     # Everything unjoinable is reported under truth['unattributed_ports'].
-    # Live-QA fix (pipeline bug 5): a host whose OWN name is an IP literal
-    # (port-pinned local lab targets, e.g. RECON_DIR 127.0.0.1_3028) now
-    # self-joins — Phase 2.5/3 scan `origin_targets.txt` (`ip or host`), so
-    # nmap's Host: 127.0.0.1 row previously fell into unattributed_ports even
-    # though exactly one host carried that address. Hosts still only join
+    # A host whose OWN name is an IP literal (port-pinned local lab targets,
+    # e.g. RECON_DIR 127.0.0.1_3028) self-joins — Phase 2.5/3 scan
+    # `origin_targets.txt` (`ip or host`) — while hosts still only join
     # through a UNIQUE address: two hosts resolving to the same IP keep the
-    # E9 shared-IP ambiguity guard (unattributed, never borrowed).
+    # shared-IP ambiguity guard (unattributed, never borrowed).
     ip_to_hosts: Dict[str, Set[str]] = {}
     for _h, _res in resolution.items():
         _ip = (_res or {}).get("ip", "")
@@ -992,12 +984,11 @@ def build_truth(recon_dir: Path, target: str,
     unattributed_rows.sort(key=lambda r: (r["source_host"], r["port"]))
 
     # Tool health — the honest per-capability accounting from rtw_manifest.json.
-    # Live-QA fix (pipeline bug 7): the manifest is PERSISTENT state — without a
-    # current-run gate, a local/IP run that skipped Phases 1.5/5.5 mirrored
-    # stale CAP_* rows (e.g. a DEGRADED `_is_behind_nat: command not found`
-    # entry from an unrelated earlier run) into recon_truth.json. The engine
-    # exports RTW_RAN_THIS_RUN=1 only when reconFTW actually executed this
-    # run; anything else renders a single SKIPPED marker instead of stale rows.
+    # The manifest is PERSISTENT state: the engine exports RTW_RAN_THIS_RUN=1
+    # only when reconFTW actually executed this run, so a local/IP run that
+    # skipped Phases 1.5/5.5 renders a single SKIPPED marker instead of
+    # mirroring stale CAP_* rows (e.g. a DEGRADED `_is_behind_nat: command
+    # not found` entry from an unrelated earlier run) into recon_truth.json.
     tool_health: List[dict] = []
     manifest_path = data_home() / "recon" / _host_key(target) / "rtw_manifest.json"
     # Engine contract: recon_engine.sh ALWAYS exports RTW_RAN_THIS_RUN before
@@ -1022,7 +1013,7 @@ def build_truth(recon_dir: Path, target: str,
             status = e.get("status", "")
             reason = e.get("reason", "")
             if not reason and status in (RESULT_FAILED, RESULT_SKIPPED_SILENT):
-                # Live-run fix: the truth doc must keep the failure reason
+                # The truth doc must keep the failure reason
                 # visible — fall back to the last non-empty stderr line the
                 # manifest entry stored.
                 tail = [ln.strip() for ln in str(e.get("stderr_tail", "")).splitlines()
@@ -1045,11 +1036,11 @@ def build_truth(recon_dir: Path, target: str,
             "net_new_count": None,
             "reason": "reconFTW gap-fill did not run this run "
                       "(local target or RTW unconfigured) — stale manifest "
-                      "rows suppressed (pipeline bug 7)",
+                      "rows suppressed",
         })
 
-    # Live-QA fix (pipeline bug 1): a failed scanner subprocess must stay
-    # visible in the truth document — recon_engine.sh writes live/.scanner_failure
+    # A failed scanner subprocess must stay visible in the truth document —
+    # recon_engine.sh writes live/.scanner_failure
     # when httpx exits non-zero and live/.restored_from_prev_run when the
     # previous run's corpus was restored by the clobber guard.
     for marker, cap_id, note in (
@@ -1076,21 +1067,21 @@ def build_truth(recon_dir: Path, target: str,
             if cap_id == "SCANNER_FAILURE":
                 scanner_failure_seen = True
 
-    # Live-QA fix (pipeline bug 5): an origin is identified by its resolved
+    # An origin is identified by its resolved
     # IP — or by the host itself when no IP evidence exists (dig absent /
-    # DNS-failed lab names, IP-literal self-resolution). Counting strictly
-    # from the resolution table fused origins=0 while Phase 2.5 logged
-    # "1 first-party origin(s)" on exactly those local/port-pinned runs.
+    # DNS-failed lab names, IP-literal self-resolution) — so the origin
+    # count stays consistent with what Phase 2.5 classifies on exactly
+    # those local/port-pinned runs.
     origin_ips = {(h["ips"][0] if h["ips"] else h["host"])
                   for h in hosts if h["asset_class"] == CLASS_ORIGIN}
-    # B3: every line the post-enumeration scope filter dropped is quarantined
+    # Every line the post-enumeration scope filter dropped is quarantined
     # in scope/dropped_oos.txt ("<relpath>\t<line>"); surface the count.
     scope_dropped = len(_read_lines(recon_dir / "scope" / "dropped_oos.txt"))
-    # B7: per-input integrity; an unparseable REQUIRED input degrades the truth.
+    # Per-input integrity; an unparseable REQUIRED input degrades the truth.
     integrity = input_integrity(recon_dir)
     status = STATUS_DEGRADED if any(integrity.get(rel) == "unparseable"
                                     for rel in _REQUIRED_INPUTS) else STATUS_OK
-    # D5 (v2.2.1): a truth with core binaries missing is NOT a healthy "OK" —
+    # A truth with core binaries missing is NOT a healthy "OK" —
     # record every missing binary as a MISSING_TOOL tool_health row and
     # degrade the whole document so downstream consumers never mistake a
     # vacuous 0-host run for a successful one.
@@ -1107,18 +1098,16 @@ def build_truth(recon_dir: Path, target: str,
         })
     if missing_core:
         status = STATUS_DEGRADED
-    # Live-QA fix (pipeline bug 1): a failed scanner subprocess degrades the
-    # truth exactly like a missing core binary — a zeroed probe layer must
-    # never read as a healthy OK.
+    # A failed scanner subprocess degrades the truth exactly like a missing
+    # core binary — a zeroed probe layer must never read as a healthy OK.
     if scanner_failure_seen:
         status = STATUS_DEGRADED
-    # v2.2.2 (E2E audit P1-2): a run that enumerated candidates but fused
+    # A run that enumerated candidates but fused
     # ZERO live HTTP hosts AND zero unique URLs is a vacuous surface — the
     # host-PATH-only _missing_core_tools() check above stays green on a
-    # fusion host that has subfinder/httpx/nmap, so an enclave/reconFTW run
-    # whose probe layer produced nothing used to be stamped status: OK.
-    # Degraded + an explicit EMPTY_SURFACE tool_health row makes it
-    # impossible to mistake for a healthy run.
+    # fusion host that has subfinder/httpx/nmap. Degraded status + an
+    # explicit EMPTY_SURFACE tool_health row make it impossible to mistake
+    # for a healthy run.
     if not hosts and not url_rows and subdomains:
         tool_health.append({
             "capability_id": "EMPTY_SURFACE",
@@ -1139,15 +1128,12 @@ def build_truth(recon_dir: Path, target: str,
                                      if h["cluster_id"]}),
         "origin_ips": len(origin_ips),
         "cdn_edges": sum(1 for h in hosts if h["asset_class"] == CLASS_CDN_EDGE),
-        # QA batch 8 (Finding 5): open_ports is the DISCOVERED total —
-        # attributed + unattributed. The E9 shared-IP guard above stays
+        # open_ports is the DISCOVERED total —
+        # attributed + unattributed. The shared-IP guard above stays
         # intact (a shared/ambiguous IP still never lends its port rows to
-        # any host), but the count must tell the truth about the scan:
-        # shared-IP and IP-literal runs used to silently report ports=0
-        # because every discovered row landed in unattributed_ports. The
-        # unattributed share is surfaced separately in counts and in the
-        # fuse summary line so an operator can see exactly what was
-        # discovered but not joinable.
+        # any host), and the unattributed share is surfaced separately in
+        # counts and in the fuse summary line so an operator can see exactly
+        # what was discovered but not joinable.
         "open_ports": len(port_rows) + len(unattributed_rows),
         "open_ports_unattributed": len(unattributed_rows),
         "unique_urls": len(url_rows),
@@ -1223,8 +1209,8 @@ def fuse(recon_dir: Path, target: str,
     truth, write recon_truth.json + delta.json + the mirror copy.
 
     scope_enforced=False records an explicit --no-scope-check run so the
-    truth document states its own enforcement status (B1).
-    scope_manifest_info (PR47 follow-up, live CLI Bug 4) records the verified
+    truth document states its own enforcement status.
+    scope_manifest_info records the verified
     compiled-scope-manifest authority (path / program_handle / sha256) as
     truth["scope_manifest"] — the CLI caller passes it only after
     _manifest_scope_overlay verified the manifest fail-closed and merged its
@@ -1244,9 +1230,9 @@ def fuse(recon_dir: Path, target: str,
     except (OSError, ValueError):
         previous = None
     if previous is None:
-        # B5: recon_engine.sh archives the previous run's truth under
+        # recon_engine.sh archives the previous run's truth under
         # .prev_run/ and clears the recon dir before each run — the delta
-        # baseline lives there now.
+        # baseline lives there.
         try:
             previous = json.loads(
                 (recon_dir / ".prev_run" / "recon_truth.json").read_text(
@@ -1263,7 +1249,7 @@ def fuse(recon_dir: Path, target: str,
     else:
         previous = None
 
-    # B6: recon_engine.sh archives a leftover .run_incomplete marker to
+    # recon_engine.sh archives a leftover .run_incomplete marker to
     # .prev_run/ at startup — its presence means the PREVIOUS run never
     # reached a clean exit. Record it in this run's truth and warn.
     previous_run_incomplete = (recon_dir / ".prev_run" / "run_incomplete").is_file()
@@ -1289,7 +1275,7 @@ def fuse(recon_dir: Path, target: str,
             print(f"[!] recon_truth.json status DEGRADED — unparseable required "
                   f"input(s): {', '.join(bad)} (see input_integrity)",
                   file=sys.stderr)
-        # D5 (v2.2.1): actionable warning when core recon binaries are
+        # Actionable warning when core recon binaries are
         # missing — the run is partial/vacuous, never a false green.
         missing_core = [h["capability_id"][len("CORE_BIN_"):]
                         for h in truth.get("tool_health", [])
@@ -1304,7 +1290,7 @@ def fuse(recon_dir: Path, target: str,
 
     if previous is not None:
         delta = compute_delta(previous, truth)
-        # v2.1.4 Bug #18: let consumers distinguish a first-run baseline
+        # let consumers distinguish a first-run baseline
         # (delta.json exists but describes NO previous run) from a real
         # zero-change diff between two runs. The file itself stays written on
         # the initial run (existing consumers/tests read it: has_previous_run).
@@ -1336,7 +1322,7 @@ def format_delta_line(delta: dict) -> str:
             f"+{len(delta.get('new_open_ports', []))} open ports")
 
 
-# ── reconFTW full-tree ingestion (v2.2.0, Component 3) ───────────────────────
+# ── reconFTW full-tree ingestion ───────────────────────
 
 # reconFTW's output tree (relative to the run output dir) that the fusion
 # ingests. Files absent from a given run are simply skipped (best-effort,
@@ -1352,10 +1338,9 @@ _RTW_FILE_MAP: Dict[str, Tuple[str, ...]] = {
     "waf": ("hosts/waf_checking.txt",),
     "vhosts": ("hosts/vhosts.txt",),
     "favirecon": ("hosts/favirecon*.txt",),
-    # v2.3.3 (live-VPS Issue 4): reconFTW v4.1's webprobe_full also writes
-    # webs/webs_all.txt (the merged probe set incl. uncommon ports). It was
-    # missing here, so -w runs probed fine upstream but fused
-    # hosts=0/urls=0 → a false EMPTY_SURFACE on live targets. The
+    # reconFTW v4.1's webprobe_full also writes
+    # webs/webs_all.txt (the merged probe set incl. uncommon ports) — it
+    # belongs in this ingestion map. The
     # web_full_info*_plain.txt files are the human-readable
     # `url [status] [title] [webserver] tech` form (parse_httpx_line); the
     # web_full_info*.txt files are httpx -json lines (webs_json bucket).
@@ -1427,7 +1412,7 @@ _RTW_BUCKET_DIRS: Tuple[str, ...] = (
 
 
 def resolve_rtw_output_root(rtw_out_dir, target: Optional[str] = None) -> Path:
-    """Resolve reconFTW v4.1's NESTED -o output layout (Live-Docker Fix 3b).
+    """Resolve reconFTW v4.1's NESTED -o output layout.
 
     reconFTW v4.1 (modules/core.sh) runs `mkdir -p "$dir_output"` and
     `cp -r "/reconftw/Recon/$domain" "$dir_output"`, so `-o <out>` places
@@ -1469,13 +1454,11 @@ def _check_scope_line(value: str, checker, first_party_ips=None) -> tuple:
     """(in_scope, host) for a raw line. ``checker=None`` trusts the
     engine-side enforcement (legacy native path).
 
-    PR47 (fix 2b): ``first_party_ips`` is the set of origin IPs resolved for
+    ``first_party_ips`` is the set of origin IPs resolved for
     IN-SCOPE hosts during THIS run (hosts/ips.txt evidence). An IP literal
     can never match a domain-only allowlist, so web/URL/port records living
-    on the target's own origin IP were previously QUARANTINED as
-    out-of-scope — dropping crawled URLs and live probes of the program's
-    own servers. Membership in that set (only — never unrelated IPs)
-    authorizes the record."""
+    on the target's own origin IP are authorized ONLY by membership in that
+    set (never by unrelated IPs)."""
     host = _strip_host(value.split()[0] if value.split() else "")
     if checker is None:
         return (True, host)
@@ -1500,7 +1483,7 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
       subdomains, hosts, ports, urls, js_endpoints, js_secrets, vulns,
       osint, cdn_providers, waf, quarantined, stats.
 
-    PR47 follow-up (live-VPS Bug 3): ``origin_ip_seeds`` lets the caller
+    ``origin_ip_seeds`` lets the caller
     inject origin IPs ALREADY resolved for in-scope hosts (hosts/
     resolution.txt / host_classes.txt evidence) so every ingestion stage —
     hosts/cdn_providers.txt included — can never quarantine the target's
@@ -1523,7 +1506,7 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
              "lines_origin_ip_allowlisted": 0,
              "scope_checker": bool(scope_checker)}
 
-    # PR47 (fix 2b) + follow-up (live-VPS Bug 3): first-party origin-IP
+    # First-party origin-IP
     # allowlist — pre-collected BEFORE any record is scope-gated, from
     # every resolution evidence source available to fusion:
     #   1. ``origin_ip_seeds`` (caller-provided: IPs the engine resolved
@@ -1532,13 +1515,12 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
     #      of the TARGET'S OWN subdomains, so its lines are target-derived
     #      origin evidence in all three formats seen in the wild:
     #      "host ip" pairs, "host:ip" compact (dnsx), and BARE "ip" lines.
-    #      Live evidence (rest.vulnweb.com → 18.215.71.186): the bare line
-    #      made build_truth report origin_ips: 1 while a pair-only pre-pass
-    #      left the allowlist EMPTY — so hosts/cdn_providers.txt still
-    #      quarantined the target's own origin IP. Bare lines are admitted
-    #      as first-party (target-derived enumeration; the PEP still gates
+    #      Bare lines are admitted as first-party (target-derived
+    #      enumeration): a pair-only pre-pass leaves the allowlist EMPTY on
+    #      dnsx-style output, and hosts/cdn_providers.txt then quarantines
+    #      the target's own origin IP. The PEP still gates
     #      every probe — the allowlist only fixes data hygiene, never
-    #      widens network scope).
+    #      widens network scope.
     first_party_ips: Set[str] = set()
     for ip in (origin_ip_seeds or ()):
         if _is_ip_literal(str(ip).strip()):
@@ -1580,12 +1562,11 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
         re-persisted by the quarantine path itself)."""
         stats["lines_in"] += 1
         if "*" in _strip_host(value.split()[0] if value.split() else ""):
-            # v2.2.2 (E2E audit P1-2): reconFTW echoes literal allow-patterns
+            # reconFTW echoes literal allow-patterns
             # (e.g. "*.example.com" straight from the scope manifest) into
             # its enumeration outputs. A wildcard pattern is not a host:
-            # ignore it cleanly — neither a truth record NOR a false-positive
-            # OOS quarantine row (the target's own allowlist used to be
-            # quarantined as out-of-scope).
+            # ignore it cleanly — neither a truth record NOR an OOS
+            # quarantine row.
             stats["lines_wildcard_echo"] += 1
             return (False, "")
         ok, host = _check_scope_line(value, scope_checker, first_party_ips)
@@ -1595,7 +1576,7 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
                 {"source": rel, "value": redact_osint_text(value[:200])})
             return (False, host)
         stats["lines_kept"] += 1
-        # PR47 (fix 2b): observability — how many records were admitted via
+        # observability — how many records were admitted via
         # the first-party origin-IP allowlist (a domain-only checker can
         # never match an IP literal on its own).
         if host and first_party_ips and host in first_party_ips \
@@ -1706,7 +1687,7 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
                                        title=rec["title"], tech=rec["tech"],
                                        content_length=rec.get("content_length"))
                 elif group == "webs_json":
-                    # v2.3.3 follow-up: httpx -json probe evidence
+                    # follow-up: httpx -json probe evidence
                     # (webs/web_full_info*.txt) — only machine-written JSON
                     # lines are consumed (an unparseable line carries
                     # nothing recoverable, unlike the plain-text forms).
@@ -1727,7 +1708,7 @@ def ingest_reconftw_dir(rtw_out_dir, scope_checker=None,
                         url = line.split()[0] if line.split() else ""
                         if url.startswith("#"):
                             continue
-                        # PR47 (fix 2c): HTML fragments scraped from error
+                        # HTML fragments scraped from error
                         # pages are never URLs — reject before the scope
                         # gate so junk can neither reach the truth nor the
                         # quarantine receipt.
@@ -1852,7 +1833,7 @@ def dedupe_ports(ports: List[dict]) -> List[dict]:
 
 
 def _resolved_origin_ip_seeds(recon_dir, scope_checker) -> Set[str]:
-    """PR47 follow-up (live-VPS Bug 3): origin IPs the engine ALREADY
+    """Origin IPs the engine ALREADY
     resolved for IN-SCOPE hosts — seeds for the rtw origin-IP allowlist so
     fusion never quarantines the target's own origin IP, even when
     reconFTW's hosts/ips.txt is absent or carries a format the in-tree
@@ -1905,7 +1886,7 @@ def fuse_reconftw_outputs(rtw_out_dir, target: str, scope_checker=None,
     base = (Path(home).expanduser() if home is not None else data_home()) \
         / "recon" / target_key
     base.mkdir(parents=True, exist_ok=True)
-    # PR47 follow-up (live-VPS Bug 3): seed the origin-IP allowlist from
+    # Seed the origin-IP allowlist from
     # the engine's own resolution evidence BEFORE ingesting, so EVERY
     # fusion stage — hosts/cdn_providers.txt included — checks against the
     # resolved origin-IP set and the target's own origin IP is never
@@ -1999,7 +1980,7 @@ def fuse_reconftw_outputs(rtw_out_dir, target: str, scope_checker=None,
         "osint_records": len(ingested["osint"]),
         "js_secrets_redacted": len(ingested["js_secrets"]),
     }
-    # v2.2.2 (E2E audit P1-2): this IS the reconFTW/sandbox fusion path — an
+    # This IS the reconFTW/sandbox fusion path — an
     # enclave run that produced 0 live HTTP hosts AND 0 unique URLs must
     # never publish status: OK. "Live" means probed-with-evidence (a status
     # code, title or tech fingerprint), not merely an enumerated name with
@@ -2218,9 +2199,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         scope_manifest_info=manifest_info)
     if not args.quiet:
         c = truth["counts"]
-        # QA batch 8 (Finding 5): an unattributed share is normal (shared
-        # loopback/NAT/CDN IPs) but must be VISIBLE — ports=N alone used to
-        # hide it, and a fully shared-IP run printed ports=0.
+        # An unattributed share is normal (shared
+        # loopback/NAT/CDN IPs) but must be VISIBLE — it is printed
+        # separately from the ports=N total.
         _unattr = int(c.get("open_ports_unattributed") or 0)
         _ports_note = (f" ({_unattr} unattributed — shared/ambiguous IP, "
                        f"see unattributed_ports)") if _unattr else ""

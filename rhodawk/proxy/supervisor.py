@@ -1,4 +1,4 @@
-"""supervisor.py — unified 3-Plane scope-proxy supervisor (v2.2.0).
+"""supervisor.py — unified 3-Plane scope-proxy supervisor.
 
 ONE entry point (``python3 -m rhodawk.proxy.supervisor``) that runs the
 complete Policy Enforcement Point inside the dual-homed PEP container:
@@ -60,14 +60,14 @@ _SUPERVISOR_SHUTDOWN_GRACE = 10.0
 
 
 def find_mitmdump() -> "str | None":
-    """v2.3.3 (live-VPS Issue 6): the ONE shared Plane-1 binary resolver for
+    """The ONE shared Plane-1 binary resolver for
     the supervisor AND the engine (`rhodawk proxy start`).
 
     ``rhodawk`` launched via /usr/local/bin/rhodawk -> ~/.rhodawk/venv/bin/
     rhodawk (or under sudo's secure_path) has the venv bin dir OFF $PATH
     even though mitmdump is installed right beside sys.executable — so
-    PATH-only resolution died with "mitmdump not found" the moment a user
-    installed the [proxy] extra into the managed venv. Delegates to
+    PATH-only resolution fails with "mitmdump not found" the moment a user
+    installs the [proxy] extra into the managed venv. Delegates to
     addon.resolve_mitmdump(): sys.executable's raw parent first, then the
     resolved parent, then $PATH; ``None`` when absent everywhere."""
     return resolve_mitmdump()
@@ -89,13 +89,13 @@ class Supervisor:
         self.dns_server: ScopedDNSServer | None = None
         self.socks_server: ScopedSOCKS5Server | None = None
         self.mitm_proc: subprocess.Popen | None = None
-        self._mitm_bin: str | None = None   # resolved at boot (P1-1, v2.2.2)
+        self._mitm_bin: str | None = None  # resolved at boot
         self._stopping = False
 
     # ── boot (fail closed BEFORE any socket binds) ───────────────────────
 
     def boot(self) -> None:
-        # 0. P1-1 (v2.2.2): resolve Plane 1's binary BEFORE anything binds —
+        # 0. Resolve Plane 1's binary BEFORE anything binds —
         #    a half-open PEP (HTTP plane absent) is a containment hole, and
         #    pipx installs never have mitmdump on the operator PATH.
         if not self.mitm_command:
@@ -348,10 +348,9 @@ def main(argv=None) -> int:
         mitm_command = shlex.split(args.mitm_cmd)
     else:
         # Resolve mitmdump up-front so a missing Plane 1 binary refuses to
-        # boot instead of half-opening the PEP. v2.2.2 P1-1: the active
-        # venv/pipx bin dir is checked too (mitmdump is not on PATH there),
-        # and a missing binary exits 1 with ONE actionable line — never a
-        # traceback.
+        # boot instead of half-opening the PEP. The active venv/pipx bin
+        # dir is checked too (mitmdump is not on PATH there), and a missing
+        # binary exits 1 with ONE actionable line — never a traceback.
         if find_mitmdump() is None:
             print(f"[supervisor] FATAL: {MITMDUMP_MISSING_HINT} "
                   "(fail-closed)", file=sys.stderr, flush=True)

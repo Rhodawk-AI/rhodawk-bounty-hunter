@@ -1,22 +1,21 @@
-"""Regression tests for the 3 ephemeral worker-sweep bugs (live rhodawk-agent QA).
+"""Regression tests for 3 ephemeral worker-sweep behaviors.
 
-Bugs pinned here (all diagnosed against main after PR #60):
+Behaviors pinned here:
 
- 1. Ephemeral worker child scripts lose the scope manifest: ``rhodawk-agent
-    --target 127.0.0.1:3001 --scope juice-shop`` verified the compiled
-    manifest IN-PROCESS but never exported ``RHODAWK_SCOPE_MANIFEST`` /
-    the normalized target, so every scanner subprocess spawned through
-    ``safe_scanner_env()`` resolved nothing and the shell gate failed closed
-    with ``target '<none>'`` (list-mode calls like ``param_discovery.sh -l``
-    pass an empty target argument too). The fix exports the VERIFIED manifest
-    path + target at scope-verification time and teaches ``_scope_gate.sh``
-    to fall back to ``RHODAWK_TARGET`` — fail-closed behavior is unchanged.
- 2. Negative/status lines and artifact headers filed as leads:
-    ``_classify_obs`` used to push ``No HIGH/CRITICAL findings...``,
-    ``cors: OK`` and ``=== cors_summary.txt ===`` into ``lead_board``
-    (plus the ``[<tool> completed in ...s]`` footer), and every worker turn
-    re-printed ``[!] lead already exists (same skill+evidence)`` noise.
-    Only lines with an actual finding indicator create leads now, and
+ 1. Ephemeral worker child scripts must carry the scope manifest:
+    ``rhodawk-agent --target 127.0.0.1:3001 --scope juice-shop`` must export
+    the VERIFIED manifest path + normalized target at scope-verification
+    time (otherwise every scanner subprocess spawned through
+    ``safe_scanner_env()`` resolves nothing and the shell gate fails closed
+    with ``target '<none>'``; list-mode calls like ``param_discovery.sh -l``
+    pass an empty target argument too), and ``_scope_gate.sh`` must fall
+    back to ``RHODAWK_TARGET`` — fail-closed behavior is unchanged.
+ 2. Negative/status lines and artifact headers must never be filed as
+    leads: ``_classify_obs`` must not push ``No HIGH/CRITICAL findings...``,
+    ``cors: OK`` or ``=== cors_summary.txt ===`` into ``lead_board``
+    (nor the ``[<tool> completed in ...s]`` footer), and worker turns must
+    not re-print ``[!] lead already exists (same skill+evidence)`` noise.
+    Only lines with an actual finding indicator create leads, and
     duplicate suppression is quiet on the agent path.
  3. Unfiltered JS template-literal and static-asset URLs inflating worker
     sweeps: katana over an Angular SPA emitted ``/%7B%7Bhref%7D%7D/...``,
@@ -107,7 +106,7 @@ class TestScopeManifestPropagation:
         assert path == str(mpath)
         assert os.environ["RHODAWK_SCOPE_MANIFEST"] == str(mpath)
         assert os.environ["RHODAWK_TARGET"] == "127.0.0.1:3001"
-        # PR #55 contract must keep holding: integer rate-limit string.
+        # contract must keep holding: integer rate-limit string.
         assert os.environ["RHODAWK_RATE_LIMIT"] == "10"
 
     def test_child_scanner_env_inherits_manifest_and_target(self, clean_scope_env):

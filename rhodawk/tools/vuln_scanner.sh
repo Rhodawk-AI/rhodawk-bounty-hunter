@@ -112,7 +112,7 @@ fi
 
 FINDINGS_DIR="${FINDINGS_OUT_DIR:-$DEFAULT_FINDINGS_DIR}"
 
-# ── Fail-closed scope manifest preflight gate (R-06 / L-28) ──────────────────
+# ── Fail-closed scope manifest preflight gate ──────────────────
 # Mirrors recon_engine.sh: the compiled manifest (env RHODAWK_SCOPE_MANIFEST or
 # the session artifact at $RECON_DIR/scope/compiled_scope.json) is the single
 # scope authority. When one resolves, it MUST pass SHA-256 integrity validation
@@ -128,7 +128,7 @@ if ! rhodawk_scope_gate_init "$RECON_DIR" "$TARGET"; then
     exit 3
 fi
 
-# v2.3.2 (live-VPS): this prepend ran UNCONDITIONALLY and jumped
+# (live-VPS): this prepend ran UNCONDITIONALLY and jumped
 # /usr/local/bin + $HOME/go/bin ahead of the test-suite stub PATH, so
 # Phase 2 executed the real nuclei on a VPS and timed out at 90s
 # (recon_engine.sh already honours RHODAWK_NO_BIN_PATH for the same
@@ -232,7 +232,7 @@ verify_upload_poc() {
     if echo "$headers" | grep -qi "jsp\|java\|tomcat"; then ext="jsp"; payload='<% out.print("RCE-VAL-" + (7*7)); %>'; fi
     if echo "$headers" | grep -qi "asp\|aspx\|\.net"; then ext="aspx"; payload='<% Response.Write("RCE-VAL-" + (7*7)) %>'; fi
     
-    # Unpredictable canary path (L-28): a predictable /tmp/proof_<ts>.$ext lets
+    # Unpredictable canary path: a predictable /tmp/proof_<ts>.$ext lets
     # a local attacker pre-create / symlink the file. mktemp + EXIT trap.
     canary="$(mktemp "/tmp/${_CANARY_TEMPLATE}.${ext}" 2>/dev/null)" || {
         log_err "  [VERIFY] mktemp failed — refusing predictable /tmp path"; return 1; }
@@ -270,7 +270,7 @@ done
 awk '!seen[$0]++' "$ORDERED_SCAN" > "${ORDERED_SCAN}.tmp" && mv "${ORDERED_SCAN}.tmp" "$ORDERED_SCAN"
 [ ! -s "$ORDERED_SCAN" ] && log_err "No scan targets found" && exit 1
 
-# ── Scope filter BEFORE the first probe (R-06) ───────────────────────────────
+# ── Scope filter BEFORE the first probe ───────────────────────────────
 # When a verified manifest is active, drop every out-of-scope URL from the
 # scan set (quarantined to .scope_dropped.txt) so active checking can never
 # emit traffic beyond program scope. Nothing left after filtering -> abort.
@@ -442,9 +442,9 @@ if ! skip_has ssti; then
             for idx in "${!SSTI_ENGINES[@]}"; do
                 engine="${SSTI_ENGINES[$idx]}"
                 payload="${SSTI_PAYLOADS[$idx]}"
-                # Audit R-15: payload via sys.argv[1] — the old form interpolated
-                # it into a triple-quoted Python literal, which quote/breakage
-                # hazards on any payload containing quotes or backslashes.
+                # Payload via sys.argv[1]: interpolating it into a
+                # triple-quoted Python literal breaks on any payload
+                # containing quotes or backslashes.
                 enc_payload=$(python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1]))" "$payload" 2>/dev/null || echo "$payload")
                 injected=$(echo "$url" | sed "s/=\([^&]*\)/=${enc_payload}/g")
                 body=$(curl -sk --max-time 10 ${RHODAWK_AUTH_ARGS[@]+"${RHODAWK_AUTH_ARGS[@]}"} "$injected" 2>/dev/null || true)
@@ -641,11 +641,11 @@ fi
 # ── Summary ───────────────────────────────────────────────────────────────────
 log_info "Scan Complete. Consolidating..."
 
-# Live-QA fix (pipeline bug 6): `grep -c PATTERN file || echo 0` double-prints
+# `grep -c PATTERN file || echo 0` double-prints
 # — grep -c emits "0" AND exits 1 on an existing file with no matches, so the
-# capture became "0\n0": every zero row rendered as a two-line blob and
-# `int("0\n0")` crashed the summary.json builder (the JSON artifact was never
-# written). grep_count() always yields ONE clean integer.
+# capture would become "0\n0": every zero row would render as a two-line blob
+# and `int("0\n0")` would crash the summary.json builder (no JSON artifact).
+# grep_count() always yields ONE clean integer.
 grep_count() {
     local pat="$1" file="$2" c=""
     if [ -f "$file" ]; then
@@ -654,11 +654,11 @@ grep_count() {
     case "${c:-}" in ''|*[!0-9]*) c=0 ;; esac
     printf '%s' "$c"
 }
-# Live-QA fix (pipeline bug 6): the consolidation never ingested Phase 1's
-# nuclei findings — recon_engine.sh Phase 9 writes
-# <recon_dir>/nuclei/findings.jsonl (+ severity buckets) but the summary
-# counted only rhodawk's own [CONFIRMED]/[POSSIBLE] tags, so a run with
-# High/Medium hits printed 0 across every category. Parse the JSONL severity
+# The consolidation ingests Phase 1's
+# nuclei findings too — recon_engine.sh Phase 9 writes
+# <recon_dir>/nuclei/findings.jsonl (+ severity buckets) and the summary
+# counts them alongside rhodawk's own [CONFIRMED]/[POSSIBLE] tags. Parse the
+# JSONL severity
 # field with the same literal-grep trick the engine uses for its buckets.
 NUCLEI_JSONL="$RECON_DIR/nuclei/findings.jsonl"
 NUC_TOTAL=$(grep_count '"severity"' "$NUCLEI_JSONL")
@@ -765,7 +765,7 @@ payload = {
             "cms_detected": nums[12],
             "mfa_response_manip": nums[13],
         },
-        # Live-QA fix (pipeline bug 6): Phase 1 nuclei findings are part of
+        # Phase 1 nuclei findings are part of
         # the consolidated summary — persisted per severity so downstream
         # tooling (agent read-out, report writer) sees the verified hits.
         "nuclei": {

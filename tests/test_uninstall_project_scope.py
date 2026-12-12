@@ -1,6 +1,6 @@
-"""QA Batch 8, Finding 4 regression — uninstall.sh --project anchoring.
+"""Finding 4 regression — uninstall.sh --project anchoring.
 
-Two verified day-0 (v2.3.4 walkthrough) defects:
+Two pinned behaviors:
 
 1.  Every SCOPE=project root assignment anchored to $SCRIPT_DIR (the repo
     checkout holding uninstall.sh) instead of the operator's invocation

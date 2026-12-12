@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 telemetry.py — append-only token/USD-cost ledger + <$5/day budget gate
-(v2.3.0, Pillar A).
+Pillar A).
 
 What this module guarantees
 ───────────────────────────
@@ -105,7 +105,7 @@ def format_cost_usd(value: float) -> str:
     non-zero costs (< $0.01) get up to 6 decimals so a tiny spend or a
     micro-budget (--max-cost-usd 0.000001) never renders as $0.00.
 
-    Fix 5 (v2.3.0): the BUDGET_HALTED banner used ``:.4f`` / ``:.2f`` and
+    the BUDGET_HALTED banner used ``:.4f`` / ``:.2f`` and
     showed $0.0000 / $0.00 for a real $0.0063 spend against a $0.000001
     threshold."""
     try:
@@ -251,7 +251,7 @@ class TokenLedger:
         """Compute cost, serialize with flock, append one JSON row, and
         return the row as written (with cumulative fields).
 
-        BUG-007 (v2.3.3 QA): ``error`` marks a FAILED LLM call (HTTP 4xx/5xx,
+        ``error`` marks a FAILED LLM call (HTTP 4xx/5xx,
         SSL/connection error, timeout, empty error payload). Failed calls are
         still recorded (observability) but with ``estimated_cost_usd: 0.0``
         — an outage must never accrue billable spend, so a transient provider
@@ -366,7 +366,7 @@ class TokenLedger:
                 f"BEFORE the next LLM call (no over-budget request was sent). "
                 f"Raise --max-cost-usd or wait for the rolling 24h window "
                 f"to drain.")
-            # Fix 5 (v2.3.0): carry the REAL rolling 24h numbers on the
+            # carry the REAL rolling 24h numbers on the
             # exception so the BUDGET_HALTED banner can print them — the
             # run-scoped run_cost_usd is $0.0000 when prior 24h spend (not
             # this run) tripped the breaker.

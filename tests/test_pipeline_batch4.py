@@ -1,4 +1,4 @@
-"""QA Batch 4 (Ubuntu 24.04 hunting-pipeline bugs) regression tests.
+"""(Ubuntu 24.04 hunting-pipeline bugs) regression tests.
 
 Covers B4-01..B4-06 as reported by independent QA (`rhodawk-qa-b1`):
 
@@ -99,10 +99,10 @@ class TestB401AnewRegulator:
 
     def test_rtw_deps_installs_anew_when_missing(self, monkeypatch, tmp_path,
                                                  capsys):
-        """THE B4-01 mechanism: --rtw-deps used to print "[*] anew:
+        """--rtw-deps must take the go-install path for anew like every
+        other reconFTW-side binary: anew must never print "[*] anew:
         Rhodawk-side tool — handled by install_tools.sh (skipped here)"
-        while install_tools.sh never installed it. Now anew takes the
-        go-install path like every other reconFTW-side binary."""
+        while install_tools.sh never installs it."""
         sys.path.insert(0, str(REPO / "rhodawk" / "tools"))
         try:
             import capability_registry as reg
@@ -200,7 +200,7 @@ class TestB402JsCrawlInterpreter:
     def test_js_crawl_no_longer_runs_under_bare_python3(self):
         src = RECON_ENGINE.read_text(encoding="utf-8")
         assert 'python3 "$BASE_DIR/tools/js_crawl.py"' not in src
-        # QA batch 8 Finding 1: B4-02's "run under RHODAWK_PY" is refined —
+        # Finding 1: B4-02's "run under RHODAWK_PY" is refined —
         # Phase 5.75 now binds js_crawl.py to $_js_py, the first interpreter
         # (RHODAWK_PYTHON → managed venv → python3) that can actually import
         # playwright, so it can never degrade to a playwright-less
@@ -240,9 +240,9 @@ class TestB403ScopeCompileReconciliation:
     ])
     def test_missing_reconciliation_file_fails_closed_exit2(
             self, monkeypatch, tmp_path, capsys, flag, attr):
-        """THE B4-03 symptom: --domain + --h1scope-csv /tmp/does_not_exist
-        used to exit 0 with `sources: cli-patterns`, ignoring the flag
-        entirely. Now: clear error, exit 2, no manifest written."""
+        """--domain + --h1scope-csv /tmp/does_not_exist must fail closed:
+        clear error, exit 2, no manifest written — never exit 0 with
+        `sources: cli-patterns`, ignoring the flag entirely."""
         missing = tmp_path / "does_not_exist_999"
         with pytest.raises(SystemExit) as ei:
             self._compile(monkeypatch, tmp_path,
@@ -307,8 +307,9 @@ class TestB403ScopeCompileReconciliation:
 class TestB404ValidateEmptyInput:
     def test_empty_stdin_exits_2_before_any_llm_or_history(
             self, monkeypatch, tmp_path, capsys):
-        """`rhodawk validate < /dev/null` used to print "[*] Finding:" blank
-        and proceed to the LLM. Now: exit 2, no brain, no history row."""
+        """`rhodawk validate < /dev/null` must exit 2 before any LLM or
+        history row — never print "[*] Finding:" blank and proceed to the
+        LLM."""
         monkeypatch.setattr(engine, "FINDINGS", tmp_path / "findings")
         _forbid_brain(monkeypatch)
 

@@ -1,4 +1,4 @@
-"""Fix 4 red-to-green: vault-exported secrets must NOT reach scanner
+"""red-to-green: vault-exported secrets must NOT reach scanner
 subprocess environments.
 
 Defect (rhodawk-blueprint.md gap #6 / mission item 4): credentials.load_
@@ -189,7 +189,7 @@ def _capture_subprocess_run(monkeypatch, module, *, exc):
 
 
 def _capture_subprocess_popen(monkeypatch, module, *, exc):
-    """v2.2.0: rtw_adapter spawns the delegation with subprocess.Popen
+    """rtw_adapter spawns the delegation with subprocess.Popen
     (start_new_session=True) so the timeout path can killpg the whole
     process group. Same env-capturing contract, on the Popen seam."""
     captured = {}

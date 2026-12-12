@@ -58,7 +58,7 @@ For each password in the wordlist:
 /osint-employees target.com        -> usernames.txt + personal-passwords.txt
 /breach-check ranked.txt           -> ranked-ranked.txt (HIBP-enriched, sorted by breach count)
                                        └─ filter --max-count 1000000 to drop boring generic
-[PR #5] /spray <login> -u users -p ranked-ranked.txt
+/spray <login> -u users -p ranked-ranked.txt
 ```
 
 ## Output

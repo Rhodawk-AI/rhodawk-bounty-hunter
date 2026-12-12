@@ -1,4 +1,4 @@
-"""Fix 3 red-to-green: the spray modules enforce a scope contract themselves.
+"""red-to-green: the spray modules enforce a scope contract themselves.
 
 Defect (rhodawk-blueprint.md gap #5 / mission item 3, README "Honest
 Limitations"): `_spray_oauth.py` / `_spray_http_form.py` POST credentials to

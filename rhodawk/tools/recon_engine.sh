@@ -7,10 +7,10 @@
 
 set -o pipefail
 
-# ── RTW_HOME resolution (live-run fix, fresh shells) ──────────────────────────
+# ── RTW_HOME resolution ──────────────────────────
 # install.sh persists rtw_home to ~/.rhodawk/config.json and `rhodawk
-# doctor` already reads it — but a fresh shell without `export RTW_HOME=...`
-# made the engine skip Phase 1.5/5.5 entirely (`[[ -n "${RTW_HOME:-}" ]]`
+# doctor` already reads it — a fresh shell without `export RTW_HOME=...`
+# would otherwise skip Phases 1.5/5.5 entirely (`[[ -n "${RTW_HOME:-}" ]]`
 # gate). Resolve it ONCE here, before any phase: the environment always
 # wins, config.json fills the gap.
 if [ -z "${RTW_HOME:-}" ]; then
@@ -32,13 +32,12 @@ print(v if isinstance(v, str) else "")
     unset _rtw_cfg _rtw_from_cfg
 fi
 
-# ── B4-02: Python interpreter for Rhodawk-owned tool subprocesses ────────────
+# ── Python interpreter for Rhodawk-owned tool subprocesses ────────────
 # Phase 5.75 (js_crawl.py) needs Playwright, which --browser installs into the
 # MANAGED VENV ($RHODAWK_HOME/venv) — bare system `python3` on a standalone
-# install has no `playwright` module, so the phase always skipped with
-# "No module named 'playwright'" right after doctor reported Managed Chromium
-# as [PASS]. Resolution order: $RHODAWK_PYTHON (exported by engine.py as
-# sys.executable), then the managed-venv python, then system python3.
+# install has no `playwright` module. Resolution order: $RHODAWK_PYTHON
+# (exported by engine.py as sys.executable), then the managed-venv python,
+# then system python3.
 RHODAWK_PY="${RHODAWK_PYTHON:-}"
 if [ -z "$RHODAWK_PY" ] || [ ! -x "$RHODAWK_PY" ]; then
     _venv_py="${RHODAWK_HOME:-$HOME/.rhodawk}/venv/bin/python"
@@ -50,20 +49,17 @@ if [ -z "$RHODAWK_PY" ] || [ ! -x "$RHODAWK_PY" ]; then
     unset _venv_py
 fi
 
-# ── QA batch 8 (Finding 1): Phase 5.75 playwright interpreter probe ───────────
+# ── Phase 5.75 playwright interpreter probe ───────────
 # RHODAWK_PY (above) is the right interpreter for the Rhodawk-owned tool
 # subprocesses in general, but it is NOT guaranteed to carry playwright:
 # engine.py exports RHODAWK_PYTHON=sys.executable (the interpreter running
 # rhodawk itself — a pipx/standalone venv WITHOUT playwright), while
 # install_tools.sh --browser provisions playwright into the MANAGED VENV or
-# the system python3. The day-0 walkthrough hit exactly that split: doctor
-# reported Managed Chromium [PASS], yet every `--js-crawl` run degraded to
-# "[!] Headless JS crawl skipped: playwright not installed" because
-# js_crawl.py ran under the playwright-less RHODAWK_PY. Probe
-# `import playwright` in a FIXED order — $RHODAWK_PYTHON, then the
-# managed-venv python, then system python3 — and print the first interpreter
-# that can actually import playwright. Phase 5.75 runs js_crawl.py with that
-# interpreter; every other phase keeps using RHODAWK_PY unchanged.
+# the system python3. Probe `import playwright` in a FIXED order —
+# $RHODAWK_PYTHON, then the managed-venv python, then system python3 — and
+# print the first interpreter that can actually import playwright. Phase 5.75
+# runs js_crawl.py with that interpreter; every other phase keeps using
+# RHODAWK_PY unchanged.
 _select_js_crawl_python() {
     local cand
     for cand in "${RHODAWK_PYTHON:-}" \
@@ -111,8 +107,8 @@ _rtw_engine_usage() {
     echo "                     [--scope-domain PATTERN]... [--scope-exclude PATTERN]..."
     echo "                     [--scope-manifest PATH] [--no-scope-check]"
     echo "  target = FQDN, IP, CIDR, or path to a file of domains/hosts"
-    echo "  --scope-manifest PATH   use a compiled_scope.json manifest (Commit 2"
-    echo "                          artifact, SHA-256 verified) as the single scope"
+    echo "  --scope-manifest PATH   use a compiled_scope.json manifest,"
+    echo "                          SHA-256 verified, as the single scope"
     echo "                          authority; auto-detected at"
     echo "                          \$RECON_DIR/scope/compiled_scope.json when present"
     echo "  RHODAWK_SCOPE_MANIFEST  env authority honored when --scope-manifest is"
@@ -167,7 +163,7 @@ done
 BASE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 # Flatten (repeatable + comma-separated) scope patterns ONCE — used by the
-# pre-flight scope gate AND the B2 redirect-destination classification.
+# pre-flight scope gate AND the redirect-destination classification.
 SC_CHECK_ARGS=()
 for _p in ${SCOPE_DOMAIN_ARGS[@]+"${SCOPE_DOMAIN_ARGS[@]}"}; do
     IFS=',' read -r -a _sc_parts <<< "$_p"
@@ -182,28 +178,26 @@ for _p in ${SCOPE_EXCLUDE_ARGS[@]+"${SCOPE_EXCLUDE_ARGS[@]}"}; do
     done
 done
 
-# ── reconFTW gap-fill plumbing (RhodawkAI Edition, Fixes 1+2; PR47 fix 3) ─────
+# ── reconFTW gap-fill plumbing ─────
 # Deterministic delegation to reconFTW's equivalent functions via
 # tools/rtw_adapter.py — never an LLM judgment call. Two split phases:
 #   Phase 1.5 — subdomain/infra gap-fill BEFORE Phase 2 (httpx), so newly
 #               discovered subdomains are probed in the same run.
 #   Phase 5.5 — web/JS/TLS gap-fill after Phase 5, BEFORE Phase 6 (ffuf), so
 #               the URL corpus feeds downstream phases and the Summary.
-# PR47 (fix 3): RTW_SCOPE_ARGS is built AFTER the scope-authority resolution
+# RTW_SCOPE_ARGS is built AFTER the scope-authority resolution
 # below (SCOPE_MANIFEST), so a SHA-256-verified compiled manifest is
-# forwarded to the adapter as a FIRST-CLASS authority (--scope-manifest) —
-# previously only --scope-domain CLI patterns were forwarded and a
-# manifest-authorized run (no CLI patterns) left the adapter with an empty
-# pattern set: the delegation was refused fail-closed and the gap-fill
-# silently never ran. The adapter re-verifies the manifest (SHA-256) and
-# re-checks the target before spawning anything.
+# forwarded to the adapter as a FIRST-CLASS authority (--scope-manifest)
+# even when no --scope-domain CLI patterns are passed. The adapter
+# re-verifies the manifest (SHA-256) and re-checks the target before
+# spawning anything.
 RTW_ADAPTER="$BASE_DIR/tools/rtw_adapter.py"
 RTW_SCOPE_ARGS=()
 
 _rtw_ready() {
     [ -n "${RTW_HOME:-}" ] || return 1
     [ -f "$RTW_ADAPTER" ] || return 1
-    # B4-02: the adapter runs under $RHODAWK_PY (managed venv first) — the
+    # The adapter runs under $RHODAWK_PY (managed venv first) — the
     # guard must accept that interpreter, not only system python3.
     [ -x "${RHODAWK_PY:-}" ] || command -v python3 >/dev/null 2>&1 || return 1
 }
@@ -215,7 +209,7 @@ _rtw_run_phase() {
         ${RTW_SCOPE_ARGS[@]+"${RTW_SCOPE_ARGS[@]}"}
 }
 
-# ── B3: post-enumeration scope filter ────────────────────────────────────
+# ── Post-enumeration scope filter ────────────────────────────────────
 # Hosts/URLs discovered by subfinder/crt.sh/wayback/katana/gau or the
 # reconFTW gap-fill are filtered through the SAME ScopeChecker rules as the
 # pre-flight gate BEFORE any probing tool reads them. Dropped lines are
@@ -223,9 +217,8 @@ _rtw_run_phase() {
 # file); the dropped total lands in the Recon Summary and in recon_truth.json
 # (counts.scope_dropped). No-op when --no-scope-check is passed; patternless
 # targets self-scope to the target itself (ip/local/cidr); list targets are
-# filtered when scope patterns or a verified manifest are provided (Commit 3
-# closes the previous blind-trust bypass) and only skip filtering when the
-# list itself is the only scope definition.
+# filtered when scope patterns or a verified manifest are provided and only
+# skip filtering when the list itself is the only scope definition.
 SCOPE_DROPPED_TOTAL=0
 _rhodawk_scope_filter() {
     [ "$SCOPE_OPT_OUT" = "1" ] && return 0
@@ -234,13 +227,13 @@ _rhodawk_scope_filter() {
     [ -s "$_f" ] || return 0
     local _filter_args=()
     if [ -n "${SCOPE_MANIFEST:-}" ]; then
-        # Commit 3: a verified compiled manifest is the single scope authority
-        # for filtering — for EVERY target type, including list-mode targets
-        # (previously a list skipped filtering entirely, trusting its
-        # contents blindly). Explicit patterns alongside a manifest could
+        # A verified compiled manifest is the single scope authority
+        # for filtering — for EVERY target type, including list-mode targets,
+        # whose contents are never trusted blindly. Explicit patterns
+        # alongside a manifest could
         # only widen scope, so they are ignored (loudly) — EXCEPT when the
         # manifest itself was compiled from those same CLI patterns
-        # (D6: auth_mode == "cli_flags"), where the warning would
+        # (auth_mode == "cli_flags"), where the warning would
         # contradict the actual enforcement.
         if [ ${#SCOPE_DOMAIN_ARGS[@]} -gt 0 ] && [ "${MF_AUTH_MODE:-}" != "cli_flags" ]; then
             log_warn "Scope filter: --scope-domain patterns IGNORED — the verified manifest is the single authority"
@@ -274,10 +267,8 @@ _rhodawk_scope_filter() {
             log_info "Scope filter: dropped $_n out-of-scope line(s) from $_rel (scope/dropped_oos.txt)"
         fi
     else
-        # Commit 3 FAIL-CLOSED fix (was fail-open): the checker itself failed
-        # — previously the UNFILTERED backup was restored and the run
-        # continued, probing whatever subfinder returned. Never probe
-        # unfiltered data: log, audit, and abort before any probe tool runs.
+        # Fail-closed: when the checker itself fails, never probe unfiltered
+        # data — log, audit, and abort before any probe tool runs.
         log_err "SCOPE BLOCK: scope filter FAILED for $_rel (scope_checker.py exited non-zero) — aborting the run instead of probing unfiltered data"
         _rhodawk_audit_scope_block "scope filter crash on ${_rel}: scope_checker.py exited non-zero (fail-closed)"
         rm -f "$_tmp_in" "$_tmp_drop"
@@ -286,7 +277,7 @@ _rhodawk_scope_filter() {
     rm -f "$_tmp_in" "$_tmp_drop"
 }
 
-# v2.3.2 (fix 13): port-scope bleed guard — sourced helper (testable in
+# port-scope bleed guard — sourced helper (testable in
 # isolation, same pattern as _auth_helper.sh / _dep_hint.sh).
 # shellcheck source=tools/_port_pin.sh
 . "$(dirname "$0")/_port_pin.sh"
@@ -351,33 +342,32 @@ if [ "${TARGET_TYPE:-}" != "list" ] && [ "${TARGET_TYPE:-}" != "cidr" ] \
     _normalize_target "$TARGET"
 fi
 
-# C10: host:port targets key their own recon dir (127.0.0.1:8082 ->
+# Host:port targets key their own recon dir (127.0.0.1:8082 ->
 # 127.0.0.1_8082) so two ports on one host never overwrite each other's
 # artifacts. RECON_OUT_DIR is pinned by engine.py (which keys it the same
 # way via target_normalize.target_slug — the ONE canonical helper the
-# CLI and the MCP server share, BUG-008); the standalone-shell default keys
-# host_port here. Portless targets keep today's bare-host path.
+# CLI and the MCP server share); the standalone-shell default keys
+# host_port here. Portless targets keep the bare-host path.
 if [ -n "${RECON_OUT_DIR:-}" ]; then
     RECON_DIR="$RECON_OUT_DIR"
 else
-    # Audit R-01: standalone default goes to the data home, never
-    # $BASE_DIR/recon (a hunt launched from a git clone used to write its
-    # session tree into the source/package directory, polluting builds).
+    # Standalone default goes to the data home, never $BASE_DIR/recon —
+    # session trees stay out of the source/package directory.
     RECON_DIR="${RHODAWK_HOME:-$HOME/.rhodawk}/recon/$TARGET${TARGET_PORT:+_$TARGET_PORT}"
 fi
 
-# ── Compiled scope manifest (Commit 3): detect BEFORE rate-limit defaults ────
-# Explicit --scope-manifest wins; otherwise auto-detect the Commit 2 artifact
+# ── Compiled scope manifest: detect BEFORE rate-limit defaults ────
+# Explicit --scope-manifest wins; otherwise auto-detect the compiled artifact
 # at $RECON_DIR/scope/compiled_scope.json (written by scope_compiler.py —
-# re-running the engine for a target whose scope was previously compiled now
-# picks it up automatically). Existence is checked here; SHA-256 integrity and
+# re-running the engine for a target whose scope was compiled picks it up
+# automatically). Existence is checked here; SHA-256 integrity and
 # target membership are enforced by the pre-flight scope gate below (fail-
 # closed, exit 3) so a tampered manifest can never authorize a run.
 SCOPE_MANIFEST=""
 if [ -n "${SCOPE_MANIFEST_ARG:-}" ]; then
     SCOPE_MANIFEST="$SCOPE_MANIFEST_ARG"
 elif [ -n "${RHODAWK_SCOPE_MANIFEST:-}" ]; then
-    # v2.0.7 P0: the env var is an explicit authority when the flag is
+    # The env var is an explicit authority when the flag is
     # absent. A missing/tampered file fails closed at the pre-flight gate
     # below (an explicit authority NEVER falls back to auto-match).
     SCOPE_MANIFEST="$RHODAWK_SCOPE_MANIFEST"
@@ -468,7 +458,7 @@ if [ "$QUICK_MODE" = "--normalize-only" ] || [ "${RHODAWK_NORMALIZE_ONLY:-0}" = 
 fi
 
 # ============================================================
-# Pre-flight scope gate (RhodawkAI Edition, live-run Fix 1 — fail-closed)
+# Pre-flight scope gate (fail-closed)
 # Runs BEFORE any network activity (the DNS wildcard pre-check below and
 # Phase 1 subfinder/crt.sh/wayback), so an unscoped or out-of-scope target
 # costs 0 packets sent and 0 tools executed. Rules:
@@ -491,10 +481,8 @@ _rhodawk_audit_scope_block() {
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$TARGET" "$1" >> "$_hm/audit.jsonl" 2>/dev/null || true
 }
 
-# ── v2.1.4 Bug #2: link-local / cloud metadata targets are FORBIDDEN ────────
-# _detect_target_type classified 169.254.x as "local" and the self-scoping
-# path happily scanned the AWS/GCP metadata endpoint. Hard-block BEFORE the
-# scope gate (0 packets, 0 tools): 169.254.0.0/16, IPv6 link-local fe80::/10,
+# ── Link-local / cloud metadata targets are FORBIDDEN ────────
+# Hard-block BEFORE the scope gate (0 packets, 0 tools): 169.254.0.0/16, IPv6 link-local fe80::/10,
 # fd00:ec2::254 and metadata.google.internal are never a scan target — even
 # when a scope flag or manifest names them. The ONLY override is an explicit
 # authorized-lab opt-in (--no-scope-check or RHODAWK_SCOPE_UNSAFE=1), which
@@ -514,7 +502,7 @@ elif [ "$SCOPE_OPT_OUT" = "1" ] || [ "${RHODAWK_SCOPE_UNSAFE:-}" = "1" ]; then
     fi
 fi
 
-# ── v2.0.7 P0: program-handle → target manifest auto-match ───────────────
+# ── Program-handle → target manifest auto-match ───────────────
 # scope-compile keys the manifest by PROGRAM HANDLE
 # (<RHODAWK_HOME>/recon/<handle>/scope/compiled_scope.json) while this engine
 # keys the session dir by TARGET. When neither the flag, the env var nor the
@@ -523,7 +511,7 @@ fi
 # covers this target. Exit 0 = resolved (path on stdout); 2 = none (gate
 # falls through to its usual fail-closed logic); 3 = ambiguous or only
 # tampered candidates — fail closed right here with the actionable message.
-# PR47 (fix 4): explicit --scope-domain patterns ARE an explicit authority —
+# explicit --scope-domain patterns ARE an explicit authority —
 # never auto-discover in that mode. Auto-match loads EVERY manifest under
 # $RHODAWK_HOME; unrelated programs' manifests (cloudflare,
 # 127.0.0.1:3030, ...) are then neither globbed nor parsed, so a scoped run
@@ -550,7 +538,7 @@ if [ -z "$SCOPE_MANIFEST" ] && [ "$TARGET_TYPE" = "domain" ] \
     unset _resolve_err _resolve_out _resolve_rc
 fi
 
-# ── D6 (v2.2.1): manifest auth-mode probe ──────────────────────────────────
+# ── Manifest auth-mode probe ──────────────────────────────────
 # When THIS manifest was compiled FROM the same --scope-domain flags
 # (auth_mode == "cli_flags" — the engine builds an ephemeral manifest from
 # the CLI patterns before invoking us), the patterns ARE the authority and
@@ -573,8 +561,8 @@ PYEOF_D6
 )" || MF_AUTH_MODE=""
 fi
 
-# ── Build the adapter scope argv (PR47 fix 3) — AFTER SCOPE_MANIFEST is known ─
-# Single-authority semantics mirror the B3 filter: a verified manifest wins;
+# ── Build the adapter scope argv — AFTER SCOPE_MANIFEST is known ─
+# Single-authority semantics mirror the post-enumeration scope filter: a verified manifest wins;
 # explicit CLI patterns are forwarded only when NO manifest is active. The
 # opt-out keeps its explicit --no-scope-check passthrough.
 if [ "$SCOPE_OPT_OUT" = "1" ]; then
@@ -590,7 +578,7 @@ SCOPE_GATE_BLOCK=""
 if [ "$SCOPE_OPT_OUT" = "1" ]; then
     log_warn "Scope gate: --no-scope-check opt-out — running UNSCOPED (demo/testing only)"
 elif [ -n "$SCOPE_MANIFEST" ]; then
-    # Commit 3: a compiled manifest (explicit --scope-manifest or auto-detected)
+    # A compiled manifest (explicit --scope-manifest or auto-detected)
     # IS the scope authority. Fail closed on: missing file, tampered SHA-256
     # hash, or a target that the manifest does not authorize. List-mode
     # targets validate the manifest here; their contents are enforced line-
@@ -605,18 +593,16 @@ elif [ -n "$SCOPE_MANIFEST" ]; then
         log_info "Scope gate: compiled manifest verified ($SCOPE_MANIFEST)"
     fi
 elif [ ${#SCOPE_DOMAIN_ARGS[@]} -gt 0 ]; then
-    # v2.1.4 Bug #1: explicit --scope-domain patterns ALWAYS outrank the
-    # IP/CIDR/.local self-scoping convenience, whatever the target type. The
-    # old branch order let `recon target.local --scope-domain example.com`
-    # silently self-scope and scan target.local while ignoring the explicit
-    # contradicting authority. Explicit authority decides; an out-of-scope
+    # explicit --scope-domain patterns ALWAYS outrank the
+    # IP/CIDR/.local self-scoping convenience, whatever the target type:
+    # explicit authority decides; an out-of-scope
     # target fails closed here (0 packets).
     if ! "$RHODAWK_PY" "$BASE_DIR/tools/scope_checker.py" \
             ${SC_CHECK_ARGS[@]+"${SC_CHECK_ARGS[@]}"} "$TARGET" >/dev/null 2>&1; then
         SCOPE_GATE_BLOCK="target '$TARGET' is outside the provided scope patterns"
     fi
 elif [ "$TARGET_TYPE" != "domain" ]; then
-    # v2.1.4 Bug #1: self-scoping is now ONLY the unscoped local-lab
+    # self-scoping is now ONLY the unscoped local-lab
     # convenience (NO explicit scope patterns, NO manifest) for non-metadata
     # local targets — explicit authority always wins above.
     log_info "Scope gate: target type '$TARGET_TYPE' self-scopes to the target itself"
@@ -635,16 +621,16 @@ if [ -n "$SCOPE_GATE_BLOCK" ]; then
     exit 3
 fi
 
-# ── Manifest-derived runtime knobs (Commit 3) ─────────────────────────────────
-# The verified manifest now drives: (a) every downstream scope check (B2
-# redirect classification, filters) via SC_CHECK_ARGS repointed at the
+# ── Manifest-derived runtime knobs ─────────────────────────────────
+# The verified manifest drives: (a) every downstream scope check (redirect
+# classification, filters) via SC_CHECK_ARGS repointed at the
 # manifest; (b) mandatory auth headers exported into RHODAWK_AUTH_HEADERS
 # (only when the caller did not supply any — caller-provided headers win);
 # (c) RHODAWK_RATE_LIMIT integer-ceilinged from manifest.max_rps (caller-provided
 # value wins). Re-source _auth_helper.sh so RHODAWK_AUTH_ARGS picks up the
 # exported manifest headers before the first probe runs.
 if [ -n "$SCOPE_MANIFEST" ]; then
-    # D6 (v2.2.1): suppress the contradictory warning when the manifest came
+    # Suppress the contradictory warning when the manifest came
     # from the same --scope-domain flags (auth_mode == "cli_flags").
     if [ ${#SCOPE_DOMAIN_ARGS[@]} -gt 0 ] && [ "${MF_AUTH_MODE:-}" != "cli_flags" ]; then
         log_warn "Scope authority: --scope-domain patterns present alongside a manifest — patterns are IGNORED everywhere (manifest wins)"
@@ -694,11 +680,10 @@ PYEOF
     . "$(dirname "$0")/_auth_helper.sh"
 fi
 
-# ── Live-QA fix (PR #55): RATE_LIMIT must be a positive INTEGER ──────────────
+# ── RATE_LIMIT must be a positive INTEGER ──────────────
 # httpx (-rate-limit, twice below) and ffuf (-rate) are Go flag INTs: a float
-# value ("5.0" — what agent.py used to export from float manifest.max_rps)
-# fails with `invalid value "5.0" for flag -rate-limit: parse error` and
-# every scoped agent run probed 0 live hosts. Line 361 reads RATE_LIMIT
+# value ("5.0") fails with `invalid value "5.0" for flag -rate-limit: parse
+# error`, so a float value would probe 0 live hosts. Line 361 reads RATE_LIMIT
 # BEFORE the manifest block above can export its integer ceiling, and a
 # caller-set RHODAWK_RATE_LIMIT passes through that block uncoerced (caller
 # wins), so normalize HERE — after the manifest block: ceiling to the next
@@ -738,7 +723,7 @@ fi
 # `httpx` token when no PD binary is found anywhere so the existing
 # command-not-found error path still fires with a clear message.
 _pd_httpx_bin_is_pd() {
-    # PR47 (fix 6a): shared identity probe — exit 0 = ProjectDiscovery Go
+    # shared identity probe — exit 0 = ProjectDiscovery Go
     # httpx, 1 = anything else (missing, non-executable, python httpx CLI).
     [ -n "${1:-}" ] || return 1
     [ -x "$1" ] || return 1
@@ -747,12 +732,10 @@ _pd_httpx_bin_is_pd() {
 
 _resolve_pd_httpx() {
     local cand
-    # RHODAWK_HTTPX_BIN wins FIRST — and per PR47 (fix 6a) it is now
-    # AUTHORITATIVE: when the operator/tests pin a binary, ONLY that path is
-    # validated. A non-PD pin fails closed here instead of silently falling
-    # through to the host's /usr/local/bin or $HOME/go/bin httpx (a root VPS
-    # with a real PD httpx used to make a pinned-and-rejected python stub
-    # "resolve" to the host binary behind the test's back).
+    # RHODAWK_HTTPX_BIN wins FIRST and is AUTHORITATIVE: when the
+    # operator/tests pin a binary, ONLY that path is validated. A non-PD pin
+    # fails closed here instead of silently falling through to the host's
+    # /usr/local/bin or $HOME/go/bin httpx.
     if [ -n "${RHODAWK_HTTPX_BIN:-}" ]; then
         if _pd_httpx_bin_is_pd "$RHODAWK_HTTPX_BIN"; then
             printf '%s\n' "$RHODAWK_HTTPX_BIN"
@@ -781,15 +764,15 @@ if ! "$HTTPX_BIN" -version 2>&1 | grep -qi "projectdiscovery"; then
 fi
 export HTTPX_BIN
 
-# ── B5: run isolation — archive the previous run, wipe stale artifacts ──────
-# A re-run in the same recon dir used to mix old artifacts into the new
-# Summary (a dead httpx still reported run 1's live hosts). Archive the
-# previous truth (the delta baseline) under .prev_run/ and clear everything
-# else, so every Summary value counts the CURRENT run only. The previous
-# truth stays available to recon_fusion.py via .prev_run/recon_truth.json.
+# ── Run isolation — archive the previous run, wipe stale artifacts ──────
+# Archive the previous truth (the delta baseline) under .prev_run/ and clear
+# everything else, so every Summary value counts the CURRENT run only — a
+# re-run in the same recon dir never mixes old artifacts into the new
+# Summary. The previous truth stays available to recon_fusion.py via
+# .prev_run/recon_truth.json.
 if [ -d "$RECON_DIR" ] && [ -n "$(ls -A "$RECON_DIR" 2>/dev/null)" ]; then
     mkdir -p "$RECON_DIR/.prev_run"
-    # B6: a leftover .run_incomplete marker means the previous run never
+    # A leftover .run_incomplete marker means the previous run never
     # reached a clean exit (killed watchdog, crashed phase) — warn and archive
     # it so fuse records previous_run_incomplete=true in this run's truth.
     if [ -f "$RECON_DIR/.run_incomplete" ]; then
@@ -798,40 +781,36 @@ if [ -d "$RECON_DIR" ] && [ -n "$(ls -A "$RECON_DIR" 2>/dev/null)" ]; then
     fi
     [ -f "$RECON_DIR/recon_truth.json" ] && \
         mv -f "$RECON_DIR/recon_truth.json" "$RECON_DIR/.prev_run/recon_truth.json"
-    # Live-QA fix (pipeline bug 1): a scanner subprocess that fails mid-run
-    # (httpx flag parse error, binary crash) used to leave live/+urls/ empty
-    # and the canonical fusion wrote a zeroed recon_truth.json OVER the last
-    # good one — the operator lost the only copy of the prior corpus. Archive
-    # the previous run's live/ and urls/ evidence alongside the truth so the
-    # failed-scanner restore below can put it back.
+    # A scanner subprocess that fails mid-run (httpx flag parse error,
+    # binary crash) leaves live/+urls/ empty — archive the previous run's
+    # live/ and urls/ evidence alongside the truth so the failed-scanner
+    # restore below can put it back and the prior corpus is never lost.
     rm -rf "$RECON_DIR/.prev_run/live" "$RECON_DIR/.prev_run/urls"
     [ -d "$RECON_DIR/live" ] && cp -r "$RECON_DIR/live" "$RECON_DIR/.prev_run/live" 2>/dev/null || true
     [ -d "$RECON_DIR/urls" ] && cp -r "$RECON_DIR/urls" "$RECON_DIR/.prev_run/urls" 2>/dev/null || true
-    # Live-QA fix (pipeline bug 6): Phase 9 nuclei findings were the ONLY run
-    # artifact destroyed without archive on a re-run — a follow-up recon (the
-    # agent re-runs the sweep) erased High/Medium hits before the Phase 2
-    # consolidation or the report could ever read them. Archive like truth.
+    # Nuclei findings archive like truth: a follow-up recon must never erase
+    # High/Medium hits before the Phase 2 consolidation or the report reads
+    # them.
     rm -rf "$RECON_DIR/.prev_run/nuclei"
     [ -d "$RECON_DIR/nuclei" ] && cp -r "$RECON_DIR/nuclei" "$RECON_DIR/.prev_run/nuclei" 2>/dev/null || true
-    # Commit 3: the scope/ directory is STANDING AUTHORIZATION STATE, not a
+    # The scope/ directory is STANDING AUTHORIZATION STATE, not a
     # stale run artifact — compiled_scope.json (auto-detected by the gate on
     # the next run) and the cumulative dropped_oos.txt quarantine log must
     # survive the wipe. Excluding scope/ here also prevents the run from
     # destroying its own scope authority mid-run when --scope-manifest points
     # into $RECON_DIR.
-    # Live-QA fix (PR #55): sessions/ holds the RUNNING agent's session
+    # sessions/ holds the RUNNING agent's session
     # (agent_trace.jsonl, agent_bump.txt, evidence.jsonl, agent_session.json)
-    # — wiping it mid-run destroyed the live trace of the very agent that
-    # invoked run_recon. Preserved alongside scope/ and .prev_run/.
+    # — preserved alongside scope/ and .prev_run/ so a mid-run wipe never
+    # destroys the live trace of the agent that invoked run_recon.
     find "$RECON_DIR" -mindepth 1 -maxdepth 1 -not -name '.prev_run' -not -name 'scope' \
         -not -name 'sessions' \
         -exec rm -rf {} + 2>/dev/null || true
 fi
 
-# B6: mark this run incomplete until a clean exit removes the marker.
+# Mark this run incomplete until a clean exit removes the marker.
 # The recon dir may not exist yet on a brand-new target (the rotation block
-# above only runs when $RECON_DIR is already populated), so create it first —
-# a bare touch used to fail with "No such file or directory" (v2.0.4).
+# above only runs when $RECON_DIR is already populated), so create it first.
 mkdir -p "$RECON_DIR"
 touch "$RECON_DIR/.run_incomplete"
 
@@ -946,7 +925,7 @@ else
 # Subfinder (passive, fast)
 if command -v subfinder &>/dev/null; then
     log_step "Running subfinder..."
-    # Bounded (live-run Fix 1b): passive enum must never hang the run.
+    # Bounded: passive enum must never hang the run.
     timeout 180 subfinder -d "$TARGET" -silent -all -t 50 -o "$RECON_DIR/subdomains/subfinder.txt" 2>/dev/null || true
     log_done "subfinder: $(wc -l < "$RECON_DIR/subdomains/subfinder.txt" 2>/dev/null || echo 0) subdomains"
 else
@@ -966,7 +945,7 @@ fi
 
 # crt.sh (certificate transparency)
 log_step "Querying crt.sh..."
-# Audit §3.2 (last R-15 sink): the parser runs as a SINGLE-QUOTED python3 -c
+# The parser runs as a SINGLE-QUOTED python3 -c
 # with the target passed via sys.argv[1] — $TARGET is never interpolated into
 # the Python source, so a quote-breaking or command-substituting target cannot
 # alter the code path even under --no-scope-check / RHODAWK_SCOPE_UNSAFE=1.
@@ -1012,7 +991,7 @@ log_ok "Seed host included; probe list now: $TOTAL_SUBS host(s)"
 
 fi  # end of domain-only subdomain enum block
 
-# B3 filter point 1/4: after the Phase 1 merge, BEFORE httpx reads all.txt.
+# Scope filter point 1/4: after the Phase 1 merge, BEFORE httpx reads all.txt.
 _rhodawk_scope_filter "$RECON_DIR/subdomains/all.txt"
 
 # ============================================================
@@ -1024,12 +1003,11 @@ _rhodawk_scope_filter "$RECON_DIR/subdomains/all.txt"
 # ============================================================
 echo ""
 log_info "Phase 1.5: reconFTW Subdomain/Infra Gap-Fill"
-# v2.3.2 (fix 12): DNS permutation / ASN / CDN delegation is meaningless on
-# an IP, loopback or CIDR target — Phase 1 correctly skips enum for these,
-# but Phase 1.5 still ran sub_permut, treating the ADDRESS as a domain name.
-# The live run merged 2,550 unresolved .tmp/gotator1.txt "hosts" into the
-# probe list (2551 host(s) on recon 127.0.0.1). Skip the whole block for
-# non-domain targets; the adapter enforces the same guard (defense in depth).
+# DNS permutation / ASN / CDN delegation is meaningless on
+# an IP, loopback or CIDR target — the ADDRESS would be treated as a domain
+# name and unresolved permutation junk would enter the probe list. Skip the
+# whole block for non-domain targets; the adapter enforces the same guard
+# (defense in depth).
 if [ "$TARGET_TYPE" = "ip" ] || [ "$TARGET_TYPE" = "local" ] \
         || [ "$TARGET_TYPE" = "cidr" ]; then
     log_step "Phase 1.5 skipped: DNS/ASN/CDN gap-fill is domain-only (target type: $TARGET_TYPE)"
@@ -1060,13 +1038,13 @@ else
     log_step "reconFTW gap-fill not configured (RTW_HOME unset) — skipping (upstream behavior)"
 fi
 
-# B3 filter point 2/4: after the Phase 1.5 merge (gap-fill output was already
+# Scope filter point 2/4: after the Phase 1.5 merge (gap-fill output was already
 # post-call filtered by the adapter; this re-checks the merged probe list).
 _rhodawk_scope_filter "$RECON_DIR/subdomains/all.txt"
-# v2.3.2 (fix 13): explicit-port targets never bleed onto the bare host.
+# explicit-port targets never bleed onto the bare host.
 _rhodawk_pin_target_port "$RECON_DIR/subdomains/all.txt" "host"
 
-# ── C6: pre-probe third-party SaaS CNAME quarantine (Commit 3) ────────────────
+# ── Pre-probe third-party SaaS CNAME quarantine ────────────────
 # httpx is about to probe subdomains/all.txt. A subdomain whose CNAME points
 # into third-party SaaS (Zendesk, Statuspage, Greenhouse, Workday, ...)
 # is NOT the program's own infrastructure: probing it sends program traffic
@@ -1205,10 +1183,10 @@ if [ -x "$HTTPX_BIN" ] && [ -s "$RECON_DIR/subdomains/all.txt" ]; then
         HTTPX_REDIRECT_ARGS=()
         log_info "Scope enforcement on: httpx redirect-following disabled (no off-scope hops)"
     fi
-    # Live-QA fix (pipeline bug 1): capture httpx's exit status. A Go flag
+    # Capture httpx's exit status: a Go flag
     # parse error (`invalid value "5.0" for flag -rate-limit`), a crashed
-    # binary or a SIGTERM all used to vanish behind `|| true` and the run
-    # fused a zeroed recon_truth.json over the previous good one.
+    # binary or a SIGTERM must never vanish behind `|| true` — the run would
+    # fuse a zeroed recon_truth.json over the previous good one.
     HTTPX_RAN_OK=0
     _httpx_rc=0
     "$HTTPX_BIN" -l "$RECON_DIR/subdomains/all.txt" \
@@ -1231,11 +1209,11 @@ if [ -x "$HTTPX_BIN" ] && [ -s "$RECON_DIR/subdomains/all.txt" ]; then
 
     # Extract just the URLs for other tools
     awk '{print $1}' "$RECON_DIR/live/httpx_full.txt" > "$RECON_DIR/live/urls.txt" 2>/dev/null || true
-    # v2.3.2 (fix 13): pin the live corpus to the explicitly targeted port —
+    # pin the live corpus to the explicitly targeted port —
     # ffuf / nuclei / config-exposure all consume urls.txt.
     _rhodawk_pin_target_port "$RECON_DIR/live/urls.txt" "url"
 
-    # Live-QA fix (pipeline bug 1): when the httpx scanner subprocess FAILED
+    # When the httpx scanner subprocess FAILED
     # (non-zero exit — flag parse error, crash, kill) and the current run has
     # NO live evidence, restore the previous run's live/+urls/ corpus from the
     # .prev_run archive instead of letting a failed probe zero out the run.
@@ -1272,7 +1250,7 @@ if [ -x "$HTTPX_BIN" ] && [ -s "$RECON_DIR/subdomains/all.txt" ]; then
     log_done "403 Forbidden: $(wc -l < "$RECON_DIR/live/status_403.txt" 2>/dev/null || echo 0)"
     log_done "401 Auth Required: $(wc -l < "$RECON_DIR/live/status_401.txt" 2>/dev/null || echo 0)"
 
-    # B2: when scoped, httpx no longer follows redirects blindly (above). A
+    # When scoped, httpx never follows redirects blindly (above). A
     # redirect destination is RECORDED as a finding in live/redirects.txt and
     # probed ONLY if it is in scope: the Location is read with an in-scope
     # HEAD request (curl, bounded), classified through the same scope rules
@@ -1334,7 +1312,7 @@ if [ -x "$HTTPX_BIN" ] && [ -s "$RECON_DIR/subdomains/all.txt" ]; then
 else
     if ! [ -x "$HTTPX_BIN" ]; then
         warn_missing httpx "HTTP probing"
-        # Pipeline bug 1 note: a MISSING httpx binary keeps the B5 run-
+        # A MISSING httpx binary keeps the run-
         # isolation semantics (fresh run, prior truth archived under
         # .prev_run, Summary counts this run only — a dead probe must never
         # masquerade as run-1 data). Only a scanner that RAN and FAILED
@@ -1370,10 +1348,9 @@ if [ -s "$RECON_DIR/live/urls.txt" ]; then
         [ -z "$host" ] && continue
         cname="" ; ip=""
         # QA batch 8 (Finding 5): an IP-literal live host (loopback / lab
-        # targets like 127.0.0.1:3028) has no DNS answer — dig returned
-        # nothing, the resolution row carried an EMPTY ip column, and
-        # fusion's E9 joiner could never attribute the nmap rows: every
-        # IP-literal run fused to counts.open_ports=0. The literal IS the
+        # targets like 127.0.0.1:3028) has no DNS answer — dig returns
+        # nothing, the resolution row carries an EMPTY ip column, and
+        # the shared-IP joiner could never attribute the nmap rows. The literal IS the
         # address — self-resolve (host<TAB>host<TAB>) and skip dig.
         if printf '%s' "$host" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
             ip="$host"
@@ -1414,7 +1391,7 @@ if command -v nmap &>/dev/null; then
             printf "[i] Skipping nmap on %s host/IP %s (%s)\n", $3, ip, provider
         }' "$HOST_CLASSES"
     fi
-    # PR47 (fix 5): an EXPLICIT host:port target scopes Phase 3 to THAT port.
+    # an EXPLICIT host:port target scopes Phase 3 to THAT port.
     # `_normalize_target` split "127.0.0.1:8080" into TARGET=127.0.0.1 +
     # TARGET_PORT=8080; without this, Phase 3 swept --top-ports 1000 across
     # ALL ports on the host (live evidence: a :8080 recon probed the local
@@ -1516,13 +1493,13 @@ CHROMIUM_PATH="$(_rhodawk_chromium_path)"
 KATANA_BROWSER_ARGS=()
 if [ -n "$CHROMIUM_PATH" ] && [ -x "$CHROMIUM_PATH" ]; then
     export CHROME_BIN="$CHROMIUM_PATH" CHROME_PATH="$CHROMIUM_PATH"
-    # Live-QA fix (pipeline bug 2): `-system-chrome` alone made go-rod search
-    # well-known chrome names — a managed binary at ~/.rhodawk/browser/chromium
-    # is NOT one of them — so headless mode silently failed (0 URLs / 0 JS
-    # files on SPA targets). `-scp` (-system-chrome-path) hands katana the
+    # `-system-chrome` alone makes go-rod search well-known chrome names — a
+    # managed binary at ~/.rhodawk/browser/chromium is NOT one of them, so
+    # headless mode would fail silently (0 URLs / 0 JS files on SPA targets).
+    # `-scp` (-system-chrome-path) hands katana the
     # EXACT managed binary. `-nos` (-no-sandbox) is required whenever the run
     # executes as root or inside a container/VPS sandbox: stock Chromium
-    # refuses to launch its sandbox there and katana died before rendering.
+    # refuses to launch its sandbox there and katana dies before rendering.
     KATANA_BROWSER_ARGS=(-headless -system-chrome -scp "$CHROMIUM_PATH")
     if [ "$(id -u 2>/dev/null || echo 1)" = "0" ] || [ -f /.dockerenv ] \
        || [ -n "${RHODAWK_KATANA_NO_SANDBOX:-}" ]; then
@@ -1538,9 +1515,9 @@ if command -v katana &>/dev/null && [ -s "$RECON_DIR/live/urls.txt" ]; then
         log_info "Tip: bash install_tools.sh --browser enables headless SPA crawling"
     fi
     head -50 "$RECON_DIR/live/urls.txt" > "$RECON_DIR/urls/katana_targets.txt"
-    # Live-QA fix (pipeline bug 2): stderr was discarded (`2>/dev/null || true`),
-    # so a browser-launch failure (missing chrome, root sandbox crash, offline
-    # rod download) silently rendered as "katana: 0 URLs". Keep the error log
+    # Never discard katana stderr (`2>/dev/null || true`):
+    # a browser-launch failure (missing chrome, root sandbox crash, offline
+    # rod download) would silently render as "katana: 0 URLs". Keep the error log
     # on disk, surface the exit status, and WARN when a target list was
     # crawled but nothing was discovered.
     _katana_rc=0
@@ -1566,8 +1543,8 @@ fi
 # ── OpenAPI/Swagger surface ingestion ────────────────────────────────────
 # katana crawls links rendered from / — modern API servers whose root is a
 # 404 JSON stub (FastAPI / Flask-RESTX / Springfox...) publish their real
-# surface at /openapi.json, so a live QA run saw urls=1 with 97 real API
-# endpoints missed. Probe the well-known spec paths per live host BEFORE
+# surface at /openapi.json, so katana-only collection misses the real API
+# surface. Probe the well-known spec paths per live host BEFORE
 # the Phase 4 merge: canonical endpoint URLs (FastAPI /users/{id},
 # /agents...) then flow through the same corpus merge +
 # _rhodawk_scope_filter as gau/katana output. Strictly same-origin:
@@ -1575,7 +1552,7 @@ fi
 # (never fetched), all spec strings treated as untrusted data. Fail-clean:
 # no spec published → empty outputs, rc=0, pipeline continues. Auth headers
 # arrive via RHODAWK_AUTH_HEADERS (tools/_auth_helper.sh contract), the
-# rate ceiling via RHODAWK_RATE_LIMIT (PR #55 integer coercion).
+# rate ceiling via RHODAWK_RATE_LIMIT (integer coercion).
 if [ -s "$RECON_DIR/live/urls.txt" ]; then
     log_step "Probing well-known OpenAPI/Swagger spec paths (first 25 live hosts)..."
     mkdir -p "$RECON_DIR/urls"
@@ -1594,7 +1571,7 @@ else
 fi
 
 # Merge all collected URLs
-# PR47 (fix 2c): reject HTML-fragment junk scraped from error pages before
+# reject HTML-fragment junk scraped from error pages before
 # it lands in the merged corpus — a line containing < or > ("</div>",
 # "<body ...>", "</html>") is never a real URL, and ffuf/nuclei/downstream
 # phases consume urls/all.txt verbatim. Fusion applies the same rule in
@@ -1603,7 +1580,7 @@ cat "$RECON_DIR/urls/"*.txt 2>/dev/null | grep -vE '[<>]' \
     | sort -u > "$RECON_DIR/urls/all.txt" 2>/dev/null || true
 log_done "Total unique URLs: $(wc -l < "$RECON_DIR/urls/all.txt" 2>/dev/null || echo 0)"
 
-# B3 filter point 3/4: after the Phase 4 URL collection merge (gau/katana).
+# Scope filter point 3/4: after the Phase 4 URL collection merge (gau/katana).
 _rhodawk_scope_filter "$RECON_DIR/urls/all.txt"
 
 # Filter interesting URLs
@@ -1663,22 +1640,15 @@ echo ""
 log_info "Phase 5: JavaScript Analysis"
 
 if [ -s "$RECON_DIR/urls/js_files.txt" ]; then
-    # Universal JS endpoint extractor (tools/js_extract.py). The legacy
-    # line-oriented `sed` over `curl -s` output broke on modern minified SPA
-    # bundles (any framework, any host:port): a greedy .* keeps at most ONE
-    # match per line (minified bundles are one line), curl sent no
-    # Accept-Encoding and never checked Content-Type/body (SPA catch-all
-    # index.html polluted parsing), each file was downloaded TWICE, and the
-    # old regex demanded 2+ slashes (missing /graphql, template literals,
-    # ${...} routes) while feeding unfiltered junk into js/endpoints.txt.
-    # The helper fetches every unique bundle EXACTLY ONCE (--compressed,
-    # 5 MB cap, 10 s timeout, RHODAWK_AUTH_ARGS honored via a NUL-separated
-    # handoff — a bash array cannot cross into argv as one string), skips
-    # HTML fallback pages, scans the FULL text with re.findall (identical on
-    # minified and formatted bundles), normalizes ${...} interpolations to
-    # {param}, filters every candidate through the universal
-    # skills_loader.is_worker_noise_url() rules, and runs the same
-    # potential-secrets regex over the already-downloaded body.
+    # Universal JS endpoint extractor (tools/js_extract.py): every unique
+    # bundle is fetched EXACTLY ONCE (--compressed, 5 MB cap, 10 s timeout,
+    # RHODAWK_AUTH_ARGS honored via a NUL-separated handoff — a bash array
+    # cannot cross into argv as one string), HTML fallback pages are skipped,
+    # the FULL text is scanned with re.findall (identical on minified and
+    # formatted bundles), ${...} interpolations normalize to {param}, every
+    # candidate is filtered through the universal
+    # skills_loader.is_worker_noise_url() rules, and the same
+    # potential-secrets regex runs over the already-downloaded body.
     # The FULL urls/js_files.txt is handed over (no head -50 truncation):
     # js_extract.py drops template-junk/loop artifact URLs before fetching,
     # sorts the survivors by path depth ascending (shallow /main.js-style
@@ -1733,13 +1703,12 @@ fi
 # ============================================================
 echo ""
 log_info "Phase 5.5: reconFTW Web/JS/TLS Gap-Fill"
-# PR48 (fix 1c, mirroring the Phase 1.5 v2.3.2 fix-12 guard): virtualhost
+# virtualhost
 # discovery fuzzes Host permutations derived from the target's DOMAIN —
-# meaningless on an IP, loopback or CIDR target, and on the pi-lab L1 live
-# receipt run Phase 5.5 virtualhosts (rtw/.work/virtualhosts) ate the whole
-# 120s budget against the 5-route 127.0.0.1:<port> lab. Skip the whole
-# block for non-domain targets (the adapter enforces the same guard —
-# defense in depth).
+# meaningless on an IP, loopback or CIDR target, where the virtualhost
+# workload would eat the whole 120s budget against a small 127.0.0.1:<port>
+# lab. Skip the whole block for non-domain targets (the adapter enforces the
+# same guard — defense in depth).
 if [ "$TARGET_TYPE" = "ip" ] || [ "$TARGET_TYPE" = "local" ] \
         || [ "$TARGET_TYPE" = "cidr" ]; then
     log_step "Phase 5.5 skipped: virtualhosts/JS/TLS gap-fill is domain-only (target type: $TARGET_TYPE)"
@@ -1751,7 +1720,7 @@ elif _rtw_ready; then
     RTW_URL_FILES=0
     for _f in "$RECON_DIR"/rtw/*/rtw_urls.txt; do
         [ -s "$_f" ] || continue
-        # PR47 (fix 2c): the same HTML-fragment rejection as the Phase 4
+        # the same HTML-fragment rejection as the Phase 4
         # corpus build — gap-fill crawl output must not re-introduce junk
         # ("<body ...>" scrape artifacts) into the corpus Phase 6 consumes.
         grep -vE '[<>]' "$_f" >> "$RECON_DIR/urls/all.txt" 2>/dev/null || true
@@ -1773,7 +1742,7 @@ fi
 # XHR/fetch endpoints an SPA only exposes at runtime (see CRAWLER-REDESIGN.md).
 # Scope contract is identical to every other phase: seeds are pre-checked
 # against the resolved scope authority, the captured URL file passes through
-# the SAME B3 scope filter below, and missing Playwright/Chromium degrades to
+# the SAME scope filter below, and missing Playwright/Chromium degrades to
 # a WARN + skip (never a hard failure). Opt-out runs skip the phase entirely.
 # ============================================================
 if [ "$JS_CRAWL" = "1" ]; then
@@ -1820,19 +1789,18 @@ if [ "$JS_CRAWL" = "1" ]; then
             log_step "No live URLs yet — seeding the crawl with the target itself ($_js_seed)"
         fi
         if [ -s "$_js_seeds" ]; then
-            # B-8: build the argv as a proper Bash array — the old
-            # unquoted $(sed | tr) word-splitting both mangled any seed
-            # containing whitespace and ran glob expansion over `*` in URLs.
+            # Build the argv as a proper Bash array: an unquoted
+            # $(sed | tr) word-splitting would both mangle any seed
+            # containing whitespace and run glob expansion over `*` in URLs.
             _js_crawl_args=()
             while IFS= read -r _js_seed_url; do
                 [ -n "$_js_seed_url" ] || continue
                 _js_crawl_args+=("--url" "$_js_seed_url")
             done < "$_js_seeds"
-            # QA batch 8 (Finding 1): run the crawl with the first
+            # Run the crawl with the first
             # interpreter that ACTUALLY has playwright (probe order:
             # $RHODAWK_PYTHON → managed venv → system python3). No candidate
-            # has it → warn + skip, exactly like the old playwright-less
-            # degradation but with an actionable fix hint.
+            # has it → warn + skip with an actionable fix hint.
             _js_py="$(_select_js_crawl_python || true)"
             if [ -z "$_js_py" ]; then
                 log_warn "Headless JS crawl skipped: playwright not installed (fix: bash install_tools.sh --browser)"
@@ -1842,7 +1810,7 @@ if [ "$JS_CRAWL" = "1" ]; then
                     ${_js_crawl_scope_args[@]+"${_js_crawl_scope_args[@]}"} \
                     --max-pages 10 --timeout 180; then
                 if [ -s "$RECON_DIR/js_crawl/endpoints.txt" ]; then
-                    # Same B3 contract as every other URL source: the crawled
+                    # Same contract as every other URL source: the crawled
                     # corpus is scope-filtered BEFORE it touches urls/all.txt.
                     _rhodawk_scope_filter "$RECON_DIR/js_crawl/endpoints.txt"
                     mkdir -p "$RECON_DIR/urls"
@@ -1862,7 +1830,7 @@ if [ "$JS_CRAWL" = "1" ]; then
     fi
 fi
 
-# B3 filter point 4/4: after the Phase 5.5 merge (before Phase 6 fuzzing and
+# Scope filter point 4/4: after the Phase 5.5 merge (before Phase 6 fuzzing and
 # the Summary read the URL corpus).
 _rhodawk_scope_filter "$RECON_DIR/urls/all.txt"
 
@@ -1894,7 +1862,7 @@ if command -v ffuf &>/dev/null && [ -s "$RECON_DIR/live/urls.txt" ]; then
         # Fuzz top 5 live hosts
         FUZZ_COUNT=0
         MAX_FUZZ=$([ "$QUICK_MODE" = "--quick" ] && echo 2 || echo 5)
-        # QA Batches 1-5 (Issue 5): ffuf's -timeout 10 caps a SINGLE request —
+        # ffuf's -timeout 10 caps a SINGLE request —
         # with no overall deadline, an ffuf run against a dead/filtered host
         # (Batch-5 local lab: target 127.0.0.1 seeded port-80 URLs while the
         # app listened on :8080) hammered the full wordlist and Phase 6
@@ -2135,9 +2103,9 @@ fi
 # ============================================================
 echo ""
 log_info "Canonical Fusion (recon_truth.json)"
-# Live-QA fix (pipeline bug 7): let recon_fusion.py know whether reconFTW
-# actually ran this run, so stale rtw_manifest.json entries from previous
-# runs are never mirrored into recon_truth.json tool_health.
+# Tell recon_fusion.py whether reconFTW actually ran this run, so stale
+# rtw_manifest.json entries from previous runs are never mirrored into
+# recon_truth.json tool_health.
 export RTW_RAN_THIS_RUN="${RTW_RAN_THIS_RUN:-0}"
 if command -v python3 &>/dev/null && [ -f "$BASE_DIR/tools/recon_fusion.py" ]; then
     if python3 "$BASE_DIR/tools/recon_fusion.py" fuse --recon-dir "$RECON_DIR" --target "$TARGET" \
@@ -2145,7 +2113,7 @@ if command -v python3 &>/dev/null && [ -f "$BASE_DIR/tools/recon_fusion.py" ]; t
         :
     else
         _fuse_rc=$?
-        # B1: a failed fusion is never swallowed silently — visible warning
+        # A failed fusion is never swallowed silently — visible warning
         # plus a FAILED FUSION row in rtw_manifest.json (surfaces in
         # recon_truth.json tool_health and the health-table).
         log_err "CANONICAL FUSION FAILED (exit $_fuse_rc) — recon_truth.json/delta.json were NOT regenerated this run; raw artifacts remain the fallback"
@@ -2202,19 +2170,17 @@ echo "  Probe list (post gap-fill): $(wc -l < "$RECON_DIR/subdomains/all.txt" | 
 echo "  URL corpus (post gap-fill): $(wc -l < "$RECON_DIR/urls/all.txt" | tr -d ' ') urls"
 echo "  Scope-filtered (dropped OOS): $SCOPE_DROPPED_TOTAL line(s) (scope/dropped_oos.txt)"
 
-# Step 2C: 1-line run-over-run delta summary.
+# 1-line run-over-run delta summary.
 if [ -f "$RECON_DIR/delta.json" ]; then
     DELTA_LINE=$(python3 "$BASE_DIR/tools/recon_fusion.py" delta-line --recon-dir "$RECON_DIR" 2>/dev/null || true)
     [ -n "$DELTA_LINE" ] && echo "  $DELTA_LINE"
 fi
 
-# Step 1B: honest per-capability health table for the reconFTW delegation —
-# a 0.1s silent no-op can never hide behind rc=0.
-# Live-QA fix (pipeline bug 7): the table is a projection of the PERSISTENT
-# rtw_manifest.json — without a current-run gate, a local/IP run that skips
-# Phases 1.5/5.5 re-printed stale CAP_* rows (including a DEGRADED
-# "_is_behind_nat: command not found" line) from an unrelated earlier run.
-# The table now renders ONLY when reconFTW actually executed this run; a
+# Honest per-capability health table for the reconFTW delegation —
+# a 0.1s silent no-op can never hide behind rc=0. The table is a projection
+# of the PERSISTENT rtw_manifest.json and renders ONLY when reconFTW
+# actually executed this run — a local/IP run that skips Phases 1.5/5.5
+# must never re-print stale CAP_* rows from an unrelated earlier run; a
 # skipped local run prints an explicit SKIPPED line instead of stale rows.
 case "$(printf '%s' "${TARGET_TYPE:-}" | tr -d '[:space:]')" in
     ip|local|cidr) _is_local_target=1 ;;
@@ -2238,16 +2204,15 @@ echo ""
 echo "  Results: $RECON_DIR/"
 echo "============================================="
 echo ""
-# B4-06: the old relative ./tools/... hints only worked from the repo root —
-# `rhodawk recon` run from anywhere else produced commands that failed with
-# "No such file or directory". Print the ABSOLUTE resolved script paths.
+# Print the ABSOLUTE resolved script paths — relative ./tools/... hints only
+# work from the repo root.
 echo "  Next:"
 echo "    $BASE_DIR/tools/vuln_scanner.sh $RECON_DIR        # active vuln probes"
 echo "    $BASE_DIR/tools/takeover_scanner.sh --recon $RECON_DIR   # confirm CNAME takeovers"
 echo "    $BASE_DIR/tools/secrets_hunter.sh --js-bundle $RECON_DIR  # leaked-cred sweep"
 echo "============================================="
 
-# B6: clean exit — remove the run-incomplete marker so the next run does not
+# Clean exit — remove the run-incomplete marker so the next run does not
 # report previous_run_incomplete. If the engine is killed before this point
 # the marker survives and the next run records + warns about the interruption.
 rm -f "$RECON_DIR/.run_incomplete"

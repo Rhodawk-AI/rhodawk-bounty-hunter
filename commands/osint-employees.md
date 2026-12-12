@@ -53,9 +53,9 @@ For mature, security-conscious targets (Twilio, Stripe, etc.) the default source
 
 ## What this does NOT do
 
-- **No LinkedIn auth scraping** — LinkedInDumper was intentionally excluded from PR #1 (requires LinkedIn account, OPSEC cost).
+- **No LinkedIn auth scraping** — LinkedInDumper was intentionally excluded (requires a LinkedIn account; OPSEC cost).
 - **No paid OSINT** — DeHashed, IntelX, Shodan, Censys all skipped (no API key required by default).
-- **No spray execution** — PR #5 will add `/spray` (with mandatory scope check and lockout warning).
+- **No spray execution** — `/spray` does that (with mandatory scope check and lockout warning).
 - **No automated combining** — `usernames.txt` and `wordlists/ranked.txt` are kept separate; you manually combine before spray.
 
 ## Dependencies

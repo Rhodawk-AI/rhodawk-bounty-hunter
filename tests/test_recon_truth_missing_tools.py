@@ -1,4 +1,4 @@
-"""D5 (v2.2.1) regression — missing CORE recon binaries (subfinder, httpx,
+"""D5 regression — missing CORE recon binaries (subfinder, httpx,
 nmap) must never produce a false-green recon_truth.json.
 
 Pre-2.2.1, a recon run on a host without the external arsenal exited 0 and

@@ -90,7 +90,7 @@ NATIVE_RHODAWK_TOOLS = [
 
 @dataclass(frozen=True)
 class CapabilitySpec:
-    """One delegatable recon capability (§1 gap map, recon phase only)."""
+    """One delegatable recon capability (recon phase only)."""
 
     capability_id: str
     rtw_function: str          # reconFTW function name (-c <fn>)
@@ -198,26 +198,20 @@ RTW_TOOL_MODULES: Dict[str, str] = {
     "mantra": "github.com/brosck/mantra",
     "subjs": "github.com/lc/subjs",
     "dsieve": "github.com/trickest/dsieve",
-    # B4-01: anew was previously treated as "Rhodawk-side — handled by
-    # install_tools.sh" — but install_tools.sh never installed it either, so
-    # every delegated capability hard-failed at runtime with
-    # `axiom.sh: line 103: anew: command not found` (SKIPPED_SILENT) even
-    # though the registry had it as optional and doctor said the capabilities
-    # were ready. reconFTW's shared axiom.sh pipes through anew on every
-    # delegated phase; it is a plain Go module, so --rtw-deps installs it
-    # like every other reconFTW-side binary (and install_tools.sh's default
-    # pass installs it too).
-    # NOTE on regulator (checked per B4-01): CAP_DNS_PERMUT lists it optional
+    # reconFTW's shared axiom.sh pipes through anew on every delegated
+    # phase, so anew must be a real PATH binary: it is a plain Go module
+    # installed by --rtw-deps like every other reconFTW-side binary (and
+    # install_tools.sh's default pass installs it too).
+    # NOTE on regulator: CAP_DNS_PERMUT lists it optional
     # — reconFTW installs it by git-cloning crampet/regulator (a PYTHON repo
     # tool, no setup.py/go.mod) and invokes it from the cloned directory; it
-    # is never a PATH binary, so its absence cannot silently break the
-    # delegated phase the way anew's did (required gotator/puredns are
-    # go-installed here).
+    # is never a PATH binary, so its absence is tolerated like any other
+    # optional entry (required gotator/puredns are go-installed here).
     "anew": "github.com/tomnomnom/anew",
 }
 
 # API keys surfaced by the setup banner. Provider rows are kept in sync with
-# brain.py PROVIDER_KEY_ENV (brain.py:267-286 at the pinned commit).
+# brain.py PROVIDER_KEY_ENV.
 BANNER_PROVIDER_KEYS = [
     "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY", "GROQ_API_KEY",
     "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "MOONSHOT_API_KEY",
@@ -261,8 +255,8 @@ def capabilities_meta_path() -> Path:
 
 def _rtw_home_from_config() -> Path:
     """rtw_home persisted by install.sh into config.json. The config path
-    honors $RHODAWK_HOME like every other runtime write (v2.1.4 Bug #19
-    parity with engine.CONFIG); RHODAWK_CONFIG_FILE overrides the path for
+    honors $RHODAWK_HOME like every other runtime write (parity with
+    engine.CONFIG); RHODAWK_CONFIG_FILE overrides the path for
     tests/CI. Never raises."""
     path = (get_env("RHODAWK_CONFIG_FILE")
             or str(_compat_data_home() / "config.json"))
@@ -295,7 +289,7 @@ def which_tool(tool: str) -> Optional[str]:
 
 
 def _looks_like_version(line: str) -> bool:
-    """QA Stage 2-4 (Fix 5): a clean version line carries a digit (v3.0.0,
+    """a clean version line carries a digit (v3.0.0,
     2.3.3, 'nuclei v3.3.7', 'Version: 1.2.3'). Error text ('jq: Unknown
     option -version'), Go flag errors ("flag provided but not defined"),
     usage screens and ASCII banners are rejected so they never surface as
@@ -309,7 +303,7 @@ def probe_version(tool: str, path: str) -> Optional[str]:
     Returns the first clean version line, or None when the binary does not
     answer any conventional flag within the timeout. Never raises.
 
-    QA Stage 2-4 (Fix 5): the old probe returned the first output line
+    the old probe returned the first output line
     REGARDLESS of the tool's exit code, so tools that do not support
     `-version` surfaced their error text or usage banner as the "version"
     (live repro: 'jq: Unknown option -version', 'anew: flag provided but
@@ -481,7 +475,7 @@ def evaluate_capability(cap_id: str, rtw: Optional[dict] = None) -> dict:
 
 def _missing_reason(missing_tools: List[str], missing_env: List[str]) -> str:
     """Actionable reason string, differentiated by WHAT is missing
-    (QA Stage 2-4 Fix 3): neither --install-capability nor --rtw-deps can
+    neither --install-capability nor --rtw-deps can
     set an env key, so an env-only gap must point at
     `export KEY=...` / `rhodawk setup` — never at a binary installer."""
     parts = []
@@ -511,8 +505,8 @@ def evaluate_all() -> dict:
 # ── Persistence (step 5) ──────────────────────────────────────────────────────
 
 def _write_private_text(path: Path, text: str) -> None:
-    """Write a runtime state file under the data home as 0600 (Bug 4B, QA
-    Stage-1): capabilities.json / capabilities_meta.json carry environment
+    """Write a runtime state file under the data home as 0600:
+    capabilities.json / capabilities_meta.json carry environment
     detail and must not be group/world-readable. Same pattern as
     engine.save_config: os.open() creates the file with the final mode (no
     0644-under-umask window), and a chmod tightens a pre-existing looser
@@ -553,7 +547,7 @@ def rebuild(write: bool = True) -> dict:
             existing = {}
         merged = {k: v for k, v in existing.items() if k not in CAPABILITIES}
         merged.update(mapping)
-        # _write_private_text keeps the 0600 mode from the QA Stage-1 fix
+        # _write_private_text keeps the 0600 mode
         # (created 0600 from the start, looser pre-existing files tightened).
         _write_private_text(
             path, json.dumps(merged, indent=2, sort_keys=True) + "\n")
@@ -642,10 +636,10 @@ def print_banner(state: Optional[dict] = None) -> None:
 def print_summary(state: Optional[dict] = None) -> None:
     """One-line human readiness summary for installers.
 
-    install.sh used to dump the raw state dict (or the full banner table)
-    into the install log after the Done! message; this replaces that with a
-    single actionable line. The hint differentiates binaries from env keys
-    (QA Stage 2-4 Fix 3): when every backing binary is installed and only
+    Prints ONE actionable readiness line for installers (never the raw
+    state dict or the full banner table). The hint differentiates binaries
+    from env keys
+    when every backing binary is installed and only
     env keys are missing, point at `rhodawk setup` / exports instead of the
     binary installer that cannot set them."""
     if state is None:
@@ -680,14 +674,13 @@ def install_capability(cap_id: str,
     pinned go-install. Rhodawk-native tools keep routing to install_tools.sh;
     reconFTW's own installer is never run wholesale.
 
-    ``_logged_skips`` (B1-05, QA Batch 1): the "jq: Rhodawk-side tool —
-    handled by install_tools.sh" note used to print once per capability that
-    lists the same tool (7 identical lines per --rtw-deps run).
-    ``install_all_rtw`` threads ONE shared set through every call so each
-    skipped tool is logged exactly once per run; a standalone
-    ``--install-capability <id>`` call passes None and logs its own notes as
-    before. (B4-01: anew/regulator no longer take this skip path — they are
-    reconFTW-side and installed here when missing.)"""
+    ``_logged_skips``: ``install_all_rtw`` threads ONE shared skip-note set
+    through every call so the "jq: Rhodawk-side tool — handled by
+    install_tools.sh" note prints exactly once per run even when several
+    capabilities list the same tool; a standalone
+    ``--install-capability <id>`` call passes None and logs its own notes.
+    anew/regulator do not take this skip path — they are
+    reconFTW-side and installed here when missing."""
     spec = CAPABILITIES.get(cap_id)
     if spec is None:
         print(f"[-] unknown capability id: {cap_id}", file=sys.stderr)
@@ -701,7 +694,7 @@ def install_capability(cap_id: str,
     for tool in spec.required_tools + spec.optional_tools:
         if which_tool(tool):
             st = tool_status(tool)
-            # Fix 5 (QA Stage 2-4): a tool that does not answer -version
+            # a tool that does not answer -version
             # cleanly shows a plain 'installed' instead of error text or
             # a usage banner surfaced as the "version".
             print(f"[+] {tool} already on PATH ({st['path']})"
@@ -712,7 +705,7 @@ def install_capability(cap_id: str,
             # Rhodawk-native inventory (jq, anew, ffuf, httpx, ...) — install_tools.sh
             # owns those; the per-capability installer only covers reconFTW-side
             # binaries, so a missing one here is a note, not a failure.
-            # B1-05: dedupe across capabilities — the same note must not
+            # Dedupe across capabilities — the same note must not
             # repeat once per capability that lists the tool.
             if tool not in _logged_skips:
                 print(f"[*] {tool}: Rhodawk-side tool — handled by install_tools.sh (skipped here)")
@@ -746,7 +739,7 @@ def install_capability(cap_id: str,
 
 
 def install_all_rtw() -> int:
-    # B1-05: one shared skip-note set across every capability — each
+    # One shared skip-note set across every capability — each
     # "Rhodawk-side tool" note prints once per run, not once per capability.
     logged: set = set()
     rc = 0

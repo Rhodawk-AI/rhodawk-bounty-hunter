@@ -1,4 +1,4 @@
-"""v2.0.7 regression tests — scope-compile → recon → vuln_scanner handoff,
+"""regression tests — scope-compile → recon → vuln_scanner handoff,
 CLI wiring, env redaction denylist, katana install, /recon doc accuracy.
 
 Covers the teardown defects fixed in this release:
@@ -559,9 +559,10 @@ class TestCmdHuntQuickForward:
         assert "SCOPE BLOCK" in out
 
     def test_recon_parses_quick_flag(self, tmp_path):
-        """`rhodawk recon target.com --quick` (documented in /recon) used to
-        die with argparse exit 2 'unrecognized arguments'; now it parses and
-        still fails closed on the broken authority (exit 3, not 2)."""
+        """`rhodawk recon target.com --quick` (documented in /recon) must
+        parse cleanly — argparse must never exit 2 with 'unrecognized
+        arguments'; it still fails closed on the broken authority (exit 3,
+        not 2)."""
         proc = subprocess.run(
             [sys.executable, str(ENGINE_PY), "recon", TARGET, "--quick",
              "--scope-manifest", str(tmp_path / "missing.json")],

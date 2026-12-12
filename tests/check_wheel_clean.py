@@ -4,7 +4,7 @@
 A wheel or sdist built from a source tree that has been used for testing or
 hunting must never contain runtime artifacts: recon/, findings/, reports/,
 targets/, hunt-memory/ (and stray lock/lead files under rhodawk/memory/).
-Those files used to leak into distributions because package-data used a
+Those files would leak into distributions if package-data used a
 "**/*" wildcard.
 
 Usage:

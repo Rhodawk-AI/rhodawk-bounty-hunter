@@ -1,4 +1,4 @@
-"""QA Batches 1-5 (Issue 5, LLM half) — Ollama reasoning models vs the Gate.
+"""LLM half) — Ollama reasoning models vs the Gate.
 
 Batch 5 ran validate/triage with Ollama qwen3-heretic:4b (CPU, <think>
 tokens at ~1.3 tok/s). Three defects found at source level:

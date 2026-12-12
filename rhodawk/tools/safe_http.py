@@ -2,7 +2,7 @@
 follows 3xx redirects with no check on the destination — a hostile target
 can 302 a scanner into cloud metadata (169.254.169.254), localhost, or an
 RFC1918 address, turning the tool into an SSRF proxy against the
-operator's own network. See SECURITY-REVIEW-2026-08-22.md finding #8."""
+operator's own network."""
 from __future__ import annotations
 
 import ipaddress
@@ -27,7 +27,7 @@ def _is_blocked_redirect_target(hostname: str) -> bool:
             addr = ipaddress.ip_address(socket.gethostbyname(hostname))
         except (socket.gaierror, ValueError):
             return False  # can't resolve — let the real request fail naturally
-    # D9 (v2.2.1): unwrap IPv4-mapped IPv6 (::ffff:127.0.0.1) BEFORE the
+    # Unwrap IPv4-mapped IPv6 (::ffff:127.0.0.1) BEFORE the
     # classification flags. Python 3.12.3 changed IPv6Address flag semantics
     # for some mapped ranges, so trusting .is_private/.is_loopback on the
     # mapped object directly is interpreter-dependent; the unwrapped IPv4
@@ -55,7 +55,7 @@ def is_blocked_host(hostname: str) -> bool:
     return _is_blocked_redirect_target(hostname)
 
 
-# ── Scoped-loopback seam (pipeline bug 3) ────────────────────────────────────
+# ── Scoped-loopback seam ───────────────────────────────────
 # Default SSRF protection is unchanged: loopback / RFC1918 / link-local /
 # IMDS stay blocked for every caller without explicit authorization. The ONE
 # sanctioned exception is a PURE loopback target (127.0.0.1 / localhost / ::1)
@@ -209,7 +209,7 @@ def safe_urlopen(req: urllib.request.Request, timeout: float = 10, max_redirects
     would otherwise cause out-of-scope traffic. When scope_checker is None
     (the default) behavior is unchanged: SSRF guard only.
 
-    allow_scoped_loopback (pipeline bug 3): when the CALLER has already
+    allow_scoped_loopback: when the CALLER has already
     established explicit operator authorization for a PURE loopback target
     (scoped_loopback_allowed — verified manifest rule or the
     RHODAWK_ALLOW_LOOPBACK_TARGETS opt-in), a redirect hop to another pure
