@@ -38,6 +38,22 @@ This helper fixes all four, target-agnostically (any SPA, any host:port):
   * runs the existing potential-secrets regex over the SAME in-memory body
     so each JS file is fetched exactly once.
 
+The candidate list itself is sanitized BEFORE any fetch (live VPS finding:
+crawler artifacts can occupy hundreds of entries of ``urls/js_files.txt``
+and starve the real bundles):
+
+  * template-expression junk paths (percent-encoded ``%7B``/``%7D``/``%60``/
+    ``%5C`` or literal ``{{ }}``/``${...}``) and recursive crawler path
+    loops (``skills_loader._is_recursive_path_loop``) are dropped
+    universally — never fetched;
+  * the remaining bundles are sorted by PATH DEPTH ascending (shallow
+    root/asset bundles like ``/main.js``, ``/chunk-*.js``, ``/assets/app.js``
+    first), then alphabetically — deep nested crawler artifacts can no
+    longer beat real bundles on string order;
+  * ``--limit`` counts SUCCESSFULLY PARSED bundles (default 50), so HTML
+    fallback answers never consume the budget, and ``--max-fetches``
+    (default 150) bounds total attempts as a safety cap.
+
 Outputs (consumed by recon_fusion.py -> recon_truth.json ``js_endpoints``):
   <endpoints-out>   deduplicated, sorted route list (one per line)
   <secrets-out>     deduplicated, sorted secret-candidate matches
@@ -52,19 +68,25 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 # ── Universal noise filter (same rules the ephemeral workers enforce) ────────
-# skills_loader lives in the parent package; degrade gracefully to the
-# built-in minimal filter when the package layout is unusual (standalone
-# script copy, odd wheel layout) so extraction never hard-fails.
+# skills_loader lives in the parent package; degrade gracefully to built-in
+# local equivalents when the package layout is unusual (standalone script
+# copy, odd wheel layout) so extraction never hard-fails.
 try:
     _TOOLS_DIR = Path(__file__).resolve().parent
     _PKG_DIR = str(_TOOLS_DIR.parent)
     if _PKG_DIR not in sys.path:
         sys.path.insert(0, _PKG_DIR)
-    from skills_loader import is_worker_noise_url  # type: ignore
+    from skills_loader import (  # type: ignore
+        _TEMPLATE_EXPR_RE as _SL_TEMPLATE_EXPR_RE,
+        _is_recursive_path_loop as _SL_RECURSIVE_PATH_LOOP,
+        is_worker_noise_url,  # type: ignore  # noqa: F401
+    )
 except Exception:  # noqa: BLE001 - best-effort import, never fatal
+    _SL_TEMPLATE_EXPR_RE = None
+    _SL_RECURSIVE_PATH_LOOP = None
     is_worker_noise_url = None  # type: ignore[assignment]
 
 # ── Route-string capture ─────────────────────────────────────────────────────
@@ -286,6 +308,87 @@ def dedupe_urls(urls: list[str]) -> list[str]:
     return out
 
 
+# ── Candidate-bundle sanitization (BEFORE any fetch) ─────────────────────────
+# Live VPS finding: the crawler that produced urls/js_files.txt can emit
+# hundreds of artifact "bundle" URLs — nested SPA routes with percent-encoded
+# template expressions (%7B/%7D/%60/%5C) or literal {{ }} / ${...} junk, and
+# recursive relative-path loops (/a/b/a/b/...). Alphabetically (or in crawl
+# order) these artifacts can sit ahead of every real bundle; fetching them
+# burns the whole phase budget on HTML fallbacks. Universal drop rules, no
+# target-specific names.
+_FALLBACK_TEMPLATE_JUNK_RE = re.compile(
+    r"%7b|%7d|\{\{|\}\}|%60|`|%5c|\$\{", re.IGNORECASE)
+
+
+def _fallback_recursive_path_loop(path: str) -> bool:
+    """Local copy of skills_loader._is_recursive_path_loop (standalone mode).
+
+    (a) any single segment appearing >= 3 times,
+    (b) any adjacent segment pair appearing twice — a repeated contiguous
+        block of any length always repeats at least one pair."""
+    segs = [seg for seg in unquote(str(path or "")).lower().split("/")
+            if seg]
+    if len(segs) < 2:
+        return False
+    from collections import Counter
+    seg_counts = Counter(segs)
+    if seg_counts.most_common(1)[0][1] >= 3:
+        return True
+    pair_counts = Counter(zip(segs, segs[1:]))
+    return pair_counts.most_common(1)[0][1] >= 2
+
+
+def _url_path(url: str) -> str:
+    try:
+        return urlsplit(str(url or "").strip()).path or "/"
+    except ValueError:
+        return "/"
+
+
+def _template_junk_re() -> "re.Pattern[str]":
+    # Prefer the canonical skills_loader pattern; identical rules either way.
+    return _SL_TEMPLATE_EXPR_RE if _SL_TEMPLATE_EXPR_RE is not None \
+        else _FALLBACK_TEMPLATE_JUNK_RE
+
+
+def _recursive_path_loop(path: str) -> bool:
+    return (_SL_RECURSIVE_PATH_LOOP if _SL_RECURSIVE_PATH_LOOP is not None
+            else _fallback_recursive_path_loop)(path)
+
+
+def is_junk_bundle_url(url: str) -> bool:
+    """True when a candidate JS URL can never be a real bundle: its PATH
+    carries template-expression junk (percent-encoded ``%7B``/``%7D``/
+    ``%60``/``%5C`` or literal ``{{ }}``/``${...}`` — checked raw AND
+    percent-decoded) or repeats segment blocks (crawler path loop), or the
+    URL has no path at all. Path-only on purpose: a query string is not
+    part of the bundle identity."""
+    path = _url_path(url)
+    if path in ("", "/"):  # a bare origin is never a bundle URL
+        return True
+    junk = _template_junk_re()
+    if junk.search(path):
+        return True
+    decoded = unquote(path)
+    if decoded != path and junk.search(decoded):
+        return True
+    return _recursive_path_loop(path)
+
+
+def prioritize_bundle_urls(urls: list[str]) -> list[str]:
+    """Sanitized, shallowest-first candidate list.
+
+    Order: PATH DEPTH ascending (root/asset bundles like ``/main.js``,
+    ``/chunk-*.js``, ``/assets/app.js`` always precede deep nested crawler
+    artifacts), then alphabetical as tie-break. Junk URLs (template-
+    expression paths, recursive loops) are dropped before sorting — they
+    are never fetched at all."""
+    candidates = [u for u in urls if not is_junk_bundle_url(u)]
+    return sorted(candidates,
+                  key=lambda u: (len([s for s in _url_path(u).split("/")
+                                      if s]), u))
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Universal JS endpoint + secret extractor (Phase 5)")
@@ -297,28 +400,37 @@ def main(argv: list[str] | None = None) -> int:
                     help="NUL-separated extra curl args (RHODAWK_AUTH_ARGS)")
     ap.add_argument("--timeout", type=float, default=10.0)
     ap.add_argument("--max-bytes", type=int, default=5 * 1024 * 1024)
-    ap.add_argument("--limit", type=int, default=50)
+    ap.add_argument("--limit", type=int, default=50,
+                    help="max SUCCESSFULLY PARSED JS bundles (HTML fallback "
+                         "answers never consume this budget)")
+    ap.add_argument("--max-fetches", type=int, default=150,
+                    help="hard safety cap on total fetch attempts")
     args = ap.parse_args(argv)
 
     auth_args = _load_auth_args(args.auth_file)
     list_path = Path(args.list)
     raw_urls = (list_path.read_text(encoding="utf-8", errors="replace")
                 .splitlines() if list_path.is_file() else [])
-    urls = dedupe_urls(raw_urls)[: max(0, int(args.limit))]
+    urls = prioritize_bundle_urls(dedupe_urls(raw_urls))
 
     routes: set[str] = set()
     secrets: set[str] = set()
-    fetched = skipped = 0
+    parsed = skipped = attempts = 0
+    parse_budget = max(0, int(args.limit))
+    fetch_cap = max(0, int(args.max_fetches))
     for url in urls:
+        if parsed >= parse_budget or attempts >= fetch_cap:
+            break
         try:
             base_host = (urlsplit(url).hostname or "").lower()
         except ValueError:
             base_host = None
+        attempts += 1
         body = fetch_bundle(url, auth_args, args.timeout, args.max_bytes)
         if body is None:
             skipped += 1
             continue
-        fetched += 1
+        parsed += 1
         routes.update(extract_routes_from_text(body, base_host))
         secrets.update(extract_secrets_from_text(body))
 
@@ -330,9 +442,9 @@ def main(argv: list[str] | None = None) -> int:
     sec_path.parent.mkdir(parents=True, exist_ok=True)
     sec_path.write_text("".join(f"{s}\n" for s in sorted(secrets)),
                         encoding="utf-8")
-    print(f"js_extract: {fetched} bundle(s) parsed, {skipped} skipped "
-          f"(HTML fallback/transport), {len(routes)} endpoint(s), "
-          f"{len(secrets)} secret candidate(s)")
+    print(f"js_extract: {parsed} bundle(s) parsed, {skipped} skipped "
+          f"(HTML fallback/transport), {attempts} fetch attempt(s), "
+          f"{len(routes)} endpoint(s), {len(secrets)} secret candidate(s)")
     return 0
 
 

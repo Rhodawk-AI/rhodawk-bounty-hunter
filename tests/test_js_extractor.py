@@ -317,6 +317,238 @@ class TestFetchPipeline:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Bug 1 (live VPS follow-up) — candidate-bundle sanitization + ordering
+# ══════════════════════════════════════════════════════════════════════════════
+# The crawler that produces urls/js_files.txt can emit hundreds of artifact
+# "bundle" URLs (percent-encoded template expressions, recursive relative-path
+# loops) that sort or crawl ahead of every real bundle. recon_engine.sh used
+# to pre-truncate with `head -50` and the helper sliced the first 50 inputs —
+# real bundles like /main.js never got fetched. The fix: drop junk BEFORE any
+# fetch, sort survivors by path depth ascending (then alphabetically), count
+# --limit against successfully PARSED bundles, and cap total attempts with
+# --max-fetches. Everything below is target-agnostic.
+
+_REAL_BUNDLES = {
+    "/main.js": ('(()=>{const r=["/api/v1/users","/graphql","/auth/login"];'
+                 '})();', "application/javascript"),
+    "/assets/app.js": ('var r2=["/rest/products/search","/admin/settings"];',
+                       "application/javascript"),
+    "/deep/nested/bundle.js": ('var r3=["/upload"];',
+                               "application/javascript"),
+    "/zzz-real.js": ('var r4=["/api/last/one"];', "application/javascript"),
+}
+
+
+class _RecordingSpaServer:
+    """Loopback SPA serving a fixed set of real bundles; every other path
+    gets the catch-all index.html shell. Records every hit in order."""
+
+    def __init__(self, bundles=None):
+        self.bundles = bundles if bundles is not None else _REAL_BUNDLES
+        self.hits = []
+        spa = self  # closure binding: inside the Handler, self is the handler
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                spa.hits.append(self.path)
+                entry = spa.bundles.get(self.path.split("?")[0])
+                if entry:
+                    body, ctype = entry[0].encode(), entry[1]
+                else:
+                    body = (b"<!doctype html><html><head><title>app</title>"
+                            b"</head><body></body></html>")
+                    ctype = "text/html"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):  # silence
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self._thread = threading.Thread(target=self.server.serve_forever,
+                                        daemon=True)
+
+    def url(self, path):
+        return f"http://127.0.0.1:{self.port}{path}"
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _sixty_junk_urls(base: str) -> list[str]:
+    """60 artifact bundle URLs — every one alphabetically ahead of /main.js
+    (paths start with a/b/c < m) and every one a universal junk class:
+    percent-encoded template expressions or recursive crawler path loops."""
+    junk = []
+    for i in range(20):   # percent-encoded {{ }} braces
+        junk.append(f"{base}/aa-{i:02d}/%7B%7Btpl%7D%7D/bundle.js")
+    for i in range(20):   # percent-encoded backticks + backslash
+        junk.append(f"{base}/bb-{i:02d}/%60tick%60/%5Cesc/chunk.js")
+    for i in range(20):   # recursive relative-path crawler loops
+        junk.append(f"{base}/cc-{i:02d}/loop/loop/loop/main.js")
+    return junk
+
+
+class TestBundleUrlSanitization:
+    """Pure-function layer: junk drop + shallow-first ordering."""
+
+    def test_all_template_expression_junk_classes_dropped(self):
+        base = "http://t.example"
+        for path in (
+            "/a/%7B%7Bx%7D%7D/bundle.js",     # %7B %7D (encoded braces)
+            "/a/%7blower%7d/bundle.js",        # lowercase encoded braces
+            "/a/%60tick/bundle.js",            # %60 (encoded backtick)
+            "/a/%5Cback/bundle.js",            # %5C (encoded backslash)
+            "/a/{{literal}}/bundle.js",        # literal {{ }}
+            "/a/${interp}/bundle.js",          # literal ${...}
+            "/a/%24%7Benc%7D/bundle.js",       # encoded ${ (via decode)
+            "/x/loop/loop/loop/bundle.js",     # segment >= 3 times
+            "/x/a/b/a/b/pair.js",              # adjacent pair twice
+        ):
+            assert je.is_junk_bundle_url(f"{base}{path}"), path
+
+    def test_real_bundle_urls_never_dropped(self):
+        base = "http://t.example"
+        for path in ("/main.js", "/assets/app.js", "/chunk-4f8a.js",
+                     "/deep/nested/bundle.js", "/static/app.js",
+                     "/app.js?tpl=%7B%7Bx%7D%7D"):  # junk in QUERY only
+            assert not je.is_junk_bundle_url(f"{base}{path}"), path
+
+    def test_depth_ascending_then_alphabetical_order(self):
+        base = "http://t.example"
+        urls = ["/deep/nested/very/bundle.js",   # depth 4
+                "/zz/late.js",                    # depth 2, z
+                "/main.js",                       # depth 1
+                "/aa/early.js",                   # depth 2, a
+                "/assets/app.js"]                 # depth 2, a...
+        out = je.prioritize_bundle_urls([f"{base}{u}" for u in urls])
+        assert out == [f"{base}{u}" for u in
+                       ("/main.js", "/aa/early.js", "/assets/app.js",
+                        "/zz/late.js", "/deep/nested/very/bundle.js")]
+
+    def test_junk_dropped_before_sorting(self):
+        base = "http://t.example"
+        urls = _sixty_junk_urls(base) + [f"{base}/main.js"]
+        out = je.prioritize_bundle_urls(urls)
+        assert out == [f"{base}/main.js"]
+
+
+class TestFetchBudgetSemantics:
+    """End-to-end over real curl: junk never fetched, shallow bundles first,
+    --limit counts PARSED bundles, --max-fetches bounds attempts."""
+
+    def test_sixty_junk_urls_never_starve_shallow_real_bundles(
+            self, tmp_path, capsys):
+        # The exact live-VPS shape: 60 crawler artifacts FIRST in the list
+        # (old code fetched exactly these and stopped at 50), real bundles
+        # after them.
+        with _RecordingSpaServer() as srv:
+            urls = _sixty_junk_urls(srv.url("")) + [
+                srv.url(p) for p in ("/deep/nested/bundle.js",
+                                     "/assets/app.js", "/main.js")]
+            list_file = tmp_path / "js_files.txt"
+            list_file.write_text("\n".join(urls))
+            ep_out = tmp_path / "js" / "endpoints.txt"
+            sec_out = tmp_path / "js" / "potential_secrets.txt"
+            rc = je.main(["--list", str(list_file),
+                          "--endpoints-out", str(ep_out),
+                          "--secrets-out", str(sec_out),
+                          "--timeout", "5", "--limit", "50",
+                          "--max-fetches", "150"])
+            assert rc == 0
+            # /main.js parsed -> its routes extracted
+            routes = ep_out.read_text().split()
+            for expected in ("/api/v1/users", "/graphql", "/auth/login"):
+                assert expected in routes, routes
+            # the deeper real bundles parsed too (budget counts parsed)
+            assert "/rest/products/search" in routes
+            assert "/upload" in routes
+            # junk URLs were NEVER fetched — not even as skipped fallbacks
+            junk_paths = {u.split(f":{srv.port}", 1)[1]
+                          for u in _sixty_junk_urls(srv.url(""))}
+            assert junk_paths.isdisjoint(set(srv.hits))
+            assert srv.hits == ["/main.js", "/assets/app.js",
+                                "/deep/nested/bundle.js"]  # depth order
+            out = capsys.readouterr().out
+            assert "3 bundle(s) parsed" in out
+            assert "0 skipped" in out      # junk dropped pre-fetch, not
+            assert "3 fetch attempt(s)" in out  # fetched-then-skipped
+
+    def test_parsed_limit_does_not_count_skipped_fallbacks(self, tmp_path):
+        # --limit 2 parses only the two shallowest bundles; the deep one is
+        # never fetched even though the budget is far from exhausted.
+        with _RecordingSpaServer() as srv:
+            urls = _sixty_junk_urls(srv.url("")) + [
+                srv.url(p) for p in ("/deep/nested/bundle.js",
+                                     "/assets/app.js", "/main.js")]
+            list_file = tmp_path / "js_files.txt"
+            list_file.write_text("\n".join(urls))
+            ep_out = tmp_path / "js" / "endpoints.txt"
+            rc = je.main(["--list", str(list_file),
+                          "--endpoints-out", str(ep_out),
+                          "--secrets-out", str(tmp_path / "sec.txt"),
+                          "--timeout", "5", "--limit", "2",
+                          "--max-fetches", "150"])
+            assert rc == 0
+            routes = ep_out.read_text().split()
+            assert "/api/v1/users" in routes          # from /main.js
+            assert "/rest/products/search" in routes  # from /assets/app.js
+            assert "/upload" not in routes            # deep bundle unparsed
+            # exactly the two shallowest bundles were fetched
+            assert srv.hits == ["/main.js", "/assets/app.js"]
+
+    def test_html_fallbacks_never_consume_the_parse_budget(self, tmp_path):
+        # 100 HTML-fallback answers alphabetically ahead of the real bundle:
+        # --limit 1 must still parse the real bundle (the OLD slice-first-50
+        # behavior parsed ZERO bundles here).
+        with _RecordingSpaServer(bundles={"/zzz-real.js": _REAL_BUNDLES[
+                "/zzz-real.js"]}) as srv:
+            urls = [srv.url(f"/fb-{i:03d}.js") for i in range(100)]
+            urls.append(srv.url("/zzz-real.js"))
+            list_file = tmp_path / "js_files.txt"
+            list_file.write_text("\n".join(urls))
+            ep_out = tmp_path / "js" / "endpoints.txt"
+            rc = je.main(["--list", str(list_file),
+                          "--endpoints-out", str(ep_out),
+                          "--secrets-out", str(tmp_path / "sec.txt"),
+                          "--timeout", "5", "--limit", "1",
+                          "--max-fetches", "150"])
+            assert rc == 0
+            assert "/api/last/one" in ep_out.read_text().split()
+            assert srv.hits[-1] == "/zzz-real.js"   # reached despite 100 skips
+            assert len(srv.hits) == 101             # 100 fallbacks + 1 bundle
+
+    def test_max_fetches_caps_total_attempts(self, tmp_path):
+        # The bounded safety cap: attempts stop at --max-fetches even with a
+        # huge candidate list, so the phase can never run away.
+        with _RecordingSpaServer(bundles={"/zzz-real.js": _REAL_BUNDLES[
+                "/zzz-real.js"]}) as srv:
+            urls = [srv.url(f"/fb-{i:03d}.js") for i in range(100)]
+            urls.append(srv.url("/zzz-real.js"))
+            list_file = tmp_path / "js_files.txt"
+            list_file.write_text("\n".join(urls))
+            ep_out = tmp_path / "js" / "endpoints.txt"
+            rc = je.main(["--list", str(list_file),
+                          "--endpoints-out", str(ep_out),
+                          "--secrets-out", str(tmp_path / "sec.txt"),
+                          "--timeout", "5", "--limit", "5",
+                          "--max-fetches", "50"])
+            assert rc == 0
+            assert len(srv.hits) == 50              # hard-capped
+            assert "/zzz-real.js" not in srv.hits   # never reached
+            assert ep_out.read_text() == ""
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # Bug 1 — recon_fusion ingestion + worker fan-out surfacing
 # ══════════════════════════════════════════════════════════════════════════════
 

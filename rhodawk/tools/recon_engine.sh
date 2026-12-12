@@ -1679,7 +1679,13 @@ if [ -s "$RECON_DIR/urls/js_files.txt" ]; then
     # {param}, filters every candidate through the universal
     # skills_loader.is_worker_noise_url() rules, and runs the same
     # potential-secrets regex over the already-downloaded body.
-    log_step "Extracting endpoints from JS files (top 50, universal extractor)..."
+    # The FULL urls/js_files.txt is handed over (no head -50 truncation):
+    # js_extract.py drops template-junk/loop artifact URLs before fetching,
+    # sorts the survivors by path depth ascending (shallow /main.js-style
+    # bundles first), counts --limit against SUCCESSFULLY PARSED bundles
+    # (HTML fallbacks never eat the budget) and hard-caps total attempts
+    # with --max-fetches.
+    log_step "Extracting endpoints from JS files (universal extractor, shallow bundles first)..."
     mkdir -p "$RECON_DIR/js"
 
     _JS_AUTH_FILE="$RECON_DIR/js/.auth_args.bin"
@@ -1687,14 +1693,13 @@ if [ -s "$RECON_DIR/urls/js_files.txt" ]; then
     if [ "${#RHODAWK_AUTH_ARGS[@]}" -gt 0 ]; then
         printf '%s\0' "${RHODAWK_AUTH_ARGS[@]}" > "$_JS_AUTH_FILE"
     fi
-    head -50 "$RECON_DIR/urls/js_files.txt" > "$RECON_DIR/js/.js_urls.txt"
 
     if "$RHODAWK_PY" "$BASE_DIR/tools/js_extract.py" \
-            --list "$RECON_DIR/js/.js_urls.txt" \
+            --list "$RECON_DIR/urls/js_files.txt" \
             --endpoints-out "$RECON_DIR/js/endpoints.txt" \
             --secrets-out "$RECON_DIR/js/potential_secrets.txt" \
             --auth-file "$_JS_AUTH_FILE" \
-            --timeout 10 --max-bytes 5242880 --limit 50; then
+            --timeout 10 --max-bytes 5242880 --limit 50 --max-fetches 150; then
         log_done "JS endpoints: $(wc -l < "$RECON_DIR/js/endpoints.txt" 2>/dev/null || echo 0)"
         if [ -s "$RECON_DIR/js/potential_secrets.txt" ]; then
             log_warn "Potential secrets found in JS: $(wc -l < "$RECON_DIR/js/potential_secrets.txt")"
