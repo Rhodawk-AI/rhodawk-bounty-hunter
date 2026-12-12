@@ -1,4 +1,4 @@
-"""v2.0.8 final audit sweep — runtime probes for the three live-audit defects
+"""final audit sweep — runtime probes for the three live-audit defects
 (REALITY_CHECK_AUDIT.md §3.1, §3.2, §3.3):
 
 1. §3.1 spawn redaction: ``hunt.run_cmd()`` and ``hunt.run_zero_day_fuzzer()``
@@ -108,7 +108,7 @@ def extract_crtsh_block() -> str:
     return "".join(lines[s:ends[0] + 1])
 
 
-# ── §3.1 / Fix 1: hunt.py spawns are redacted ────────────────────────────
+# ── §3.1: hunt.py spawns are redacted ────────────────────────────────
 
 class TestHuntSpawnRedaction:
     def test_run_cmd_child_env_redacted(self, monkeypatch):
@@ -179,7 +179,7 @@ class TestHuntSpawnRedaction:
         assert env.get("PATH"), "PATH must survive redaction"
 
 
-# ── §3.1 / Fix 1b: pattern-based unlisted-secret stripping ───────────────
+# ── Pattern-based unlisted-secret stripping ──────────────────────────
 
 class TestPatternBasedSecretStripping:
     def test_safe_scanner_env_strips_unlisted_secret_names(self, monkeypatch):
@@ -236,7 +236,7 @@ class TestPatternBasedSecretStripping:
         assert out["PDCP_API_KEY"] == "pdcp"
 
 
-# ── §3.2 / Fix 2: zero shell-interpolated python3 -c sinks ───────────────
+# ── §3.2: zero shell-interpolated python3 -c sinks ───────────────────────
 
 def _double_quoted_python_c_bodies(src: str) -> list:
     """Extract every `python3 -c "..."` double-quoted body (bash semantics:
@@ -385,7 +385,7 @@ class TestNoShellInterpolatedPythonC:
         assert "app.acme.example" in text  # parser still functioned
 
 
-# ── §3.3 / Fix 3: hook mirror-manifest auto-match parity ─────────────────
+# ── §3.3: hook mirror-manifest auto-match parity ─────────────────────────
 
 class TestHookMirrorManifestParity:
     def test_mirror_only_manifest_allows_in_scope(self, tmp_path):

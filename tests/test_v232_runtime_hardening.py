@@ -1,6 +1,6 @@
-"""v2.3.2 runtime-hardening regression suite (live-VPS E2E batch 1).
+"""runtime-hardening regression suite.
 
-Covers the four process-lifecycle defects found during the live VPS run:
+Covers the four process-lifecycle behaviors:
 
 * orphaned host-mode ``mitmdump`` PEP processes (``addon.run_local_proxy``
   used a bare ``subprocess.call`` — SIGTERM to the wrapper left the

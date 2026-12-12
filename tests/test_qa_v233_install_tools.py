@@ -1,13 +1,13 @@
-"""v2.3.3 QA — B-4/B-5 regressions for install_tools.sh's verification loop.
+"""B-4/B-5 regressions for install_tools.sh's verification loop.
 
 B-4 (false green):
-  * A pip-installed PYTHON httpx CLI on PATH used to be "verified" as the
-    Go ProjectDiscovery httpx (its -version output does NOT contain
-    "projectdiscovery") — the installer counted it INSTALLED while live-host
-    probing was silently broken. The verification loop now reuses
-    recon_engine.sh's ProjectDiscovery identity check.
-  * A TOTAL failure (0 of the default core tools present) used to print the
-    green "Installed: 0 / 12" banner and exit 0.
+  * A pip-installed PYTHON httpx CLI on PATH must never be "verified" as
+    the Go ProjectDiscovery httpx (its -version output does NOT contain
+    "projectdiscovery") — the verification loop must reuse
+    recon_engine.sh's ProjectDiscovery identity check, or live-host
+    probing breaks silently.
+  * A TOTAL failure (0 of the default core tools present) must never print
+    the green "Installed: 0 / 12" banner and exit 0.
 
 B-5 (false red): pipx/uv tool installs land in ~/.local/bin, which is not on
 PATH in non-interactive/piped shells — --with-credential-attack tools (e.g.
@@ -28,8 +28,8 @@ SRC = INSTALL_TOOLS.read_text(encoding="utf-8")
 
 
 def _extract_pd_httpx_fns() -> str:
-    """Extract the identity helper + _pd_httpx_ok (PR47 fix 6a: the
-    explicit-pin branch delegates to _pd_httpx_bin_is_pd)."""
+    """Extract the identity helper + _pd_httpx_ok (the explicit-pin branch
+    delegates to _pd_httpx_bin_is_pd)."""
     m_h = re.search(r"^_pd_httpx_bin_is_pd\(\) \{\n(.*?)^\}$", SRC, re.S | re.M)
     m_ok = re.search(r"^_pd_httpx_ok\(\) \{\n(.*?)^\}$", SRC, re.S | re.M)
     assert m_ok, "_pd_httpx_ok function not found in install_tools.sh"
@@ -50,7 +50,7 @@ def _make_stub(bin_dir: Path, name: str, version_line: str,
 
 
 class TestB4HttpxIdentityCheck:
-    # Test isolation (v2.3.3 QA follow-up): the candidate walk in
+    # Test isolation: the candidate walk in
     # _pd_httpx_ok also probes $HOME/go/bin/httpx and `command -v httpx`.
     # On a real dev VPS (/root/go/bin/httpx present) the un-isolated
     # subprocess fell through the rejected Python stub to the HOST's real
@@ -97,7 +97,7 @@ class TestB4HttpxIdentityCheck:
         assert proc.stdout.strip() == str(stub)
 
     def test_explicit_pin_is_authoritative_no_fallthrough(self, tmp_path):
-        """PR47 (fix 6a): when RHODAWK_HTTPX_BIN is explicitly pinned, ONLY
+        """when RHODAWK_HTTPX_BIN is explicitly pinned, ONLY
         that path is validated. A rejected pin must NOT silently fall
         through to a REAL PD httpx under $HOME/go/bin (or /usr/local/bin —
         the hardcoded candidates) — the old loop 'found' the host binary
@@ -122,7 +122,7 @@ class TestB4HttpxIdentityCheck:
             "to the host's real PD httpx")
 
     def test_identity_helper_direct(self, tmp_path):
-        """PR47 (fix 6a): _pd_httpx_bin_is_pd accepts the PD Go binary's
+        """7: _pd_httpx_bin_is_pd accepts the PD Go binary's
         -version output and rejects the python CLI, missing and
         non-executable candidates."""
         pd_stub = _make_stub(tmp_path, "pd_httpx",
@@ -149,7 +149,7 @@ class TestB4HttpxIdentityCheck:
     def test_verification_loop_uses_identity_check(self):
         """The verification loop must special-case httpx with the identity
         check (mirroring recon_engine.sh), not a bare `command -v httpx`.
-        PR47 (fix 6a): the explicit-pin branch must fail closed (return 1)
+        the explicit-pin branch must fail closed (return 1)
         instead of continuing to the hardcoded fallback candidates."""
         assert "_pd_httpx_ok" in SRC
         assert SRC.count("_pd_httpx_ok") >= 2  # definition + verification loop

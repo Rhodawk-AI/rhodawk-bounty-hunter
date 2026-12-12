@@ -28,14 +28,14 @@ def _isolated_rhodawk_config(tmp_path, monkeypatch):
     RHODAWK_HOME / RECON_OUT_DIR / XDG_DATA_HOME (release audit R-01): all
     writable runtime output (recon, findings, targets, reports, hunt-memory)
     must land in tmp_path, never in the source tree — artifacts written into
-    the package directory used to leak into built wheels. Any test needing a
-    different home still overrides these itself (fixture ordering: this
-    autouse fixture runs first).
+    the package directory would otherwise leak into built wheels. Any test
+    needing a different home still overrides these itself (fixture ordering:
+    this autouse fixture runs first).
 
     The retired /root/.secrets/h1_api fallback no longer exists in
-    credentials.py (QA Stage-1 isolation fix), so no host-secrets isolation
-    env var is needed anymore: with RHODAWK_HOME pinned to tmp_path the
-    loaders read only the isolated vault."""
+    credentials.py, so no host-secrets isolation env var is needed: with
+    RHODAWK_HOME pinned to tmp_path the loaders read only the isolated
+    vault."""
     monkeypatch.setenv("RHODAWK_CONFIG_FILE",
                        str(tmp_path / "no-config.json"))
     # Note: the pinned directories are NOT pre-created — every writer in the

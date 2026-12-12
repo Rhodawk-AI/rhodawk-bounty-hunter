@@ -200,16 +200,16 @@ def score_program(prog):
 
 
 def _warn_widening(asset: str, reason: str) -> None:
-    """Loud, stderr-only warning — never widen silently (R-20)."""
+    """Loud, stderr-only warning — never widen silently."""
     print(f"WARNING: target selector asset '{asset}' {reason}", file=sys.stderr)
 
 
 def extract_scope_domains(prog):
-    """Extract host-level scope domains for scanning — NON-WIDENING (R-20).
+    """Extract host-level scope domains for scanning — NON-WIDENING.
 
-    A path-scoped asset (``target.com/api/``) authorizes ONLY that path; the
-    old behavior stripped the path and authorized the whole host, silently
-    widening program scope. That widening is now refused: the asset is skipped
+    A path-scoped asset (``target.com/api/``) authorizes ONLY that path:
+    stripping the path would authorize the whole host and silently
+    widen program scope. That widening is refused: the asset is skipped
     with a loud warning instead of being folded into a bare-host rule.
 
     Wildcard assets (``*.target.com``) keep their wildcard form verbatim — the

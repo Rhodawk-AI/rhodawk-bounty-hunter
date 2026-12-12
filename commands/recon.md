@@ -25,7 +25,7 @@ Without a valid manifest (or explicit scope patterns) the engine exits 3 **befor
 # Domain (full subdomain enum + crawl + fuzz), scoped by the verified manifest:
 rhodawk recon target.com --scope-manifest "${RHODAWK_HOME:-$HOME/.rhodawk}/recon/<handle>/scope/compiled_scope.json"
 
-# Auto-resolve (v2.0.7): no flag needed — the engine auto-matches the unique
+# Auto-resolve: no flag needed — the engine auto-matches the unique
 # compiled manifest covering the target, even when it is keyed by program
 # handle (scope-compile acme  ->  rhodawk recon target.com):
 rhodawk recon target.com

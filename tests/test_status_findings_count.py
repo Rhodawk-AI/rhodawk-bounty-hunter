@@ -1,4 +1,4 @@
-"""BUG-4 (v2.3.4 QA batch 1) regression tests — `rhodawk status` findings
+"""regression tests — `rhodawk status` findings
 counting and byte-odd artifact tolerance.
 
 QA symptoms with two target directories under $RHODAWK_HOME/findings/:
@@ -11,7 +11,7 @@ QA symptoms with two target directories under $RHODAWK_HOME/findings/:
 - `live.open()` (recon branch) and `summary.read_text()` omitted
   `encoding="utf-8", errors="replace"`, so a stray non-UTF8 byte in a
   scanner artifact crashed the whole command with UnicodeDecodeError
-  (subdomains/all.txt already had the guard — v2.3.2 fix 17).
+  (subdomains/all.txt already had the guardfix 17).
 
 Fixed contract: every target dir is listed; the count resolves
 summary.txt → findings.json → findings.jsonl → 0; all reads are
@@ -57,7 +57,7 @@ def _run_status(capsys):
 class TestFindingsListingMatchesCount:
     def test_two_targets_without_summary_txt_both_listed(self, monkeypatch,
                                                          capsys, tmp_path):
-        """THE BUG-4 symptom: 2 target dirs, no summary.txt anywhere —
+        """2 target dirs, no summary.txt anywhere —
         both must be listed (count 2 == 2 bullets), each with a clean
         integer count, and no '? findings'."""
         findings = _patch_status_dirs(monkeypatch, tmp_path)
@@ -157,7 +157,7 @@ class TestByteOddArtifactTolerance:
     def test_non_utf8_recon_live_urls_does_not_crash(self, monkeypatch,
                                                      capsys, tmp_path):
         """Sibling read: recon branch's live/urls.txt had no encoding guard
-        while subdomains/all.txt (v2.3.2 fix 17) already had one."""
+        while subdomains/all.txt already had one."""
         _patch_status_dirs(monkeypatch, tmp_path)
         recon = engine.RECON / "recon-target.com"
         (recon / "live").mkdir(parents=True)

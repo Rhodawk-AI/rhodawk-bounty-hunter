@@ -246,7 +246,7 @@ def check_ssrf_webhook():
 def main():
     parser = argparse.ArgumentParser(description="HackerOne Auth/OAuth Tester")
     parser.add_argument("--email", help="Your test account email (for password reset tests)")
-    # Audit R-08: env fallback so tokens stay off the command line (`ps`).
+    # Env fallback so tokens stay off the command line (`ps`).
     parser.add_argument("--token-a", default=os.environ.get("RHODAWK_H1_TOKEN_A"),
                         help="Account A Bearer token (or set RHODAWK_H1_TOKEN_A)")
     parser.add_argument("--check-cors", action="store_true", help="Check CORS on H1 endpoints")

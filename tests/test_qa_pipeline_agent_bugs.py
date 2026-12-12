@@ -1,13 +1,13 @@
-"""Regression tests for the 7 live-VPS pipeline & agent bugs.
+"""Regression tests for 7 pipeline & agent behaviors.
 
-Bugs pinned here (all diagnosed against main after PR #59):
+Behaviors pinned here:
 
- 1. Float ``-rate-limit`` passed to httpx by ``rhodawk-agent`` — the integer
-    ceiling export/coercion shipped in PR #55 is pinned by
+ 1. Float ``-rate-limit`` must never reach httpx from ``rhodawk-agent`` —
+    the integer ceiling export/coercion is pinned by
     tests/test_live_hunt_rate_limit_and_sessions.py; THIS file covers the
     second half: a scanner subprocess that fails mid-run must never clobber
-    the previous run's recon outputs (recon_truth.json used to be rewritten
-    with empty results).
+    the previous run's recon outputs (empty results must never overwrite
+    recon_truth.json).
  2. Headless ``katana`` SPA crawl returning 0 URLs / 0 JS files: the managed
     Chromium was only exported as CHROME_BIN/CHROME_PATH while katana selects
     the browser via ``-scp`` (-system-chrome-path); root/container runs need
@@ -17,9 +17,9 @@ Bugs pinned here (all diagnosed against main after PR #59):
     loopback identity (127.0.0.1/32) must be honored, while IMDS/metadata
     and non-loopback private ranges stay blocked and chaos-test / pi-test
     containment is unchanged.
- 4. ReAct minimum-step floor spin-loop: blocked finish + identical
-    ``update_working_memory`` repeats used to burn LLM turns until
-    max_steps; both paths now terminate gracefully.
+ 4. ReAct minimum-step floor: blocked finish + identical
+    ``update_working_memory`` repeats must not burn LLM turns until
+    max_steps; both paths terminate gracefully.
  5. ``recon_truth.json`` fusion dropping origin and port counts on
     local/port-pinned runs (dig absent / DNS-failed lab names).
  6. Phase 2 consolidation omitting Phase 1 Nuclei findings (and the
@@ -563,8 +563,8 @@ class TestPhase2Consolidation:
             "nuclei/findings.jsonl")
 
     def test_zero_hit_files_still_produce_clean_json(self, tmp_path):
-        """THE "0\\n0" grep bug: an existing-but-empty counted file used to
-        crash the summary.json builder (int('0\\n0'))."""
+        """An existing-but-empty counted file must never crash the
+        summary.json builder ("0\\n0" must never reach int())."""
         recon = tmp_path / "rh-home" / "recon" / "unscoped.test"
         (recon / "live").mkdir(parents=True)
         (recon / "live" / "urls.txt").write_text(

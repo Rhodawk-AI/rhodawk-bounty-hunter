@@ -1,6 +1,6 @@
-"""v2.3.2 scope-compiler + native-recon hygiene regression suite (batch 3).
+"""scope-compiler + native-recon hygiene regression suite (batch 3).
 
-Covers the five batch-3 defects from the live VPS run:
+Covers the five scope-compiler / native-recon hygiene behaviors:
 
 * Bugcrowd/Intigriti/YesWeHack scope-compile was 100% broken: the non-H1
   branch passed the H1 handle-matcher (`fetch_bounty_targets_program`) as
@@ -46,7 +46,7 @@ DOCKER_AVAILABLE = shutil.which("docker") is not None
 
 
 # ─────────────────────────────────────────────────────────────────────
-# Fix 9 — non-H1 scope-compile fetch_fn swap
+# non-H1 scope-compile fetch_fn swap
 # ─────────────────────────────────────────────────────────────────────
 
 _PLATFORM_FIXTURES = {
@@ -107,7 +107,7 @@ def test_missing_non_h1_handle_error_names_the_handle(monkeypatch):
 
 
 # ─────────────────────────────────────────────────────────────────────
-# Fix 10 — pattern-mode manifests + sandbox --scope-domain
+# pattern-mode manifests + sandbox --scope-domain
 # ─────────────────────────────────────────────────────────────────────
 
 def test_compile_from_patterns_seals_valid_manifest(tmp_path):
@@ -205,7 +205,7 @@ def test_sandbox_manifest_helper_seals_and_blocks(tmp_path):
 
 
 # ─────────────────────────────────────────────────────────────────────
-# Fix 11 — constrained-pattern warning dedup (semantics untouched)
+# constrained-pattern warning dedup (semantics untouched)
 # ─────────────────────────────────────────────────────────────────────
 
 def test_constrained_pattern_warning_printed_once(capsys):
@@ -230,7 +230,7 @@ def test_constrained_pattern_fail_closed_semantics_unchanged():
 
 
 # ─────────────────────────────────────────────────────────────────────
-# Fix 12 — Phase 1.5 IP guard, harvest exclusions, DEGRADED gate
+# Phase 1.5 IP guard, harvest exclusions, DEGRADED gate
 # ─────────────────────────────────────────────────────────────────────
 
 def test_run_phase_15_skips_ip_targets(monkeypatch, tmp_path):
@@ -331,7 +331,7 @@ def test_ip_target_with_domain_only_scope_is_blocked_with_actionable_reason(
 
 
 # ─────────────────────────────────────────────────────────────────────
-# Fix 13 — port-scope bleed guard (sourced shell helper)
+# port-scope bleed guard (sourced shell helper)
 # ─────────────────────────────────────────────────────────────────────
 
 def _run_pin(tmp_path, kind, content):

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """openapi_ingest.py — native OpenAPI/Swagger surface ingestion (Phase 4).
 
-Live QA on AgentScope (127.0.0.1:3028) showed the recurring blind spot of the
-katana-only URL collection: a modern API server whose root ``/`` is a 404
-JSON stub publishes its real surface at ``/openapi.json`` — katana rendered
-``urls=1`` while 97 real endpoints existed. This module probes the well-known
+Modern API servers whose root ``/`` is a 404
+JSON stub publish their real surface at ``/openapi.json`` — katana-only URL
+collection renders ``urls=1`` while 97 real endpoints exist. This module
+probes the well-known
 spec paths on each live host, parses the first valid OpenAPI 3.x / Swagger
 2.x document it finds, and writes every declared operation as structured
 output the rest of the pipeline already consumes:
@@ -40,7 +40,7 @@ CLI:
 
 Environment:
   RHODAWK_RATE_LIMIT   requests/second ceiling (integer, min 1 — same
-                       coercion contract as recon_engine.sh PR #55)
+                       coercion contract as recon_engine.sh)
   RHODAWK_AUTH_HEADERS newline-separated 'Name: value' auth headers (same
                        contract as tools/_auth_helper.sh / js_crawl.py)
 """
@@ -517,8 +517,8 @@ def _env_auth_headers() -> List[str]:
 
 
 def coerce_rate_limit(raw) -> int:
-    """Integer ceiling, min 1 — the PR #55 coercion contract (a float
-    ceiling like 2.5 becomes 3; garbage falls back to the default)."""
+    """Integer ceiling, min 1 — the shared RATE_LIMIT coercion contract (a
+    float ceiling like 2.5 becomes 3; garbage falls back to the default)."""
     try:
         value = float(raw)
     except (TypeError, ValueError):

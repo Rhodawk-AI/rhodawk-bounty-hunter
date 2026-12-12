@@ -1,6 +1,6 @@
-"""QA Batches 1-5 (Issue 3 + Issue 4) — wildcard apex scope UX & doc drift.
+"""Wildcard apex scope UX & doc drift.
 
-Issue 3: `--scope-domain '*.example.com'` deliberately does NOT authorize the
+`--scope-domain '*.example.com'` deliberately does NOT authorize the
 apex (fail-closed, tested by test_scope_checker.py::test_wildcard_does_not_
 match_apex_alone) — but README examples showed exactly that combination, and
 the rc=3 SCOPE BLOCK named the patterns without explaining the mismatch.
@@ -10,7 +10,7 @@ examples now include the apex and (b) every engine SCOPE BLOCK message gains
 an actionable hint when the apex is blocked while its own *.apex wildcard IS
 authorized.
 
-Issue 4: --h1scope-csv / --huntdeck-db / --bbscope-cache are
+h1scope-csv / --huntdeck-db / --bbscope-cache are
 reconciliation-only and require a primary scope (positional <handle> or
 --domain); the exit-2 error names that requirement explicitly now.
 """
@@ -113,14 +113,14 @@ class TestEngineBlockMessages:
             summary["manifest"], "example.com") == ""
 
 
-# ── scope-compile reconciliation-only flags (Issue 4) ────────────────────────
+# ── scope-compile reconciliation-only flags ────────────────────────
 
 class TestReconciliationFlagsRequirePrimaryScope:
     @pytest.mark.parametrize("flag", ["--h1scope-csv", "--huntdeck-db",
                                       "--bbscope-cache"])
     def test_bare_reconciliation_flag_exits_2_with_actionable_error(
             self, monkeypatch, capsys, tmp_path, flag):
-        """QA Batch 4: `scope-compile --h1scope-csv f.csv --handle h` (no
+        """`scope-compile --h1scope-csv f.csv --handle h` (no
         positional handle, no --domain) exits 2 — the error must say the
         flag reconciles an EXISTING scope and name the primary-scope options."""
         monkeypatch.setattr(sys, "argv", [
@@ -145,7 +145,7 @@ class TestReconciliationFlagsRequirePrimaryScope:
         assert "pattern mode" in out
 
 
-# ── README no longer drifts from the CLI (Issue 3 + Issue 4) ─────────────────
+# ── README must not drift from the CLI ──────────────────────────────────────
 
 README = (REPO / "README.md").read_text(encoding="utf-8")
 

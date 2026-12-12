@@ -37,15 +37,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _data_home() -> str:
-    """Runtime data home: $RHODAWK_HOME else ~/.rhodawk (audit R-01)."""
+    """Runtime data home: $RHODAWK_HOME else ~/.rhodawk."""
     env = os.environ.get("RHODAWK_HOME")
     return env if env else os.path.join(os.path.expanduser("~"), ".rhodawk")
 
 
-# Lead ledgers are RUNTIME DATA (audit R-01): they live under the data home,
-# never inside the package directory — the old rhodawk/memory/leads location
-# made every hunt drop files into the installed source tree, where they
-# leaked into built wheels.
+# Lead ledgers are RUNTIME DATA: they live under the data home,
+# never inside the package directory — hunts must not drop files into the
+# installed source tree, where they would leak into built wheels.
 LEADS_DIR = os.path.join(_data_home(), "memory", "leads")
 
 # ---------------------------------------------------------------------------

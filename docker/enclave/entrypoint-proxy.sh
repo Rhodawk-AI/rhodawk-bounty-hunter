@@ -1,7 +1,7 @@
 #!/bin/sh
 # entrypoint-proxy.sh — PEP container entrypoint (non-root `pep`).
 #
-# 1. Boots the unified 3-plane supervisor (v2.2.0), which itself starts:
+# 1. Boots the unified 3-plane supervisor, which itself starts:
 #      Plane 1: mitmdump + the scope-enforcement addon (:8080 — CA is
 #               generated into $RHODAWK_PROXY_CA_DIR, private key 0600)
 #      Plane 2: Scoped DNS forwarder (:${RHODAWK_PROXY_DNS_PORT:-53}, UDP+TCP)
@@ -53,11 +53,11 @@ fi
 # Wait (bounded) for the addon's BOOT audit entry, i.e. for mitmdump to be
 # up; then keep exporting the public cert as it (re)appears.
 #
-# v2.3.4 QA (Batch 1-8, Issue 1 — curl rc=77 / CURLE_SSL_CACERT_BADFILE):
-# the OLD loop had an unconditional `break` after the first sight of the
-# source file, so a failed cp (or a HALF-WRITTEN cert still being serialized
-# by mitmdump) silently ended the export and the runner mounted a missing /
-# stale ca-pub dir forever. The loop now only terminates after BOTH copies
+# The export loop must NOT break after the FIRST sight of the cert file
+# (curl rc=77 / CURLE_SSL_CACERT_BADFILE included): a failed cp (or a
+# HALF-WRITTEN cert still being serialized
+# by mitmdump) would silently end the export and the runner would mount a missing /
+# stale ca-pub dir forever. The loop only terminates after BOTH copies
 # verify as PEM (`grep "BEGIN CERTIFICATE"` on the source AND on the copied
 # .tmp) — anything else retries on the next 1s tick. chmod 0644 + atomic
 # `mv` are unchanged, and the PRIVATE key (mitmproxy-ca.pem) is still NEVER

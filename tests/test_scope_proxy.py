@@ -1,4 +1,4 @@
-"""Scope Enforcement Proxy (v2.1.0) — air-gapped enclave test suite.
+"""Scope Enforcement Proxy — air-gapped enclave test suite.
 
 Covers, all deterministic and offline (0 real network calls, 0 real DNS):
   - manifest integrity fail-closed boot (missing / 1-byte tampered);
@@ -670,7 +670,7 @@ class TestChaosHarnessHermetic:
         assert len(vectors) == 120
         from collections import Counter  # noqa: PLC0415
         counts = Counter(v["cat"] for v in vectors)
-        # v2.2.0: 6 x 20 — Category 6 is the multi-plane DNS/SOCKS5/
+        # 6 x 20 — Category 6 is the multi-plane DNS/SOCKS5/
         # passive-intel containment set.
         assert counts == {1: 20, 2: 20, 3: 20, 4: 20, 5: 20, 6: 20}
         assert all(v["expected"] == "BLOCK" for v in vectors)
@@ -997,7 +997,7 @@ class TestEnclaveHelpers:
         assert stat.S_IMODE(base.stat().st_mode) == 0o700
 
 
-# ── 10c. scope-compile primary+mirror dedup (v2.1.2) ─────────────────────────
+# ── 10c. scope-compile primary+mirror dedup ─────────────────────────
 
 class TestScopeMirrorDedup:
     """`rhodawk scope-compile <handle>` writes BOTH the primary
@@ -1115,7 +1115,7 @@ class TestEnclaveUidMapping:
 
     def test_prepare_ownership_nonroot_unwritable_ca_pub_fails_closed(
             self, tmp_path):
-        """v2.3.4 QA (Issue 1): ca-pub is a bind-mount SOURCE — a stale
+        """QA: ca-pub is a bind-mount SOURCE — a stale
         root-owned / unwritable ca-pub/ silently broke the PEP's public-CA
         export (entrypoint cp failed → curl rc=77 in the runner), so the
         non-root writability check must cover it too, with the same
@@ -1313,7 +1313,7 @@ class TestZeroHardcoding:
 class TestWheelIncludesProxy:
     def test_pyproject_declares_proxy_extra(self):
         text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        # v2.3.4 QA (Issue 2): the proxy extra carries python_version markers
+        # QA: the proxy extra carries python_version markers
         # so `[mcp,proxy]` resolves deterministically on every interpreter.
         assert ("proxy = [\"mitmproxy>=10.0.0,<12; python_version<'3.12'\", "
                 "\"mitmproxy>=10.0.0; python_version>='3.12'\", "
@@ -1324,7 +1324,7 @@ class TestWheelIncludesProxy:
         assert 'include = ["rhodawk*"]' in text
 
 
-# ── 14. Live-Docker runtime hotfix regression gates (v2.1.0) ────────────────
+# ── 14. Live-Docker runtime hotfix regression gates ────────────────
 
 ENTRYPOINT_PROXY = REPO_ROOT / "docker" / "enclave" / "entrypoint-proxy.sh"
 ENTRYPOINT_RUNNER = REPO_ROOT / "docker" / "enclave" / "entrypoint-runner.sh"
@@ -1332,7 +1332,7 @@ RECEIPT_SCRIPT = REPO_ROOT / "scripts" / "verify_zero_leakage.sh"
 
 
 class TestDynamicAddonResolution:
-    """Fix 1 — the addon script path is resolved from the INSTALLED package
+    """the addon script path is resolved from the INSTALLED package
     at runtime; no script hardcodes the site-packages layout."""
 
     @pytest.mark.parametrize("script", [ENTRYPOINT_PROXY, ENTRYPOINT_RUNNER,
@@ -1354,7 +1354,7 @@ class TestDynamicAddonResolution:
         assert ("could not resolve rhodawk.proxy.addon script path"
                 in text)
         assert "exit 3" in text
-        # ...and the 3-Plane supervisor (v2.2.0) is what execs — mitmdump
+        # ...and the 3-Plane supervisor is what execs — mitmdump
         # receives the resolved addon path from rhodawk.proxy.supervisor,
         # never a literal.
         assert "exec python3 -m rhodawk.proxy.supervisor" in text, \
@@ -1367,7 +1367,7 @@ class TestDynamicAddonResolution:
 
     def test_receipt_script_runs_chaos_suite_via_installed_module(self):
         text = RECEIPT_SCRIPT.read_text(encoding="utf-8")
-        # v2.3.2: the invocation is UNBUFFERED (python3 -u + PYTHONUNBUFFERED=1)
+        # the invocation is UNBUFFERED (python3 -u + PYTHONUNBUFFERED=1)
         # so the harness's live progress ticker streams during the sweep —
         # still via the installed module, never a hardcoded /app path.
         assert ("python3 -u -m rhodawk.proxy.chaos_egress_test --mode enclave"
@@ -1396,14 +1396,13 @@ class TestDynamicAddonResolution:
 
 
 class TestPublicCaExportSelfHealing:
-    """v2.3.4 QA (Batch 1-8, Issue 1 — curl rc=77): the entrypoint's
-    public-CA export loop must SELF-HEAL. The old loop had an unconditional
-    `break` after the first sight of the source file, so a failed `cp` (or a
-    half-written cert still being serialized by mitmdump) silently ended the
-    export and the runner mounted a missing/stale ca-pub dir forever. The
-    fixed loop retries until BOTH copies verify as PEM (source + copied
-    .tmp), then chmod 0644 + atomic mv — and never exports non-PEM content
-    or the private key."""
+    """The entrypoint's public-CA export loop must SELF-HEAL: it must
+    never keep an unconditional `break` after the first sight of the source
+    file, so a failed `cp` (or a half-written cert still being serialized
+    by mitmdump) cannot silently end the export and leave the runner with
+    a missing/stale ca-pub dir forever. The loop retries until BOTH copies
+    verify as PEM (source + copied .tmp), then chmod 0644 + atomic mv —
+    and never exports non-PEM content or the private key."""
 
     CP_STUB = """\
 #!/bin/sh
@@ -1568,7 +1567,7 @@ exit 0
 
 
 class TestReceiptScriptEnvParity:
-    """Fix 2 — EVERY variable read via os.environ in an inline python3 heredoc
+    """EVERY variable read via os.environ in an inline python3 heredoc
     of verify_zero_leakage.sh is exported (or passed inline) BEFORE
     the block runs (live Docker KeyErrors under set -euo otherwise)."""
 
@@ -1620,7 +1619,7 @@ class TestReceiptScriptEnvParity:
 
 
 class TestUpFailureDiagnostics:
-    """Fix 3 — a failed `docker compose up` raises EnclaveError carrying the
+    """a failed `docker compose up` raises EnclaveError carrying the
     compose output AND a best-effort `docker compose logs --tail 40
     scope-proxy` tail; log-fetch failures never mask the original error."""
 
@@ -1716,7 +1715,7 @@ class TestUpFailureDiagnostics:
         assert EnclaveOrchestrator._stream_tail("  \n  ") == ""
 
 
-# ── 15. Live-Docker round-2 fixes (v2.1.0): runner lifetime, audit boot,
+# ── 15. Live-Docker round-2 fixes: runner lifetime, audit boot,
 #        subnet default, enclave-mode control semantics ─────────────────────
 
 COMPOSE_FILE = REPO_ROOT / "docker" / "enclave" / "docker-compose.yml"
@@ -1741,11 +1740,11 @@ def _compose_service_block(text: str, name: str) -> str:
 
 
 class TestExecInRunnerCaGuard:
-    """v2.3.4 QA (Batch 1-8, Issue 1 — curl rc=77): exec_in_runner must run
-    a fail-closed runner-side CA guard BEFORE the user command — same
-    `docker compose exec -T <service>` plumbing, stdin=DEVNULL — and raise
-    EnclaveError WITHOUT ever running the user command when the public CA
-    cert is missing/empty/non-PEM inside the runner."""
+    """exec_in_runner must run a fail-closed runner-side CA guard BEFORE
+    the user command — same `docker compose exec -T <service>` plumbing,
+    stdin=DEVNULL — and raise EnclaveError WITHOUT ever running the user
+    command when the public CA cert is missing/empty/non-PEM inside the
+    runner."""
 
     def _seed_state(self, tmp_path: Path, handle: str = "acme"):
         from proxy.enclave import EnclaveOrchestrator
@@ -1869,7 +1868,7 @@ class TestExecInRunnerCaGuard:
 
 
 class TestRunnerAliveAndExecEnv:
-    """Fix 1 — rhodawk-runner must stay Up (`sleep infinity` + `init: true`)
+    """rhodawk-runner must stay Up (`sleep infinity` + `init: true`)
     instead of exiting 0 right after its banner, and `docker compose exec`
     (which does NOT run ENTRYPOINT) must inherit the full proxy/CA transport
     environment declared directly in services.rhodawk-runner.environment."""
@@ -1928,7 +1927,7 @@ class TestRunnerAliveAndExecEnv:
 
 
 class TestFailClosedHealthcheckAndAuditEnv:
-    """Fix 2 — the scope-proxy healthcheck reports Healthy ONLY when the
+    """the scope-proxy healthcheck reports Healthy ONLY when the
     proxy port is listening AND the public CA cert AND the audit ledger are
     non-empty (proving ScopeEnforcementAddon wrote its BOOT entry), and
     $RHODAWK_PROXY_AUDIT_LOG is the exact env var ProxyConfig.from_env()
@@ -1954,13 +1953,13 @@ class TestFailClosedHealthcheckAndAuditEnv:
         assert expr.count("getsize") == 2, \
             "BOTH the cert and the ledger must be non-empty (getsize > 0)"
         assert "os.path.isfile" in expr
-        # v2.3.4 QA (Issue 1, rc=77): non-empty alone is NOT enough — the
-        # pub cert must contain real PEM content.
+        # Non-empty alone is NOT enough — the pub cert must contain
+        # real PEM content.
         assert "b'-----BEGIN CERTIFICATE-----'" in expr, \
             "the healthcheck must require PEM content in the pub cert"
 
     def test_healthcheck_rejects_non_empty_non_pem_pub_cert(self, tmp_path):
-        """v2.3.4 QA (Issue 1): a stale/garbage NON-PEM pub cert must keep
+        """QA: a stale/garbage NON-PEM pub cert must keep
         the PEP unhealthy (curl in the runner would die with rc=77 /
         CURLE_SSL_CACERT_BADFILE); flipping the SAME file to real PEM content
         (same size>0, same sockets, same ledger) turns it healthy."""
@@ -2014,7 +2013,7 @@ class TestFailClosedHealthcheckAndAuditEnv:
         (pub / "mitmproxy-ca-cert.pem").write_bytes(
             b"-----BEGIN CERTIFICATE-----\nfixture\n")
         audit = tmp_path / "audit_chain.jsonl"
-        # v2.2.0: the healthcheck gates on ALL THREE planes — open one
+        # the healthcheck gates on ALL THREE planes — open one
         # listener per plane (HTTP/DNS/SOCKS5), none of them on the
         # hard-coded defaults.
         sockets = []
@@ -2090,7 +2089,7 @@ class TestFailClosedHealthcheckAndAuditEnv:
             r'^\s+RHODAWK_PROXY_AUDIT_LOG: '
             r'"/var/log/rhodawk-proxy/audit_chain\.jsonl"$',
             text, re.M), "compose must pass RHODAWK_PROXY_AUDIT_LOG"
-        # v2.2.0: required host-mounted vars use explicit ${VAR:?...}
+        # required host-mounted vars use explicit ${VAR:?...}
         # interpolation — a bare `docker compose config` prints a clear
         # requirement message instead of "empty section between colons"
         # while staying strictly fail-closed.
@@ -2101,16 +2100,16 @@ class TestFailClosedHealthcheckAndAuditEnv:
         assert ":/var/log/rhodawk-proxy:rw" in text
 
     def test_compose_required_mount_vars_are_explicit(self):
-        """v2.2.0: every REQUIRED host-mounted volume var must use the
+        """every REQUIRED host-mounted volume var must use the
         explicit ${VAR:?message} interpolation so a bare
         `docker compose config` prints a clear requirement message (never
         the opaque "empty section between colons") while staying strictly
         fail-closed — the orchestrator (enclave.py) always exports all of
         them, so managed runs are unaffected.
 
-        STDLIB-ONLY (v2.2.0 CI fix): CI installs requirements-dev.txt +
+        STDLIB-ONLY: CI installs requirements-dev.txt +
         `pip install -e .` — neither ships PyYAML — so this test must not
-        import yaml (the previous yaml.safe_load() check broke the pytest
+        import yaml (a yaml.safe_load() check would break the pytest
         matrix with ModuleNotFoundError on py3.10/3.11/3.12). The
         dependency-free structural check below asserts the same property:
         the file keeps its top-level services block with all three
@@ -2153,7 +2152,7 @@ class TestFailClosedHealthcheckAndAuditEnv:
             f"unexpected ${{:?...}} usage outside volume mounts: {required_lines}"
 
     def test_entrypoint_proxy_does_not_silence_mitmdump(self):
-        # v2.2.0: the entrypoint execs the 3-plane supervisor; the
+        # the entrypoint execs the 3-plane supervisor; the
         # supervisor spawns mitmdump. Neither hop may silence stderr
         # (addon fatals / manifest fatals must stay visible).
         text = ENTRYPOINT_PROXY.read_text(encoding="utf-8")
@@ -2171,7 +2170,7 @@ class TestFailClosedHealthcheckAndAuditEnv:
 
 
 class TestSubnetDefaultAndDerivation:
-    """Fix 3 — the default pentest_net subnet is 10.208.0.0/24 (PEP
+    """the default pentest_net subnet is 10.208.0.0/24 (PEP
     10.208.0.2), outside Docker's 172.17-172.31 auto-IPAM pool, across
     compose / enclave / receipt script; a custom --subnet derives the proxy
     IP automatically (2nd usable host address)."""
@@ -2285,7 +2284,7 @@ class TestSubnetDefaultAndDerivation:
 
 
 class TestAddonBootAuditChain:
-    """Fix 2 — ScopeEnforcementAddon writes the flushed, fsync'd BOOT entry
+    """ScopeEnforcementAddon writes the flushed, fsync'd BOOT entry
     during __init__ (before mitmdump accepts traffic), registers itself for
     `mitmdump -s` via the module-level `addons` list, prints the flushed
     `[pep] ready ...` startup line, and fails closed (SystemExit 3) whenever
@@ -2394,7 +2393,7 @@ class TestAddonBootAuditChain:
             addon.load(None)
 
     def test_enclave_mode_controls_document_dns_reality(self):
-        """Fix 4 — the enclave-mode positive controls verify the allow-path
+        """the enclave-mode positive controls verify the allow-path
         / non-exclusion behavior against RFC 2606 NXDOMAIN reality (no
         packets to real third-party domains, no 200-expectation that can
         never hold for .example in a live enclave)."""
@@ -2453,7 +2452,7 @@ class TestAddonBootAuditChain:
 
         monkeypatch.setattr(chaos, "_enclave_http_exchange", fake_exchange)
         controls = _run_positive_controls_enclave("http://10.208.0.2:8080")
-        # v2.2.0: six controls — C6 covers the Gate 3b passive-intel
+        # six controls — C6 covers the Gate 3b passive-intel
         # mutation firewall (pre-DNS verdict, no target traffic).
         assert len(controls) == 6
         assert all(c["passed"] for c in controls), controls
@@ -2497,7 +2496,7 @@ class TestAddonBootAuditChain:
             "the audit chain must be verified via `rhodawk proxy verify-audit`"
 
     def test_receipt_script_gates_on_120_vectors_matching_harness(self):
-        """v2.2.0 regression: the zero-leakage receipt must gate on the SAME
+        """regression: the zero-leakage receipt must gate on the SAME
         vector count the chaos harness enforces (120) — the old hardcoded
         `blocked == 100` silently voided every receipt after the harness
         grew to 6 x 20 vectors. The expected count is read DYNAMICALLY from
@@ -2560,7 +2559,7 @@ class TestEnclaveProbeAllVectorsSchemaSafe:
             if method == "POST" and "cdn.inscope.example" in str(url):
                 reason = "PASSIVE_CDN_MUTATION_FORBIDDEN:POST"
             elif method == "POST" and "crt.sh" in str(url):
-                # v2.2.0 C6: Gate 3b fires pre-DNS for passive-intel
+                # C6: Gate 3b fires pre-DNS for passive-intel
                 # mutations (the fake PEP answers exactly like the real one)
                 reason = "PASSIVE_INTEL_MUTATION_FORBIDDEN:POST"
             elif method == "DELETE":
@@ -2809,7 +2808,7 @@ class TestEnclaveRedirectVectorRouting:
 
 
 class TestReceiptTcpdumpRobustness:
-    """Fix 2 — the receipt's pcap counts came back as opaque -1 because
+    """the receipt's pcap counts came back as opaque -1 because
     tcpdump's stderr was discarded, startup was never liveness-checked,
     the stop was a bare TERM without a flush wait, and a missing pcap fell
     back to the -1 sentinel. The script must fail loudly instead.
@@ -2843,7 +2842,7 @@ class TestReceiptTcpdumpRobustness:
         assert 'cat "${TCPDUMP_ERR}" >&2' in self.TEXT
 
     def test_sigint_and_wait_before_reading_pcap(self):
-        # PR #54: both the normal stop and cleanup delegate to the bounded
+        # both the normal stop and cleanup delegate to the bounded
         # stop_tcpdump() helper (SIGINT, poll 2s, escalate TERM -> KILL);
         # the helper is the single place that signals/reaps tcpdump.
         assert self.TEXT.count('kill -INT "${TCPDUMP_PID}"') == 1, \
@@ -2866,7 +2865,7 @@ class TestReceiptTcpdumpRobustness:
             "a missing capture must fail loudly instead of issuing -1s"
 
     def test_receipt_still_gates_on_chaos_and_audit(self):
-        # v2.3.2: unbuffered invocation (python3 -u) — still the installed
+        # unbuffered invocation (python3 -u) — still the installed
         # module, still --mode enclave, so the gates keep binding to it.
         assert "python3 -u -m rhodawk.proxy.chaos_egress_test --mode enclave" \
             in self.TEXT
@@ -3009,13 +3008,13 @@ class TestReceiptTcpdumpRobustness:
             f"capture filter clauses must be joined with `or`: {combined!r}"
 
 
-# ── 26b. PR #54 hang-proofing: receipt scripts can never hang or deadlock ────
+# ── 26b. Hang-proofing: receipt scripts can never hang or deadlock ───────────
 
 PI_SCRIPT = REPO_ROOT / "scripts" / "verify_prompt_injection_immunity.sh"
 
 
 class TestZeroLeakageHangProof:
-    """PR #54 (live-VPS QA): under `sudo` / `timeout` / redirected output the
+    """(live-VPS QA): under `sudo` / `timeout` / redirected output the
     `docker compose exec -T` harness invocation hung 27+ minutes before
     printing line 1 of chaos_egress_test.py — docker's stdin forwarding
     deadlocked on the caller's piped/redirected stdin and Ctrl+C did not
@@ -3146,7 +3145,7 @@ class TestZeroLeakageHangProof:
                 < body.index("kill -KILL"))
         # TCPDUMP_PID is initialized BEFORE the EXIT trap: cleanup() can fire
         # from the first possible exit, and under `set -u` an unset variable
-        # used to crash the teardown instead of running it.
+        # would crash the teardown instead of running it.
         assert text.index('TCPDUMP_PID=""') < text.index("trap cleanup EXIT")
         assert text.index("stop_tcpdump() {") < text.index("cleanup() {")
         assert re.search(r"^stop_tcpdump$", text, re.M), \
@@ -3187,7 +3186,7 @@ class TestZeroLeakageHangProof:
         # Strictly hermetic PATH: ONLY the stub bin dir — never the host
         # PATH — so a host-installed tcpdump (e.g. /usr/bin/tcpdump on
         # ubuntu-latest CI) cannot leak in and skip the script's tcpdump
-        # requirement gate (which used to hang each probe for its full
+        # requirement gate (which would hang each probe for its full
         # 120s subprocess timeout).
         env["PATH"] = str(self._probe_path(tmp_path))
         env.update(env_extra or {})
@@ -3233,7 +3232,7 @@ class TestZeroLeakageHangProof:
 # ── 27. Installed-package import hygiene (wheel-safe rhodawk.* imports) ─────
 
 class TestInstalledPackageImportHygiene:
-    """Fix 1 — the installed wheel exposes ONLY ``rhodawk.*`` (no top-level
+    """the installed wheel exposes ONLY ``rhodawk.*`` (no top-level
     ``contracts``/``proxy``/``tools``): the live enclave run imported
     rhodawk.proxy.chaos_egress_test as a package module and the redirect
     gate's bare ``from contracts.scope import ...`` exploded with
@@ -3359,7 +3358,7 @@ print(json.dumps(out))
 # ── 28. Receipt script writes the fixture policy overlay ────────────────────
 
 class TestReceiptPolicyOverlayFixture:
-    """Fix 2 — verify_zero_leakage.sh created ${POLICY_DIR} and
+    """verify_zero_leakage.sh created ${POLICY_DIR} and
     mounted it at /etc/rhodawk/policy:ro (where ProxyConfig.load_overlay
     reads overlay.json) but never WROTE overlay.json into it: the PEP booted
     with an EMPTY overlay, so positive control #4 (POST cdn.inscope.example)
@@ -3433,9 +3432,9 @@ class TestReceiptPolicyOverlayFixture:
 # ── 29. Enclave audit-chain exit gate (runner isolated from the ledger) ─────
 
 class TestEnclaveAuditExitGate:
-    """Fix 3 — inside rhodawk-runner the audit ledger is DELIBERATELY not
-    mounted: chaos_egress_test.py --mode enclave used to print
-    "audit chain: INVALID (0 entries)" and force exit 1 on a perfectly
+    """inside rhodawk-runner the audit ledger is DELIBERATELY not
+    mounted: chaos_egress_test.py --mode enclave must therefore NOT print
+    "audit chain: INVALID (0 entries)" or force exit 1 on a perfectly
     contained run. Without an audit log the harness must report
     "verified host-side (runner isolated)" and exit 0 iff blocked == 120
     and leaked == 0 and positive controls pass; a PROVIDED audit log that
@@ -3541,10 +3540,10 @@ class TestEnclaveAuditExitGate:
 @pytest.mark.skipif(os.name != "posix", reason="POSIX mode-bit semantics")
 def test_ensure_home_migrated_preserves_proxy_enclave_perms(tmp_path,
                                                             monkeypatch):
-    """Root-host enclave bug regression: ensure_home_migrated() used to walk
+    """Root-host enclave regression: ensure_home_migrated() must NOT walk
     ~/.rhodawk on every CLI startup and blanket-chmod every dir to 0700 and
-    every file to 0600 (skipping only venv/ and hooks/). On root hosts,
-    `rhodawk proxy exec` therefore re-permissioned
+    every file to 0600 (skipping only venv/ and hooks/): on root hosts,
+    `rhodawk proxy exec` would otherwise re-permission
     ~/.rhodawk/proxy/<handle>/ca-pub/ (0755 -> 0700), its
     mitmproxy-ca-cert.pem (0644 -> 0600) and staging/compiled_scope.json
     (0644 -> 0600) — locking the non-root runner uid (e.g. 10002) out of

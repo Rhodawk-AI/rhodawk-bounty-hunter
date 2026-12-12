@@ -1,4 +1,4 @@
-"""v2.3.0 (Pillar A, Component 6) — grounded brain.py artifact tests.
+"""(Pillar A, Component 6) — grounded brain.py artifact tests.
 
 Covers:
   * build_recon_truth_slice(): concrete, redacted, <=4096-byte JSON slice

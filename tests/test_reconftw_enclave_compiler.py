@@ -1,4 +1,4 @@
-"""test_reconftw_enclave_compiler.py — v2.2.0 locked reconFTW bundle
+"""test_reconftw_enclave_compiler.pylocked reconFTW bundle
 compiler suite (offline-safe, exit-3 fail-closed paths, env scrubbing).
 
 Covers:
@@ -133,7 +133,7 @@ class TestBundleCompilation:
         assert argv[0] == "-d" and argv[1] == "app.rtwtest.example"
         assert "-a" in argv
         assert "-f" in argv and "-i" in argv and "-x" in argv
-        # v2.3.3 (Issue 4): -o is NEVER passed — upstream modes.sh output()
+        # o is NEVER passed — upstream modes.sh output
         # deletes the /reconftw/Recon/<domain> workspace BEFORE its post-run
         # writers (hotlist/.log/report + RESULTS) run. The shim syncs the
         # intact workspace into the bind-mounted out dir afterwards
@@ -413,7 +413,7 @@ class TestDeterminism:
 
 
 class TestEntrypointShimIdleDispatch:
-    """Live-Docker Fix 1 (v2.2.0) — the PID 1 keep-alive race behind the
+    """the PID 1 keep-alive race behind the
     live rc=128 / rc=137 crash: docker-compose.yml runs the ENTRYPOINT
     with CMD ["sleep", "infinity"], so $#=2 and the old
     `[ "$#" -eq 0 ]` idle test fell through to

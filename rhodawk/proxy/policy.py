@@ -1,4 +1,4 @@
-"""policy.py — the 9-gate pure-Python policy engine (Component 3).
+"""policy.py — the 9-gate pure-Python policy engine.
 
 Authorization is loaded STRICTLY from a SHA-256-verified
 ``CompiledScopeManifest`` (loaded via the shared
@@ -57,7 +57,7 @@ ALLOWED_SCHEMES = {"http", "https", "ws", "wss"}
 REDIRECT_SCHEMES = {"http", "https"}
 REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 _PASSIVE_READ_METHODS = {"GET", "HEAD", "OPTIONS"}
-# Plane 1b (v2.2.0): passive-intel OSINT APIs are strictly GET/HEAD — even
+# Plane 1b: passive-intel OSINT APIs are strictly GET/HEAD — even
 # OPTIONS is refused (it is never needed for read-only recon feeds).
 _PASSIVE_INTEL_READ_METHODS = {"GET", "HEAD"}
 _DEFAULT_PORT = {"https": 443, "wss": 443, "http": 80, "ws": 80}
@@ -213,7 +213,7 @@ def _is_literal_ip(host: str) -> bool:
 
 def _exclusion_host_part(raw) -> str:
     """The host part of an exclusion pattern, without scheme/port/path —
-    used to tell path-bearing exclusions (handled surgically by Gate 2)
+    tells path-bearing exclusions (handled surgically by Gate 2)
     apart from plain host exclusions (handled by the shared checker)."""
     text = str(raw or "").strip().lower()
     if "://" in text:
@@ -297,7 +297,7 @@ class ProxyPolicyEngine:
         self._buckets: dict = {}
         self._bucket_lock = threading.Lock()
 
-        # ── v2.2.0 3-Plane sets (Plane 1b / 2 / 3) ──────────────────────
+        # ── 3-Plane sets (Plane 1b / 2 / 3) ──────────────────────
         # Effective passive-intel allowlist: the curated preset (or the
         # operator's explicit replacement) plus overlay additions. Never
         # widened by an environment variable — the manifest/overlay only.
@@ -407,11 +407,11 @@ class ProxyPolicyEngine:
                           allow_connect_planes: bool = False) -> PolicyDecision:
         """Gates 1→2→3→4→6 for a target (used by CONNECT and redirects).
 
-        v2.3.3 follow-up 2: ``allow_connect_planes=True`` — set ONLY by
+        ``allow_connect_planes=True`` — set ONLY by
         :meth:`evaluate_connect` — additionally exempts the read-only
         recon planes (passive-CDN hosts, Plane 1b passive-intel hosts,
         Plane 1b/3c collab hosts) from the Gate 4 allowlist rejection.
-        Without it every HTTPS passive-intel call died AT the CONNECT
+        Without it every HTTPS passive-intel call would die AT the CONNECT
         tunnel (``CONNECT crt.sh:443`` → ``HOST_NOT_IN_ALLOWLIST``) before
         Gate 3b could enforce its read-only rules on the decrypted request.
         Invariants:
@@ -471,7 +471,7 @@ class ProxyPolicyEngine:
                 extra=connect_extra)
         return PolicyDecision.allow("IN_SCOPE_VERIFIED")
 
-    # ── v2.2.0 Plane 1b / 2 / 3 shared matchers & gates ──────────────────
+    # ── Plane 1b / 2 / 3 shared matchers & gates ──────────
 
     @staticmethod
     def _host_matches(host: str, entries) -> str | None:
@@ -522,7 +522,7 @@ class ProxyPolicyEngine:
         return False
 
     def is_dns_query_allowed(self, qname: str) -> tuple:
-        """Plane 2 (v2.2.0) query-time gate — runs BEFORE any upstream DNS
+        """Plane 2 query-time gate — runs BEFORE any upstream DNS
         packet leaves the proxy.
 
         Returns ``(allowed, block_reason)``. Manifest exclusions ALWAYS win
@@ -556,7 +556,7 @@ class ProxyPolicyEngine:
 
     def evaluate_l4_connect(self, host: str, port,
                             client_ip: str = "") -> PolicyDecision:
-        """Plane 3 (v2.2.0) pre-connect gate for SOCKS5 CONNECT — runs
+        """Plane 3 pre-connect gate for SOCKS5 CONNECT — runs
         BEFORE any outbound TCP socket is opened.
 
         Gate order: exclusions ALWAYS win → allowlist (manifest patterns /
@@ -645,7 +645,7 @@ class ProxyPolicyEngine:
         ctx = ProxyRequestContext(method="CONNECT", scheme="https", host=host,
                                   port=port, path="/", headers={},
                                   client_ip=client_ip)
-        # v2.3.3 follow-up 2: CONNECT is the ONLY entry that may exempt the
+        # CONNECT is the ONLY entry that may exempt the
         # read-only recon planes from the Gate 4 allowlist — the decrypted
         # requests inside the tunnel still run the full evaluate_request()
         # chain (Gate 3b: GET/HEAD only for passive-intel, POST/PUT/… →
@@ -677,7 +677,7 @@ class ProxyPolicyEngine:
                 return PolicyDecision.block(
                     f"PASSIVE_CDN_MUTATION_FORBIDDEN:{ctx.method}")
         else:
-            # Gate 3b — passive intel read-only allowlist (v2.2.0 Plane 1b).
+            # Gate 3b — passive intel read-only allowlist (Plane 1b).
             # Runs AFTER Gates 0/1/2, so an excluded host can NEVER be
             # allowed even if an operator lists it in passive intel.
             pi_rule = self._passive_intel_match(ctx.host)

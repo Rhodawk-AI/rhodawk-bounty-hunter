@@ -1,38 +1,31 @@
-"""test_v233_live_e2e_hotfixes.py — v2.3.3 live-VPS E2E defect regression
-suite (all 8 issues, deterministic + offline).
+"""Enclave E2E regression suite (8 invariants, deterministic + offline).
 
-Every test here reproduces a defect OBSERVED on a live VPS E2E run against
-rhodawkai.com and locks the fix:
+Pinned behaviors:
 
-  Issue 1 (CRITICAL)  rhodawk-agent --sandbox dumped the full host env via
-                      repr(EnclaveSession) — env is now repr=False AND an
-                      allowlist-scrubbed compose env; the banner prints the
+  (CRITICAL) the rhodawk-agent --sandbox env is allowlist-scrubbed and
+                      EnclaveSession repr is disabled; the banner prints the
                       handle + plane endpoints, never the session object.
-  Issue 2 (HIGH)      EnclaveSession passed where a str handle was expected
-                      → "[Errno 36] File name too long" on every tool call
-                      and silent teardown skip (orphaned containers) —
-                      orchestrator methods coerce, the agent teardown always
-                      runs (finally + SIGTERM handler) and verifies
-                      audit_chain.jsonl.
-  Issue 3 (HIGH)      Enclave reconFTW -r/-z hung at `RUN sub_brute` (6h dnsx
-                      bruteforce vs ONE Plane-2 resolver) — SUBBRUTE and the
-                      permutation loops are OFF by default; opt-in is capped.
-  Issue 4 (HIGH)      Enclave reconFTW -p/-w EMPTY_SURFACE: upstream modes.sh
-                      output() (triggered by our -o argv) deleted the
-                      workspace before hotlist/.log/report + RESULTS ran —
-                      argv no longer passes -o; shim syncs the intact
-                      workspace; compose/entrypoint export the TLS trust env;
-                      fusion ingests webs/webs_all.txt.
-  Issue 5 (MEDIUM)    scope-compile --domain A --domain B dropped A — flags
-                      are repeatable + comma-separated everywhere.
-  Issue 6 (MEDIUM)    `mitmdump not found` under managed-venv installs /
-                      sudo secure_path — sys.executable-relative resolution
-                      + script PATH fix.
-  Issue 7 (LOW)       CAP_DNS_PERMUT SKIPPED_SILENT (_is_behind_nat undefined
-                      in delegated mode) — generated prelude wrapper with a
-                      guarded stub + DNS_RESOLVER=dnsx in the override cfg.
-  Issue 8 (LOW)       install_tools.sh uv --system vs PEP 668 — managed venv
-                      wins when present.
+  (HIGH) orchestrator methods coerce session handles to strings; the
+                      agent teardown always runs (finally + SIGTERM handler)
+                      and verifies audit_chain.jsonl — no "[Errno 36] File
+                      name too long" tool calls and no silent teardown skips
+                      (orphaned containers).
+  (HIGH) SUBBRUTE and the DNS permutation loops are OFF by default;
+                      opt-in is capped so no single Plane-2 resolver can be
+                      pinned by a 6h dnsx bruteforce at RUN sub_brute.
+  (HIGH) reconFTW argv never passes -o, so upstream modes.sh cannot
+                      delete the workspace: the shim syncs the intact
+                      workspace; compose/entrypoint export the TLS trust
+                      env; fusion ingests webs/webs_all.txt.
+  (MEDIUM) scope-compile --domain A --domain B keeps both domains —
+                      flags are repeatable + comma-separated everywhere.
+  (MEDIUM) mitmdump resolves relative to sys.executable under
+                      managed-venv installs / sudo secure_path.
+  (LOW) delegated mode generates a prelude wrapper with a guarded
+                      _is_behind_nat stub + DNS_RESOLVER=dnsx in the
+                      override cfg (no CAP_DNS_PERMUT SKIPPED_SILENT).
+  (LOW) install_tools.sh prefers the managed venv over uv --system
+                      under PEP 668.
 """
 
 from __future__ import annotations
@@ -130,7 +123,7 @@ def _save_manifest(tmp_path, **overrides) -> Path:
     return manifest.save(tmp_path / "compiled_scope.json")
 
 
-# ── Issue 1: EnclaveSession env / repr must never expose host secrets ────────
+# ── EnclaveSession env / repr must never expose host secrets ─────────────────
 
 class TestIssue1SecretLeak:
     def test_session_repr_and_str_never_leak_env(self, monkeypatch,
@@ -199,7 +192,7 @@ class TestIssue1SecretLeak:
             proxy_ip="10.208.0.2", proxy_port=8080,
             audit_log_path=audit_path,
         )
-        fake_session.env = dict(ISSUE1_SECRET_ENV)  # what up() used to carry
+        fake_session.env = dict(ISSUE1_SECRET_ENV)  # the env up() receives
 
         class _FakeOrch:
             def __init__(self):
@@ -252,7 +245,7 @@ class TestIssue1SecretLeak:
         assert created["handle"] == "rhodawkai"
         assert isinstance(created["handle"], str)
         assert len(created["handle"]) < 255  # no [Errno 36] possible
-        # ...and the teardown ran in the finally block (Issue 2, budget halt)
+        # ...and the teardown runs in the finally block (budget halt included)
         assert fake_orch.down_calls == [fake_session]
 
     def test_agent_banner_source_has_no_session_interpolation(self):
@@ -264,7 +257,7 @@ class TestIssue1SecretLeak:
         assert "'{handle}' up — " not in source
 
 
-# ── Issue 2: handle coercion + guaranteed teardown ───────────────────────────
+# ── handle coercion + guaranteed teardown ────────────────────────────────────
 
 class TestIssue2HandleCoercionAndTeardown:
     @staticmethod
@@ -456,7 +449,7 @@ class TestIssue2HandleCoercionAndTeardown:
         assert "_verify_sandbox_audit_chain" in source
 
 
-# ── Issue 3: heavy DNS bruteforce off by default, capped when opted in ───────
+# ── heavy DNS bruteforce off by default, capped when opted in ────────────────
 
 class TestIssue3Subbrute:
     @pytest.mark.parametrize("mode", ["r", "z", "p", "s", "a"])
@@ -528,7 +521,7 @@ class TestIssue3Subbrute:
         assert "dns bruteforce (subbrute): ENABLED (capped" in out
 
 
-# ── Issue 4: -o lifecycle, shim sync, TLS trust env, fusion ingestion ────────
+# ── -o lifecycle, shim sync, TLS trust env, fusion ingestion ─────────────────
 
 class TestIssue4OutputLifecycle:
     def test_reconftw_argv_never_passes_o(self, tmp_path):
@@ -626,7 +619,7 @@ class TestIssue4OutputLifecycle:
         assert len(live) == 2
 
 
-# ── Issue 5: repeatable + comma-separated --domain / --exclude ───────────────
+# ── repeatable + comma-separated --domain / --exclude ────────────────────────
 
 class TestIssue5ScopeCompileFlags:
     def test_flatten_cli_patterns_unit(self):
@@ -658,7 +651,7 @@ class TestIssue5ScopeCompileFlags:
         manifest = CompiledScopeManifest.load(str(out),
                                               require_valid_hash=False)
         # the manifest normalizes pattern ORDER — presence + count is the
-        # Issue 5 contract (nothing dropped, nothing overwritten)
+        # contract (nothing dropped, nothing overwritten)
         assert sorted(manifest.allow_patterns) == \
             sorted(["a.example", "b.example", "*.c.example"])
         assert sorted(manifest.exclude_patterns) == \
@@ -701,7 +694,7 @@ class TestIssue5ScopeCompileFlags:
         assert 'action="append"' in compiler_src
 
 
-# ── Issue 6: managed-venv mitmdump resolution ────────────────────────────────
+# ── managed-venv mitmdump resolution ─────────────────────────────────────────
 
 class TestIssue6MitmdumpResolution:
     def test_find_mitmdump_resolves_next_to_executable(self, tmp_path,
@@ -754,7 +747,7 @@ class TestIssue6MitmdumpResolution:
         assert 'export PATH="${_RHODAWK_BIN_DIR}:${PATH}"' in script_src
 
 
-# ── Issue 7: delegated _is_behind_nat prelude wrapper ────────────────────────
+# ── delegated _is_behind_nat prelude wrapper ─────────────────────────────────
 
 class TestIssue7IsBehindNat:
     def test_override_cfg_pins_dns_resolver(self):
@@ -867,7 +860,7 @@ class TestIssue7IsBehindNat:
         assert "exec bash" in wrapper_text
 
 
-# ── Issue 8: install_tools.sh targets the managed venv, not PEP-668 /usr ─────
+# ── install_tools.sh targets the managed venv, not PEP-668 /usr ──────────────
 
 class TestIssue8InstallToolsVenv:
     def test_bash_syntax_still_valid(self):
@@ -943,7 +936,7 @@ class TestIssue8InstallToolsVenv:
         assert "ARG:-r" in calls
 
 
-# ── v2.3.3 version parity + changelog ────────────────────────────────────────
+# ── version parity + changelog ───────────────────────────────────────────────
 
 class TestV233VersionParity:
     def test_all_four_manifests_and_changelog_bumped(self):
@@ -959,7 +952,7 @@ class TestV233VersionParity:
         assert plugin["version"] == expected
         changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         assert "## [2.3.4]" in changelog
-        # the historical [2.3.3] entry (the 8 live fixes summarized
+        # the historical changelog entry (the fixes summarized
         # below) stays untouched
         assert "## [2.3.3]" in changelog
         for marker in ("repr(EnclaveSession)", "[Errno 36]",
@@ -969,7 +962,7 @@ class TestV233VersionParity:
             assert marker in changelog, marker
 
 
-# ── v2.3.3 follow-up: PD Go tools wired to the Plane 1 HTTP PEP ──────────────
+# ── PD Go tools wired to the Plane 1 HTTP PEP ────────────────────────────────
 
 class TestPDProxyConfigs:
     """The last enclave runtime gap: Go tools ignore proxychains4 and the
@@ -1121,7 +1114,7 @@ class TestPDProxyConfigs:
         assert truth["tool_health"] == []
 
 
-# ── v2.3.3 follow-up 2: dnsx open-stdin hang + CONNECT plane exemptions ──────
+# ── dnsx open-stdin hang + CONNECT plane exemptions ──────────────────────────
 
 class MockResolver:
     """Deterministic offline resolver — zero external DNS queries."""

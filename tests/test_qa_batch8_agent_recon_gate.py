@@ -1,6 +1,6 @@
-"""QA Batch 8, Finding 3 regression — agent.py run_recon hygiene.
+"""Finding 3 regression — agent.py run_recon hygiene.
 
-Three verified day-0 (v2.3.4 walkthrough) defects in the live hunt path:
+Three pinned behaviors in the hunt path:
 
 1.  `rhodawk-agent` re-ran the multi-minute recon sweep even though a fresh
     `recon_truth.json` was already on disk — dispatch() called straight into

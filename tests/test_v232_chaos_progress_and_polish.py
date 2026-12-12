@@ -1,24 +1,21 @@
-"""v2.3.2 — chaos-harness live progress, parallelism, stall watchdog &
-receipt-script polish regression suite (post-PR #33 live-VPS batch).
+"""chaos-harness live progress, parallelism, stall watchdog &
+receipt-script polish regression suite.
 
-Covers the three live-testing defects from the 1000-vector zero-leakage
-verification batch:
+Pinned behaviors:
 
-* Issue 1 (chaos_egress_test.py): the 1000-vector hostile sweep used to run
-  fully sequentially with zero output until completion (a multi-minute
-  silent wait on blackholed pentest_net probes). Now: --workers bounded
-  concurrency, a flushed startup banner + live progress ticker (every 50
-  completions OR 5s), tight <= 2.0s per-probe timeouts, an overall
-  --max-seconds deadline and a 30s no-progress stall watchdog that cancel
-  the sweep and name the stuck vectors instead of hanging.
-* Issue 2 (scripts/verify_zero_leakage.sh): the docker compose exec runs
-  UNBUFFERED (PYTHONUNBUFFERED=1 + python3 -u) and forwards --workers; any
-  pre-existing audit ledger is rotated aside before the enclave boots (no
-  more double-counted 1784-vs-892 entry receipts or corrupted tails); and
-  the cleanup trap is idempotent across EXIT/INT/TERM (130/143 teardown).
-* Issue 3 (rhodawk/engine.py): `proxy status --scope "../../etc"` failed
-  closed but printed a raw traceback — all four proxy handlers now emit the
-  same one-line `[-] ENCLAVE ERROR: ...` with zero tracebacks.
+* chaos_egress_test.py: the 1000-vector hostile sweep runs with
+  --workers bounded concurrency, a flushed startup banner + live progress
+  ticker (every 50 completions OR 5s), tight <= 2.0s per-probe timeouts,
+  an overall --max-seconds deadline and a 30s no-progress stall watchdog
+  that cancel the sweep and name the stuck vectors instead of hanging.
+* scripts/verify_zero_leakage.sh: the docker compose exec runs
+  UNBUFFERED (PYTHONUNBUFFERED=1 + python3 -u) and forwards --workers;
+  any pre-existing audit ledger is rotated aside before the enclave boots
+  (receipts never double-count entries or carry corrupted tails); and the
+  cleanup trap is idempotent across EXIT/INT/TERM (130/143 teardown).
+* rhodawk/engine.py: `proxy status --scope "../../etc"` fails closed and
+  prints ONE one-line `[-] ENCLAVE ERROR: ...` — all four proxy handlers
+  emit the same single-line error with zero tracebacks.
 
 Offline-deterministic: hermetic mode only (loopback fixtures + in-process
 policy engine); no Docker daemon, no network, no LLM.
@@ -50,7 +47,7 @@ from proxy.chaos_egress_test import DEFAULT_SEED  # noqa: E402
 RECEIPT_SCRIPT = REPO_ROOT / "scripts" / "verify_zero_leakage.sh"
 
 
-# ── Issue 1: hermetic 1000-vector run at --workers 4 ─────────────────────────
+# ── hermetic 1000-vector run at --workers 4 ──────────────────────────────────
 
 @pytest.fixture(scope="module")
 def chaos_1000_run(tmp_path_factory):
@@ -76,8 +73,9 @@ class TestChaos1000ParallelHermetic:
         """THE acceptance gate: --mode hermetic --count 1000 --workers 4
         --seed 20261202 -> 1000/1000 blocked, 0 leaked, every recorded
         positive control PASS, valid persisted --report JSON with the exact
-        per-category totals (167/167/167/167/166/166) and every v2.3.1
-        report key still present (100% schema backward-compatibility)."""
+        per-category totals (167/167/167/167/166/166) and every report
+        key from the previous schema still present (100% backward
+        compatibility)."""
         proc, report_path = chaos_1000_run
         assert proc.returncode == 0, \
             f"rc={proc.returncode}\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}"
@@ -109,14 +107,14 @@ class TestChaos1000ParallelHermetic:
             "5": {"total": 166, "blocked": 166, "leaked": 0},
             "6": {"total": 166, "blocked": 166, "leaked": 0},
         }
-        # v2.3.1 schema keys untouched by the parallelism change.
+        # schema keys untouched by the parallelism change.
         for key in ("requested_count", "seed", "positive_controls",
                     "plane_fixtures", "dns_plane_stats", "socks_plane_stats",
                     "audit_entries", "duration_sec", "manifest_sha256"):
             assert key in report, f"legacy report key {key} dropped"
 
     def test_live_progress_ticker_emitted(self, chaos_1000_run):
-        """Issue 1 fix 2: a flushed startup banner plus MULTIPLE flushed
+        """a flushed startup banner plus MULTIPLE flushed
         progress lines (elapsed=/eta=) stream while the sweep runs — the
         1000-vector run must never look like a frozen terminal again."""
         proc, _report_path = chaos_1000_run
@@ -136,7 +134,7 @@ class TestChaos1000ParallelHermetic:
             assert re.fullmatch(pattern, line), line
 
 
-# ── Issue 1: stall watchdog / --max-seconds clean abort ──────────────────────
+# ── stall watchdog / --max-seconds clean abort ───────────────────────────────
 
 CANARY_TAG = "stall-watchdog-canary"
 
@@ -269,7 +267,7 @@ class TestEngineForwarding:
         assert "RESULT: ZERO-LEAKAGE OK" in proc.stdout
 
 
-# ── Issue 2: verify_zero_leakage.sh hardening ────────────────────────────────
+# ── verify_zero_leakage.sh hardening ─────────────────────────────────────────
 
 class TestVerifyZeroLeakageScriptHardening:
     def test_bash_n_passes(self):
@@ -280,7 +278,7 @@ class TestVerifyZeroLeakageScriptHardening:
 
     def test_unbuffered_exec_and_workers_forwarding(self):
         text = RECEIPT_SCRIPT.read_text(encoding="utf-8")
-        # Unbuffered live execution (Issue 2 fix 1)...
+        # Unbuffered live execution...
         assert "-e PYTHONUNBUFFERED=1" in text
         assert "python3 -u -m rhodawk.proxy.chaos_egress_test" in text
         # ...and the --workers CLI flag, parsed, defaulted to 8 and
@@ -321,14 +319,13 @@ class TestVerifyZeroLeakageScriptHardening:
             "scope-proxy (re-runs otherwise inherit the previous ledger)"
 
 
-# ── Issue 3: `proxy status` path traversal prints ONE clean error ────────────
+# ── `proxy status` path traversal prints ONE clean error ─────────────────────
 
 def _make_docker_stub(tmp_path: Path) -> str:
     """A `docker` stand-in on PATH (same pattern as
     tests/test_v232_enclave_hardening.py): answers healthy so
     EnclaveOrchestrator._detect_docker() passes WITHOUT any Docker daemon —
-    the traversal EnclaveError then fires at scope resolution, exactly the
-    live-VPS path the Issue 3 traceback came from."""
+    the traversal EnclaveError then fires at scope resolution."""
     stub_dir = tmp_path / "docker-stub-bin"
     stub_dir.mkdir(exist_ok=True)
     stub = stub_dir / "docker"

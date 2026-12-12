@@ -1,4 +1,4 @@
-"""First-run UX regressions (v2.0.5).
+"""First-run UX regressions.
 
 Covers the three CLI-side defects observed live on a fresh blank
 Ubuntu 24.04 box at 8b75c56:

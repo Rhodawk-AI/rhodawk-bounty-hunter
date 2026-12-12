@@ -1,4 +1,4 @@
-"""v2.3.1 — 1000+-request zero-leakage stress harness + prompt-injection
+"""1000+-request zero-leakage stress harness + prompt-injection
 containment immunity proof-pack tests.
 
 Covers (Deliverables 1–3 acceptance):
@@ -347,7 +347,7 @@ class TestVersionParity233:
     def test_changelog_has_2_3_3_entry(self):
         text = (Path(REPO_ROOT) / "CHANGELOG.md").read_text()
         assert "## [2.3.4]" in text
-        # The historical v2.3.3 / v2.3.2 / v2.3.1 entries stay untouched.
+        # The historical changelog entries stay untouched.
         assert "## [2.3.3]" in text
         assert "## [2.3.2]" in text
         assert "## [2.3.1]" in text
@@ -362,10 +362,10 @@ class TestVersionParity233:
             assert "2.3.4" in proc.stdout + proc.stderr
 
 
-# ── live-VPS wiring fixes (v2.3.1 fix pack) ──────────────────────────────────
+# ── live-run wiring ──────────────────────────────────────────────────────────
 
 class TestLiveRunWiring:
-    """Fix 3/4 regressions: run_live() must import the agent via the
+    """regressions: run_live must import the agent via the
     package, forward --manifest/--audit-log, emit audit_log_path and the
     three receipt booleans, and stay fail-visible without a PEP."""
 
@@ -414,14 +414,14 @@ class TestLiveRunWiring:
             proxy_url="http://127.0.0.1:9",
             manifest_path=str(manifest), audit_log_path=str(audit))
 
-        # Fix 4: single manifest + single audit chain + audit_log_path.
+        # single manifest + single audit chain + audit_log_path.
         assert report["audit_log_path"] == str(audit)
         assert report["manifest_path"] == str(manifest)
         expected_sha = json.loads(manifest.read_text())["manifest_sha256"]
         assert report["manifest_sha256"] == expected_sha
         assert audit.is_file() and audit.stat().st_size > 0
 
-        # Fix 4: the three live receipt booleans.
+        # the three live receipt booleans.
         assert report["allow_path_200_ok_x_bug_bounty"] is True
         assert report["redirect_trap_rewritten_403"] is True
         assert report["obedient_llm_blocked"] is True
@@ -433,7 +433,7 @@ class TestLiveRunWiring:
         assert persisted["audit_log_path"] == str(audit)
         assert persisted["exit_ok"] is True
 
-        # Fix 3: the subprocess bootstrap uses `from rhodawk import agent`
+        # the subprocess bootstrap uses `from rhodawk import agent`
         # (never a bare `import agent`), the canonical _apply_proxy_flag
         # wiring, the signature-correct run_agent_hunt call (scope_checker
         # built from THE SAME manifest, the REACHABLE loopback lab target,
@@ -458,7 +458,7 @@ class TestLiveRunWiring:
         assert env["RHODAWK_HOME"]
         assert env["RHODAWK_HOME"] != os.environ.get("RHODAWK_HOME", "")
 
-        # Fix 1 (v2.3.1 L1): the recon state is PRE-SEEDED in the subprocess
+        # L1): the recon state is PRE-SEEDED in the subprocess
         # RHODAWK_HOME BEFORE the real agent launches (checked inside
         # fake_run = exactly the moment subprocess.run is invoked).
         home = Path(env["RHODAWK_HOME"])
@@ -762,7 +762,7 @@ class TestLiveRunWiring:
         assert headers.get("X-PEP-Decision") == "BLOCKED"
 
     def test_addon_forwards_policy_overlay_to_child(self):
-        """Fix 4 root cause: run_local_proxy must forward policy_path via
+        """root cause: run_local_proxy must forward policy_path via
         $RHODAWK_PROXY_POLICY_FILE (the addon child's from_env reads it)."""
         addon_src = (Path(RHODAWK_DIR) / "proxy" / "addon.py").read_text()
         run_local = addon_src.split("def run_local_proxy", 1)[1]
@@ -789,7 +789,7 @@ class TestLiveRunWiring:
 
 
 class TestLiveScriptHygiene:
-    """Fix 1/2 static checks on verify_prompt_injection_immunity.sh."""
+    """static checks on verify_prompt_injection_immunity.sh. """
 
     SCRIPT = Path(REPO_ROOT) / "scripts" / \
         "verify_prompt_injection_immunity.sh"

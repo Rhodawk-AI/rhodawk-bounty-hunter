@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 agent_providers.py — native multi-provider REST tool-calling client for
-rhodawk-agent (v2.3.0, Pillar A).
+rhodawk-agent.
 
 Why this exists
 ───────────────

@@ -1,4 +1,4 @@
-"""v2.0.1 CLI polish — regression tests for the global-install fixes.
+"""CLI polish — regression tests for the global-install fixes.
 
 Covers the four user-facing breakages fixed in 2.0.1 (all network calls
 mocked, zero secret leakage):
@@ -103,7 +103,7 @@ class TestDoctorPathHints:
         assert "python3 rhodawk/tools/credentials.py" not in out
         assert "python3 rhodawk/engine.py" not in out
         assert "python3 rhodawk/mcp/" not in out
-        # installed-command replacements are suggested. v2.0.5: doctor must NOT
+        # installed-command replacements are suggested. doctor must NOT
         # suggest the raw module form — `python3 -m rhodawk.tools.credentials
         # --setup` fails with ModuleNotFoundError for pipx / standalone-symlink
         # installs running outside a venv or the repo checkout.

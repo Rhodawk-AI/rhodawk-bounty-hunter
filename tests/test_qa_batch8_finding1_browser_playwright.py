@@ -1,6 +1,6 @@
-"""QA Batch 8, Finding 1 regression — `--browser` / Phase 5.75 playwright wiring.
+"""Finding 1 regression — `--browser` / Phase 5.75 playwright wiring.
 
-Two verified day-0 (v2.3.4 walkthrough) defects:
+Two pinned behaviors:
 
 1.  `rhodawk recon 127.0.0.1:3028 --fast --js-crawl` degraded to
     "[!] Headless JS crawl skipped: playwright not installed" although

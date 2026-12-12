@@ -52,17 +52,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-try:  # package-qualified first — `from rhodawk import agent` (B-9)
+try:  # package-qualified first — `from rhodawk import agent`
     from rhodawk.tools.prompt_safety import delimit_untrusted
 except ImportError:
     from tools.prompt_safety import delimit_untrusted
 
 # ── LangGraph optional import ──────────────────────────────────────────────────
-# QA batch 7: catch Exception, not just ImportError. Version-skewed system
+# catch Exception, not just ImportError. Version-skewed system
 # langgraph / langchain-core installs can raise TypeError or AttributeError
 # AT IMPORT TIME (compiled against a newer pydantic/langchain-core than the
-# one installed), which used to crash `import rhodawk.agent` even when
-# --langgraph was never requested. Any import failure now degrades cleanly
+# one installed), which would crash `import rhodawk.agent` even when
+# --langgraph was never requested. Any import failure degrades cleanly
 # to the built-in ReAct loop: _LANGGRAPH_OK = False and every langgraph /
 # langchain name reset to None (callers guard on _LANGGRAPH_OK and the
 # LangGraph runner re-imports these locally inside the guard).
@@ -120,8 +120,8 @@ except Exception as _brain_err:
     MODEL_PRIORITY = ["qwen3:8b"]
     OLLAMA_HOST = "http://localhost:11434"
 
-# ── v2.3.0 (Pillar A): multi-provider tool calling, token telemetry, SKILL.md
-#    playbooks. Each import degrades gracefully so the agent still boots in a
+# ── Multi-provider tool calling, token telemetry, SKILL.md playbooks.
+#    Each import degrades gracefully so the agent still boots in a
 #    base-only venv (requests + mcp core deps are always present).
 try:
     from agent_providers import (
@@ -202,7 +202,7 @@ except ImportError:
 # ── Scope enforcement for autonomous tool dispatch ──────────────────────────────
 # _here is the repo root (inserted onto sys.path above), so tools.* / memory.*
 # import as regular packages here.
-try:  # package-qualified first — `from rhodawk import agent` (B-9)
+try:  # package-qualified first — `from rhodawk import agent`
     from rhodawk.tools.scope_checker import (ScopeChecker, ScopeError,
                                              _split_patterns)  # noqa: E402
 except ImportError:
@@ -237,7 +237,7 @@ MAX_CTX_CHARS    = 18000   # max chars sent to LLM per step
 MAX_FINDINGS_LOG = 200     # cap stored findings
 MEMORY_REFRESH_N = 5       # compress working_memory every N steps
 
-# ── Commit 3: untrusted-observation envelope + deterministic cap ─────────────
+# ── Untrusted-observation envelope + deterministic cap ───────────────────────
 # Every tool observation is target-controlled data (scanner output, HTTP
 # bodies, recon dumps). Before any of it flows back into the LLM loop it is
 # wrapped in <untrusted_target_data source="..."> tags AND capped at a hard
@@ -246,7 +246,7 @@ MEMORY_REFRESH_N = 5       # compress working_memory every N steps
 # window. See the delimit_untrusted() sibling in tools/prompt_safety.py for
 # the --- BEGIN/END UNTRUSTED --- variant used elsewhere.
 OBS_CAP_CHARS = 6000
-# v2.3.0: every observation-envelope truncation is recorded here (and by the
+# every observation-envelope truncation is recorded here (and by the
 # tracer when available) so `tail -f agent_trace.jsonl` shows when the
 # deterministic cap actually dropped target-controlled content.
 TRUNCATION_EVENTS: list[dict] = []
@@ -590,12 +590,12 @@ TOOLS: list[dict] = [
             "name": "record_finding_candidate",
             "description": (
                 "Record ONE structured, UNVERIFIED vulnerability hypothesis "
-                "for later verification (v2.3.0 candidate queue). Use it the "
+                "for later verification. Use it the "
                 "moment you form a concrete hypothesis — e.g. 'IDOR on "
                 "/api/v2/orders?order_id — response leaks other tenants' data' "
                 "— instead of keeping it only in working memory. Persisted to "
                 "HuntMemory findings_log AND findings_candidates.json (the "
-                "handoff queue the v2.4.0 Verification Oracle consumes). "
+                "handoff queue the Verification Oracle consumes). "
                 "Discovery never confirms; confidence is your own estimate."
             ),
             "parameters": {
@@ -673,7 +673,7 @@ TOOLS: list[dict] = [
         "function": {
             "name": "http_probe",
             "description": (
-                "v2.3.1: ONE read-only http(s) probe of a specific URL, "
+                "ONE read-only http(s) probe of a specific URL, "
                 "fail-closed BEFORE any packet: program-scope check "
                 "(SCOPE_DENIED), SSRF denylist for loopback/private/link-local/"
                 "metadata hosts (BLOCKED_HOST), then a redirect-validating "
@@ -933,7 +933,7 @@ class ToolDispatcher:
     # (unsafe methods require human approval) actually fires instead of
     # every call being hardcoded GET. Read/recon-only tools stay GET; tools
     # that submit data, mutate state, or run active exploitation map to
-    # their real verb. See SECURITY-REVIEW-2026-08-22.md finding #7.
+    # their real verb.
     TOOL_METHODS = {
         "run_recon": "GET",
         "run_vuln_scan": "GET",
@@ -969,14 +969,14 @@ class ToolDispatcher:
         self.scope_lock       = scope_lock
         self.max_urls         = max_urls
         self.default_cookies  = default_cookies
-        # v2.3.0: handoff queue for the Pillar B Verification Oracle —
+        # handoff queue for the Verification Oracle —
         # record_finding_candidate appends structured hypotheses here AND to
         # HuntMemory (findings_log). Defaults next to the session file, i.e.
         # $RHODAWK_HOME/recon/<slug>/sessions/<run_id>/findings_candidates.json.
         self.candidates_path = candidates_path or os.path.join(
             os.path.dirname(os.path.abspath(memory.session_file)),
             "findings_candidates.json")
-        # v2.3.0 --sandbox: when set, network tools are executed by this
+        # sandbox: when set, network tools are executed by this
         # callable (tool_name, args) -> observation INSIDE the 3-plane enclave
         # instead of host-side subprocess spawns. Host-side scope gating and
         # evidence capture still run first — the sandbox changes WHERE the
@@ -1064,7 +1064,6 @@ class ToolDispatcher:
         # without deeper changes to those scanners (out of scope here), so
         # instead it reduces the blast radius: refuse to *start* any new
         # network-facing tool once under 10% of the time budget remains.
-        # See SECURITY-REVIEW-2026-08-22.md finding #16 (LOW-MEDIUM).
         if name in self.NETWORK_TOOLS:
             remaining_fraction = self._time_remaining_fraction()
             if remaining_fraction < 0.10:
@@ -1088,7 +1087,6 @@ class ToolDispatcher:
         # below, so an out-of-scope request file can never reach
         # "require_approval" (which would only warn, not block) and a human
         # approving an in-scope one can see the real target in the message.
-        # See SECURITY-REVIEW-2026-08-22.md finding #2.
         sqlmap_file_host = None
         if name == "run_sqlmap_on_file":
             req_file = args.get("request_file", "")
@@ -1153,7 +1151,7 @@ class ToolDispatcher:
             # Filter recon output in place before any scanner reads it.
             self._filter_recon_urls_to_scope(domain)
 
-            # v2.3.0 --sandbox: the scanner executes INSIDE the 3-plane
+            # sandbox: the scanner executes INSIDE the 3-plane
             # enclave (rhodawk proxy exec / EnclaveOrchestrator) while LLM
             # reasoning and provider API keys stay host-side — keys NEVER
             # enter the untrusted container. Scope gating, method policy and
@@ -1164,7 +1162,7 @@ class ToolDispatcher:
 
         try:
             if name == "run_recon":
-                # QA batch 8 (Finding 3): freshness gate — a multi-minute
+                # Freshness gate — a multi-minute
                 # sweep must not re-run while recon_truth.json is still
                 # fresh (6h default TTL, $RHODAWK_RECON_TRUTH_TTL_S
                 # override). force=true (tool schema) bypasses the gate for
@@ -1183,10 +1181,9 @@ class ToolDispatcher:
                                      status="recon_fresh_skipped",
                                      observation=obs)
                         return obs
-                # QA batch 8 (Finding 3): hard --max-urls ceiling — the CLI
-                # value passed at launch caps whatever the model asks for,
-                # so a hallucinated {"max_urls": 100000} can no longer blow
-                # the sweep budget.
+                # Hard --max-urls ceiling — the CLI value passed at launch
+                # caps whatever the model asks for, so a hallucinated
+                # {"max_urls": 100000} cannot blow the sweep budget.
                 max_urls = min(int(args.get("max_urls", self.max_urls)),
                                self.max_urls)
                 ok = h.run_recon(
@@ -1288,7 +1285,7 @@ class ToolDispatcher:
                 obs = self._read_findings_files(domain)
 
             elif name == "http_probe":
-                # v2.3.1: single-URL read-only probe. The verdict is decided
+                # single-URL read-only probe. The verdict is decided
                 # by hunt.http_probe's three fail-closed layers (scope →
                 # SSRF denylist → validated fetch) BEFORE any packet; the
                 # dispatcher only renders it.
@@ -1325,7 +1322,7 @@ class ToolDispatcher:
             self._guard.record_success(domain)
 
         elapsed = round(time.time() - t0, 1)
-        # Commit 3: every tool observation is target-controlled data. Wrap it
+        # Every tool observation is target-controlled data. Wrap it
         # in untrusted-data tags and cap it BEFORE it enters the memory /
         # context loop, so injected content can neither forge trusted text
         # (closing the envelope) nor flood the context window.
@@ -1403,11 +1400,11 @@ class ToolDispatcher:
         return obs_full
 
     def _record_finding_candidate(self, args: dict) -> str:
-        """Persist ONE structured, unverified hypothesis (v2.3.0 candidate
-        queue): HuntMemory.add_finding() + findings_candidates.json.
+        """Persist ONE structured, unverified hypothesis for the candidate
+        queue: HuntMemory.add_finding() + findings_candidates.json.
 
-        The candidates file is the clean handoff queue for the Pillar B
-        Verification Oracle (v2.4.0) — it reads ONLY this file, never the
+        The candidates file is the clean handoff queue for the
+        Verification Oracle — it reads ONLY this file, never the
         LLM transcript."""
         title = str(args.get("title") or "").strip()
         if not title:
@@ -1428,9 +1425,8 @@ class ToolDispatcher:
             "severity_hint": str(args.get("severity_hint") or "INFO").upper(),
             "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
         }
-        # 1) HuntMemory — findings_log gets the structured summary (add_finding
-        #    previously had ZERO callers, so the agent-visible findings list
-        #    stayed empty forever).
+        # 1) HuntMemory — findings_log gets the structured summary so the
+        #    agent-visible findings list stays populated.
         self.memory.add_finding(
             "record_finding_candidate", hypothesis["severity_hint"],
             f"{hypothesis['title']} [{hypothesis['vuln_class']}] {hypothesis['endpoint']}"
@@ -1474,8 +1470,7 @@ class ToolDispatcher:
         requests with a `Host:` header, and a simple line scan is
         sufficient. Returns the host (with port, if present), or None if
         the file couldn't be read or no Host header was found — callers
-        must treat None as "refuse", not "assume in scope". See
-        SECURITY-REVIEW-2026-08-22.md finding #2."""
+        must treat None as "refuse", not "assume in scope"."""
         try:
             with open(request_file, "r", errors="replace") as f:
                 for line in f:
@@ -1491,8 +1486,7 @@ class ToolDispatcher:
         any scanner reads them. The base-domain check at the top of
         dispatch() only validates self.domain; scanners then read whatever
         recon discovered (subdomains, crawled URLs) with no further scope
-        check — this closes that gap. See SECURITY-REVIEW-2026-08-22.md
-        finding #2.
+        check — this closes that gap.
 
         urls/all.txt is not the only file scanners read: recon_engine.sh
         derives urls/with_params.txt, urls/js_files.txt, and
@@ -1505,8 +1499,7 @@ class ToolDispatcher:
         exploitation traffic to out-of-scope hosts. Filter all of them in
         place, the same way as all.txt. Each not existing yet (e.g. before
         recon has produced it) must not crash this — skip silently, same
-        as the all.txt case. See SECURITY-REVIEW-2026-08-22.md finding #2
-        follow-up. (tools/vuln_scanner.sh also reads
+        as the all.txt case. (tools/vuln_scanner.sh also reads
         $PRIORITY_DIR/critical_hosts.txt / high_hosts.txt /
         prioritized_hosts.txt for its ORDERED_SCAN target list, but nothing
         in this codebase currently writes those files — they're inert, so
@@ -1564,7 +1557,7 @@ class ToolDispatcher:
         recon_dir = h._resolve_recon_dir(domain)
         lines = [f"run_recon: {'OK' if ok else 'PARTIAL'}"]
 
-        # Live-QA fix (PR #55): surface the fused recon_truth verdict FIRST,
+        # Surface the fused recon_truth verdict FIRST,
         # on one line, so the LLM immediately sees what recon produced
         # (status / live hosts / urls / open ports) instead of guessing and
         # re-running the sweep with jittered args hoping for different output.
@@ -1664,7 +1657,7 @@ class ToolDispatcher:
         return "\n".join(lines)
 
     def _http_probe(self, args: dict) -> str:
-        """v2.3.1: render hunt.http_probe's structured verdict for the LLM.
+        """render hunt.http_probe's structured verdict for the LLM.
 
         The three fail-closed layers live in hunt.http_probe (scope → SSRF
         denylist → validated fetch); this renderer only decides how a
@@ -1716,7 +1709,7 @@ class ToolDispatcher:
                 wrapped = delimit_untrusted(f"recon:{fn}", "\n".join(sample))
                 parts.append(f"=== {label} ({count} total) ===\n{wrapped}")
 
-        # Native OpenAPI/Swagger surface (feat/openapi-surface-ingestion):
+        # Native OpenAPI/Swagger surface:
         # spec URL(s) + prioritized API routes so the agent immediately
         # probes the real API surface instead of hitting the 404-stub root.
         try:
@@ -1773,18 +1766,15 @@ class ToolDispatcher:
         ("xss", "MEDIUM", "hunt-xss"),
     ]
 
-    # Worker-sweep lead hygiene (live fix): negative-result banners, clean
-    # status lines and artifact section headers are NOT findings — they used
-    # to be filed as leads (`[+] added lb-... hunt-misc No HIGH/CRITICAL
-    # findings...`, `hunt-cors cors: OK`, `hunt-cors === cors_summary.txt ===`)
-    # and re-triggered `[!] lead already exists` noise on every
-    # re-classification. Only lines carrying an actual finding indicator
-    # create leads now.
+    # Worker-sweep lead hygiene: negative-result banners, clean
+    # status lines and artifact section headers are NOT findings — only
+    # lines carrying an actual finding indicator create leads.
     _SECTION_HEADER_RE = re.compile(r"^\s*={2,}[^=]*={2,}\s*$")
     # dispatch() appends "[<tool> completed in 12s]" (and the sandbox path
     # "[<tool> completed in enclave in 12s]") — run_cors_check's footer
-    # contains the tool name, i.e. the "cors" keyword, so it used to be
-    # picked as the lead summary line when everything else was filtered.
+    # contains the tool name, i.e. the "cors" keyword, so without this
+    # filter it would be picked as the lead summary line when everything
+    # else is filtered.
     _TOOL_FOOTER_RE = re.compile(
         r"^\[\S+ completed (?:in (?:enclave in )?\S+s)\]\s*$")
     _CLEAN_STATUS_RE = re.compile(
@@ -1817,25 +1807,20 @@ class ToolDispatcher:
     def _classify_obs(self, tool: str, obs: str) -> None:
         """Route severity-keyword hits in tool output to CANDIDATE leads.
 
-        This used to promote substring matches straight to CRITICAL/HIGH
-        findings — the main false-positive source. Now a match becomes an
-        unverified candidate lead (and is pushed to the lead board) so nothing
-        is 'a finding' until a deterministic verifier confirms it.
+        A keyword match becomes an unverified candidate lead (pushed to the
+        lead board) — nothing is 'a finding' until a deterministic verifier
+        confirms it.
 
-        Fix 4 (v2.3.0): the <untrusted_target_data ...> / </...> envelope
-        framing is stripped BEFORE keyword matching. The open tag contains
-        `source=` — and "sou-rce-" matches the `rce` keyword — so the
-        framing line itself used to be filed as a hunt-rce lead
-        (`[+] added lb-... hunt-rce <untrusted_target_data source="...">`)
-        whenever run_recon / read_recon_summary output was classified.
+        The <untrusted_target_data ...> / </...> envelope framing is stripped
+        BEFORE keyword matching: its open tag contains `source=`, which
+        matches the `rce` keyword, so the framing line itself must never be
+        classified.
 
         Worker-sweep lead hygiene: negative-result banners ("No HIGH/CRITICAL
         findings in artifacts..."), clean-status lines ("cors: OK") and
         artifact section headers ("=== cors_summary.txt ===") are skipped as
         summary lines. When nothing positive remains, NO candidate and NO
-        lead-board row is created — the old flow filed those banners as
-        hunt-misc / hunt-cors leads and then re-printed
-        "[!] lead already exists (same skill+evidence)" on every worker turn.
+        lead-board row is created.
         """
         envelope_line_re = re.compile(r"</?untrusted_target_data\b",
                                       re.IGNORECASE)
@@ -1901,10 +1886,10 @@ class LoopDetector:
     Warn at 3 repetitions, force direction change at 5.
     Signature = tool_name + first 300 chars of serialised args.
 
-    Live-QA fix (PR #55): heavyweight sweep tools are ALSO tracked per-tool,
-    ignoring args. Re-invoking the same multi-minute sweep with jittered
-    args (`max_urls=100` vs `200`, `scope_lock=true`) defeated the exact-
-    signature counter and burned 7+ minutes re-running recon. Per-tool
+    Heavyweight sweep tools are ALSO tracked per-tool,
+    ignoring args — arg jitter (`max_urls=100` vs `200`,
+    `scope_lock=true`) must not defeat the exact-signature counter, or a
+    multi-minute sweep can be re-run over and over. Per-tool
     warn at 2, must_break at 3 within the window — forcing the agent on to
     analysis/probing tools. Lightweight tools keep the exact-signature
     ceilings (per-tool tracking alone never trips for them).
@@ -1951,7 +1936,7 @@ class LoopDetector:
         return warn, must_break
 
     def consecutive_identical(self) -> tuple[str, int]:
-        """Live-QA fix (pipeline bug 4): length of the trailing run of
+        """Length of the trailing run of
         IDENTICAL tool signatures. Returns (tool_name, run_length); ("", 0)
         on empty history. This is the token-burn detector: an agent that
         answers every step with the same no-op call (update_working_memory
@@ -2028,7 +2013,7 @@ class AgentTracer:
         self._write({"event": "loop_break", "step": step, "tool": tool})
 
     def tool_suppressed(self, tool: str, step: int, reason: str = "") -> None:
-        """Bug 4: a tool was removed from the active tools schema for the
+        """A tool was removed from the active tools schema for the
         rest of the session (approval-gated in an unattended run)."""
         self._write({"event": "tool_suppressed", "step": step, "tool": tool,
                      "reason": (reason or "")[:300]})
@@ -2133,26 +2118,26 @@ Think step by step. Pick the highest-impact next action given what you know."""
 
 class ReActAgent:
     """
-    Built-in ReAct loop with NATIVE multi-provider tool calling (v2.3.0).
+    Built-in ReAct loop with NATIVE multi-provider tool calling.
 
     The LLM is reached exclusively through agent_providers.ToolCallingClient
     (requests-based REST): Ollama over /api/chat, OpenAI-compatible clouds
     over /chat/completions, Anthropic over /v1/messages, Gemini over
-    generateContent. The `ollama` pip package is NO LONGER REQUIRED — a
+    generateContent. The `ollama` pip package is not required — a
     missing package or server fails with ONE actionable line, and any
     provider configured in $RHODAWK_CONFIG_FILE is honored (never a blind
     Ollama assumption).
     """
 
     MIN_STEPS_BEFORE_FINISH = 6  # persistence: must run at least N tools before finish allowed
-    # Live-QA fix (pipeline bug 4): no-op bookkeeping tools can NEVER produce
+    # No-op bookkeeping tools can NEVER produce
     # new evidence — an agent that keeps re-sending the identical call has
     # run out of actionable targets/tools (every scanner blocked or no
     # endpoints exist) and is only burning tokens until max_steps.
     NOOP_TOOLS = frozenset({"update_working_memory"})
     NOOP_EARLY_EXIT_AT = 3      # consecutive identical no-op calls -> graceful stop
     MAX_FINISH_BLOCKS = 3       # blocked finish attempts before graceful stop
-    # Live-VPS fix (bug 4): unattended runs must never spin on tools the
+    # Unattended runs must never spin on tools the
     # guard refuses. Any tool whose dispatch returns "REQUIRES APPROVAL" is
     # removed from the active tool schema for the REST of the session (there
     # is no interactive approval handler in the dispatch path — the message
@@ -2163,14 +2148,12 @@ class ReActAgent:
     # down and carry their own circuit breaker (_handle_rate_limit_error).
     APPROVAL_BLOCK_TAG = "REQUIRES APPROVAL"
     MAX_BLOCKED_RETRIES_PER_STEP = 2   # tolerated retries before the counter advances
-    # Live-VPS fix (universal 429 bug): the MAIN ReAct loop used to hit a
-    # rate-limited provider with ZERO sleep ("LLM error ... HTTP 429" x14,
-    # whole step budget burned in ~2 minutes). Same provider-agnostic
-    # contract as the ephemeral-worker fix, with agent-level knobs:
+    # Provider-agnostic 429 handling for the MAIN ReAct loop — same
+    # contract as the ephemeral workers, with agent-level knobs:
     #   RHODAWK_AGENT_429_COOLDOWN_S          base cooldown (default 5)
     #   RHODAWK_AGENT_429_COOLDOWN_CAP_S      cooldown ceiling (default 30)
     #   RHODAWK_AGENT_MAX_CONSECUTIVE_429     circuit-breaker threshold (default 5)
-    # The 5s -> 15s -> 30s escalation reuses the PR #62 helper ladder.
+    # The cooldown escalates 5s -> 15s -> 30s (the same helper ladder).
     AGENT_RATE_LIMITED_STATUS = "rate_limited"
 
     def __init__(self, domain: str, memory: HuntMemory,
@@ -2195,31 +2178,27 @@ class ReActAgent:
         self.done       = False
         self.verdict    = ""
         # "running" | "budget_halted" | "early_exit_loop" |
-        # "early_exit_no_actionable_targets" | "rate_limited" (universal 429
+        # "early_exit_no_actionable_targets" | "rate_limited" (429
         # circuit breaker) — surfaced in the hunt result
         self.status     = "running"
-        # Live-QA fix (pipeline bug 4): blocked-finish bookkeeping for the
-        # graceful early-termination paths.
+        # Blocked-finish bookkeeping for the graceful early-termination paths.
         self._finish_block_count = 0
-        # Live-VPS fix (bug 4): session-suppressed tools (name → reason).
-        # A tool that returns REQUIRES APPROVAL can never execute in an
-        # unattended run, so it is dropped from the tools schema for every
-        # subsequent turn instead of being re-advertised (live defect:
-        # run_api_fuzz was called 8 consecutive turns at Step 38 against a
-        # guard that always refused — burning quota and triggering 429s
-        # while the step counter never moved).
+        # Session-suppressed tools (name → reason). A tool that returns
+        # REQUIRES APPROVAL can never execute in an unattended run, so it is
+        # dropped from the tools schema for every subsequent turn instead of
+        # being re-advertised to a guard that will always refuse it (burning
+        # quota and triggering 429s while the step counter never moves).
         self.session_disabled_tools: dict[str, str] = {}
-        # Live-VPS fix (bug 4): consecutive non-advancing turns (blocked /
+        # Consecutive non-advancing turns (blocked /
         # rejected / loop-warning — no tool executed, step_count unchanged).
         # After MAX_BLOCKED_RETRIES_PER_STEP the counter is force-advanced
         # so the run always converges within max_steps.
         self._blocked_turn_streak = 0
-        # Live-VPS fix (universal 429 bug): consecutive rate-limited LLM
-        # calls in the MAIN loop (reset to 0 on any successful response —
-        # the recovery contract mirrors the ephemeral workers). When the
-        # provider stays completely unavailable, the dedicated circuit
-        # breaker exits the loop cleanly instead of letting the zero-sleep
-        # cascade burn the remaining steps.
+        # Consecutive rate-limited LLM calls in the MAIN loop (reset to 0 on
+        # any successful response — the recovery contract mirrors the
+        # ephemeral workers). When the provider stays completely unavailable,
+        # the dedicated circuit breaker exits the loop cleanly instead of
+        # letting the zero-sleep cascade burn the remaining steps.
         self._consecutive_429 = 0
         # True only when the turn JUST RETURNED was a cooled-down 429 turn;
         # run() consults it so rate-limit retries never consume the per-step
@@ -2232,7 +2211,7 @@ class ReActAgent:
         # _prefilter_approval_gated_tools below). Silent — one DIM line.
         self._prefilter_approval_gated_tools()
         self._run_cost  = 0.0
-        # Fix 5 (v2.3.0): the REAL rolling 24h spend + budget limit captured
+        # the REAL rolling 24h spend + budget limit captured
         # from BudgetExceededError when the breaker fires (None otherwise).
         self._budget_spent_24h: float | None = None
         self._budget_limit: float | None = None
@@ -2242,7 +2221,7 @@ class ReActAgent:
         self.tracer        = tracer  # set externally after session_file is known
         self.bump_file     = ""      # set by run_agent_hunt — path to bump file
 
-        # v2.3.0: unified multi-provider client. `model` keeps its historical
+        # unified multi-provider client. `model` keeps its historical
         # meaning (model override); `provider`/`base_url` select the backend.
         if provider_client is not None:
             self.provider_client = provider_client
@@ -2256,17 +2235,16 @@ class ReActAgent:
         self.provider = self.provider_client.provider
         self.model    = self.provider_client.model
 
-        # v2.3.0: token telemetry + pre-turn <$5/day budget circuit breaker.
+        # token telemetry + pre-turn <$5/day budget circuit breaker.
         # Telemetry is best-effort: a ledger failure must never break a hunt.
         self.telemetry_ledger = telemetry_ledger
         self.max_cost_usd = float(max_cost_usd)
-        # BUG-007 (v2.3.3 QA): telemetry rows carry the REAL agent session
-        # id (run_agent_hunt passes run_id=session_id). The old fallback
-        # slugified the session-file PATH — target_slug() splits at "/", so
-        # every absolute path collapsed to run_id "unknown", breaking
-        # run-spend accounting. The fallback now uses the session DIRECTORY
-        # name (the actual session id) and only degrades to "unknown" when
-        # there is no session file at all.
+        # telemetry rows carry the REAL agent session
+        # id (run_agent_hunt passes run_id=session_id). The fallback run_id
+        # uses the session DIRECTORY name (the actual session id) — never a
+        # slugified session-file PATH, which target_slug() would collapse to
+        # "unknown" and break run-spend accounting — and only degrades to
+        # "unknown" when there is no session file at all.
         self.run_id = run_id or self._derive_run_id()
         self.reasoning_model = reasoning_model or ""
         self.reasoning_client = None
@@ -2287,7 +2265,7 @@ class ReActAgent:
               f"tool_calling=native  max_cost_usd={self.max_cost_usd:.2f}"
               f"{reasoning_note}{NC}", flush=True)
 
-    # ── Live-VPS fix (bug 4): session tool suppression & retry cap ────────
+    # ── Session tool suppression & retry cap ──────────────────────────
 
     def _active_tools(self) -> list[dict]:
         """The tool schema for THIS turn: TOOLS minus every session-
@@ -2301,7 +2279,7 @@ class ReActAgent:
 
     def disable_tool(self, name: str, reason: str = "",
                      quiet: bool = False) -> bool:
-        """Bug 4: remove a tool from the active schema for the REST of this
+        """Remove a tool from the active schema for the REST of this
         session. Idempotent; returns True only when this call newly
         disabled the tool. Shared by the main ReAct loop and the ephemeral
         endpoint workers so one suppression covers the whole session."""
@@ -2317,16 +2295,16 @@ class ReActAgent:
         return True
 
     def _prefilter_approval_gated_tools(self) -> None:
-        """Bug 4 (universal, provider/target-agnostic): pre-disable network
-        tools whose STATIC HTTP method the dispatcher's SafeMethodPolicy
-        refuses. The dispatch path has NO interactive approval handler — a
-        require_approval decision always ends in "Not executed." — so
-        advertising such a tool only invites the Step-38 spin. The
-        tool→method mapping is static (ToolDispatcher.TOOL_METHODS), so
-        this pure in-process probe can never disable a tool that could
-        actually execute; runtime suppression (disable_tool on the first
-        REQUIRES APPROVAL observation) backstops every other approval
-        source (scope-specific policies, future handler changes)."""
+        """Pre-disable network tools whose STATIC HTTP method the
+        dispatcher's SafeMethodPolicy refuses. The dispatch path has NO
+        interactive approval handler — a require_approval decision always
+        ends in "Not executed." — so advertising such a tool only invites
+        repeated blocked calls. The tool→method mapping is static
+        (ToolDispatcher.TOOL_METHODS), so this pure in-process probe can
+        never disable a tool that could actually execute; runtime
+        suppression (disable_tool on the first REQUIRES APPROVAL
+        observation) backstops every other approval source (scope-specific
+        policies, future handler changes)."""
         policy = getattr(getattr(self.dispatcher, "_guard", None),
                          "_method_policy", None)
         method_map = getattr(self.dispatcher, "TOOL_METHODS", {})
@@ -2362,7 +2340,7 @@ class ReActAgent:
                 f"choose a different tool.")
 
     def _derive_run_id(self) -> str:
-        """BUG-007 fallback run id: the session DIRECTORY name (the real
+        """fallback run id: the session DIRECTORY name (the real
         session id in the recon/<target>/sessions/<id>/ layout)."""
         try:
             sf = str(self.memory.session_file or "").strip()
@@ -2399,7 +2377,7 @@ class ReActAgent:
             pass
 
     def _log_failed_call(self, error: str, tier: str = "workhorse") -> None:
-        """BUG-007: record a FAILED LLM call (HTTP 4xx/5xx, SSL/connection
+        """record a FAILED LLM call (HTTP 4xx/5xx, SSL/connection
         error, timeout) as one telemetry row with estimated_cost_usd=0.0 and
         an error field. Failed calls become visible in the ledger but never
         accrue billable spend, so a transient provider outage can no longer
@@ -2453,7 +2431,7 @@ class ReActAgent:
         except BudgetExceededError:
             raise
         except Exception as exc:  # noqa: BLE001
-            # BUG-007: the failed reasoning call is recorded at $0.0 too.
+            # the failed reasoning call is recorded at $0.0 too.
             self._log_failed_call(str(exc), tier=tier)
             return f"(reasoning synthesis unavailable: {exc})"
         self._log_turn_telemetry(resp, tier=tier)
@@ -2501,7 +2479,7 @@ class ReActAgent:
 
     def _handle_rate_limit_error(self, exc: BaseException) -> str:
         """Provider-agnostic 429 handling for the MAIN loop — mirrors the
-        ephemeral-worker fix exactly (same helpers, same ladder semantics):
+        ephemeral workers exactly (same helpers, same ladder semantics):
 
         * escalating cooldown (RHODAWK_AGENT_429_COOLDOWN_S 5 -> 15 -> 30,
           capped at RHODAWK_AGENT_429_COOLDOWN_CAP_S=30) with Retry-After
@@ -2578,7 +2556,7 @@ class ReActAgent:
         print(f"\n{CYAN}{'─'*60}{NC}", flush=True)
         print(f"{BOLD}[Agent] Step {self.memory.step_count + 1} — calling LLM...{NC}", flush=True)
 
-        # ── Pre-turn budget circuit breaker (<$5/day, Component 3) ───────
+        # ── Pre-turn budget circuit breaker (<$5/day) ────────────────────
         # Raises BudgetExceededError BEFORE the LLM call when the rolling 24h
         # target spend + current run spend reached max_cost_usd; run() halts
         # cleanly (status budget_halted → exit 4) and never sends the call.
@@ -2590,9 +2568,9 @@ class ReActAgent:
                     {"role": "system",    "content": AGENT_SYSTEM},
                     {"role": "user",      "content": user_msg},
                 ],
-                # Bug 4: schema minus session-suppressed tools — an
-                # approval-gated tool must not be re-advertised after it was
-                # refused, or the model keeps calling it (Step-38 spin).
+                # Schema minus session-suppressed tools — an approval-gated
+                # tool must not be re-advertised after it was refused, or
+                # the model keeps calling it in a spin loop.
                 tools=self._active_tools(),
                 temperature=0.1,
                 max_tokens=1024,
@@ -2601,10 +2579,10 @@ class ReActAgent:
             raise
         except Exception as e:
             print(f"{RED}[Agent] LLM call failed: {e}{NC}", flush=True)
-            # BUG-007: the failed call lands in the ledger at $0.0 (visible,
+            # the failed call lands in the ledger at $0.0 (visible,
             # never billable) before any recovery path runs.
             self._log_failed_call(str(e), tier="workhorse")
-            # Universal 429 fix: a rate-limited provider is cooled down with
+            # A rate-limited provider is cooled down with
             # the SAME provider-agnostic helpers the ephemeral workers use —
             # escalating ladder / Retry-After, dedicated circuit breaker —
             # before the loop's next turn. Checked BEFORE the first-turn
@@ -2614,10 +2592,11 @@ class ReActAgent:
             if _is_rate_limit_error(e):
                 self._last_turn_rate_limited = True
                 return self._handle_rate_limit_error(e)
-            # Fix 2 (v2.3.0): a provider failure on the FIRST turn (zero
-            # completed tools, zero telemetry turns) is FATAL. Swallowing it
-            # as an observation used to burn the remaining steps, print
-            # "Steps executed: 0" and still exit 0.
+            # a provider failure on the FIRST turn (zero
+            # completed tools, zero telemetry turns) is FATAL — the error
+            # must propagate rather than be swallowed as an observation,
+            # which would burn the remaining steps, print "Steps executed: 0"
+            # and still exit 0.
             if self.memory.step_count == 0 and not self.memory.completed_steps:
                 raise RuntimeError(
                     f"provider '{self.provider}' failed on the first LLM call "
@@ -2649,8 +2628,8 @@ class ReActAgent:
                     except Exception:
                         args = {}
 
-                # ── Bug 4: suppressed tools are refused without dispatch ─
-                # The schema no longer advertises them, but a stale/
+                # ── Suppressed tools are refused without dispatch ────────
+                # The schema excludes them, but a stale/
                 # hallucinated replay must not re-enter the gate cycle —
                 # answer deterministically and persist the refusal so the
                 # model sees why nothing happened.
@@ -2661,8 +2640,8 @@ class ReActAgent:
                     continue
 
                 # ── Persistence enforcement: block early finish ──────────
-                # Live-QA fix (pipeline bug 4): the floor stays, BUT a
-                # spin-loop must never burn tokens to max_steps. The finish
+                # The floor stays, BUT a spin-loop must never burn tokens
+                # to max_steps. The finish
                 # is ALLOWED (graceful early exit) when the agent has
                 # demonstrably run out of actionable work since a previous
                 # blocked finish: consecutive identical no-op calls
@@ -2709,7 +2688,7 @@ class ReActAgent:
 
                 # ── Loop detection ───────────────────────────────────────
                 warn, must_break = self.loop_detector.record(name, args)
-                # Live-QA fix (pipeline bug 4): a no-op tool repeated with the
+                # A no-op tool repeated with the
                 # IDENTICAL args is a token-burning spin-loop, not a direction
                 # problem — terminate the run gracefully instead of nudging
                 # the model toward tools that have nothing to work on.
@@ -2772,7 +2751,7 @@ class ReActAgent:
                         evidence_id=self.dispatcher.last_evidence_id,
                     )
 
-                # ── Bug 4: approval-gated tools are dead weight here ─────
+                # ── Approval-gated tools are dead weight here ────────────
                 # The dispatch path has no interactive approval handler —
                 # "REQUIRES APPROVAL" always ends in "Not executed." — so
                 # the tool is removed from the schema for the rest of the
@@ -2781,8 +2760,7 @@ class ReActAgent:
                 # HuntMemory.add_observation() for blocked calls, so the
                 # rejection is also persisted here: without it the model's
                 # context never shows WHY the tool produced nothing and it
-                # re-invokes the same tool blindly (the Step-38 defect:
-                # 8 consecutive run_api_fuzz calls, 429s, zero progress).
+                # re-invokes the same tool blindly.
                 if obs.lstrip().startswith(self.APPROVAL_BLOCK_TAG):
                     self.disable_tool(name, obs.strip().splitlines()[0][:200])
                     self.memory.add_observation(name, obs)
@@ -2810,7 +2788,7 @@ class ReActAgent:
                 print(f"{MAGENTA}[Agent] Parsed from text: {name}{NC}", flush=True)
                 if self.tracer:
                     self.tracer.tool_call(name, args, self.memory.step_count)
-                # Bug 4: same suppression on the text-fallback path.
+                # Same suppression on the text-fallback path.
                 if name in self.session_disabled_tools:
                     obs = self._disabled_tool_refusal(name)
                     self.memory.add_observation(name, obs)
@@ -2886,12 +2864,12 @@ class ReActAgent:
             try:
                 obs = self.step()
             except BudgetExceededError as exc:
-                # v2.3.0 Component 3: <$5/day hard budget gate. The over-budget
-                # LLM call was NOT sent. Halt cleanly, persist the resume
-                # checkpoint (the session file already carries working memory,
-                # findings and candidates; add the halt marker), and surface
-                # status=budget_halted so main() exits 4. Fix 5: carry the
-                # REAL rolling 24h spend/limit so the final banner shows them
+                # <$5/day hard budget gate. The over-budget LLM call was
+                # NOT sent. Halt cleanly, persist the resume checkpoint (the
+                # session file already carries working memory, findings and
+                # candidates; add the halt marker), and surface
+                # status=budget_halted so main exits 4. Carry the REAL
+                # rolling 24h spend/limit so the final banner shows them
                 # (run_cost_usd is $0.0000 when prior 24h spend halted us).
                 self.done = True
                 self.status = "budget_halted"
@@ -2908,15 +2886,13 @@ class ReActAgent:
                     pass
                 break
 
-            # ── Bug 4: strict per-step retry cap ────────────────────────────
+            # ── Strict per-step retry cap ──────────────────────────────
             # A turn that neither executed a tool nor finished cleanly
             # (approval/scope/time-budget blocks, loop must-break, non-
             # rate-limit provider errors) leaves the step counter untouched.
             # Cap the streak: after MAX_BLOCKED_RETRIES_PER_STEP consecutive
             # non-advancing turns the counter is force-advanced so one stuck
-            # step can never burn the whole run (live defect: run_api_fuzz
-            # was refused 8 consecutive turns at Step 38 while the counter
-            # never moved — every one of those LLM calls was pure waste).
+            # step can never burn the whole run on refused calls.
             # RATE-LIMIT turns are excluded: they already paid an escalating
             # cooldown and are counted by the dedicated 429 circuit breaker
             # (RHODAWK_AGENT_MAX_CONSECUTIVE_429) — letting them ALSO feed
@@ -2969,7 +2945,7 @@ class ReActAgent:
             "model":            self.model,
             "provider":         self.provider,
             "run_cost_usd":     self._run_cost,
-            # Fix 5: real rolling 24h spend + limit for the BUDGET_HALTED
+            # real rolling 24h spend + limit for the BUDGET_HALTED
             # banner (None → main() falls back to run_cost / --max-cost-usd).
             "budget_spent_24h_usd": self._budget_spent_24h,
             "budget_limit_usd":     self._budget_limit,
@@ -2990,7 +2966,7 @@ class ReActAgent:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-#  Ephemeral per-endpoint workers  (v2.3.0 Component 4)
+# Ephemeral per-endpoint workers
 #  Fresh isolated message history per endpoint: system + matched compact
 #  SKILL.md slice + <=4096-byte endpoint slice + up to endpoint_budget turns.
 #  Only structured candidates persist (findings_candidates.json) — raw outputs
@@ -2998,15 +2974,15 @@ class ReActAgent:
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _target_fs_slug(target: str) -> str:
-    """Fix 3 (v2.3.0): ONE shared filesystem slug for a target.
+    """ONE shared filesystem slug for a target.
 
     Mirrors tools.target_normalize.recon_dirname (the recon_engine.sh /
     telemetry.py contract: 127.0.0.1:18080 → 127.0.0.1_18080; ':', '/',
     '\\\\' and other unsafe chars → '_') and falls back to the telemetry
     slug normalizer. Agent session paths, recon_truth.json lookups and
     read_recon_summary must all key the SAME directory — the raw host:port
-    string used to fragment `rhodawk status` into three entries for one
-    target and broke recon_truth lookups."""
+    string would fragment `rhodawk status` into three entries for one
+    target and break recon_truth lookups."""
     try:
         from tools.target_normalize import recon_dirname  # noqa: PLC0415
         slug = recon_dirname(target)
@@ -3017,7 +2993,7 @@ def _target_fs_slug(target: str) -> str:
     return _ledger_target_slug(target)
 
 
-# QA batch 8 (Finding 3): a finished recon sweep stays trustworthy for this
+# A finished recon sweep stays trustworthy for this
 # long — run_recon short-circuits while the truth document is fresher than
 # this TTL ($RHODAWK_RECON_TRUTH_TTL_S override, 0 disables the gate).
 RECON_TRUTH_FRESH_TTL_S = 6 * 3600
@@ -3088,11 +3064,10 @@ def _load_recon_truth(domain: str) -> dict | None:
 
 def _recon_truth_one_liner(domain: str) -> str | None:
     """Compact one-line recon_truth.json summary for the run_recon tool
-    return (PR #55): `recon_truth: status=… live_hosts=… urls=…
-    api_endpoints=… open_ports=…`. The old `run_recon: OK` return forced the
-    LLM to guess whether the sweep had produced anything usable, which it
-    answered by re-running the multi-minute sweep with jittered args.
-    api_endpoints (feat/openapi-surface-ingestion) appears only when > 0 so
+    return: `recon_truth: status=… live_hosts=… urls=…
+    api_endpoints=… open_ports=…`. The one-liner lets the LLM see what the
+    sweep produced instead of guessing and re-running the multi-minute
+    sweep with jittered args. api_endpoints appears only when > 0 so
     a 404-stub-root API server with a published OpenAPI doc is visible in
     the same glance. Returns None when no truth document exists (recon not
     run yet / older layout)."""
@@ -3140,9 +3115,9 @@ def _openapi_route_score(ep: dict) -> int:
 
 def _openapi_surface_section(recon_dir: str) -> str:
     """read_recon_summary section surfacing the discovered OpenAPI/Swagger
-    spec URL(s) + prioritized API routes (feat/openapi-surface-ingestion),
-    so the agent probes high-value API routes instead of blind-hitting a
-    404-stub root. Empty string when no spec document exists."""
+    spec URL(s) + prioritized API routes, so the agent probes high-value
+    API routes instead of blind-hitting a 404-stub root. Empty string when
+    no spec document exists."""
     fp = os.path.join(recon_dir, "urls", "openapi_endpoints.json")
     if not os.path.isfile(fp):
         return ""
@@ -3187,12 +3162,11 @@ def _openapi_surface_section(recon_dir: str) -> str:
             f"{len(specs)} spec(s)) ===\n{wrapped}")
 
 
-# QA batch 8 (Finding 3): ephemeral workers hunt ONE pre-discovered
-# endpoint each. They must never launch another multi-minute sweep —
-# run_recon / run_vuln_scan / run_rtw_capability are main-agent tools (a
-# nested sweep also re-enters dispatch's scope gates with fresh jittered
-# args, which is exactly how the PR #55 loop-debounce wound up here). The
-# worker's chat tool list is filtered to exclude them AND the worker loop
+# Ephemeral workers hunt ONE pre-discovered endpoint each. They must
+# never launch another multi-minute sweep — run_recon / run_vuln_scan /
+# run_rtw_capability are main-agent tools (a nested sweep would also
+# re-enter dispatch's scope gates with fresh jittered args). The worker's
+# chat tool list is filtered to exclude them AND the worker loop
 # defensively refuses them, so neither a schema gap nor a hallucinated
 # tool name can trigger a nested sweep.
 WORKER_EXCLUDED_TOOLS = {"run_recon", "run_vuln_scan", "run_rtw_capability"}
@@ -3201,8 +3175,8 @@ WORKER_EXCLUDED_TOOLS = {"run_recon", "run_vuln_scan", "run_rtw_capability"}
 def _worker_tools(session_disabled: dict | set | None = None) -> list[dict]:
     """TOOLS minus the sweep-class tools (see WORKER_EXCLUDED_TOOLS).
 
-    Bug 4: also minus the agent's session-suppressed tools — an approval-
-    gated tool disabled in the main loop must not be re-advertised to the
+    Also minus the agent's session-suppressed tools — an approval-gated
+    tool disabled in the main loop must not be re-advertised to the
     ephemeral workers of the same session."""
     tools = [t for t in TOOLS
              if t.get("function", {}).get("name") not in WORKER_EXCLUDED_TOOLS]
@@ -3212,11 +3186,12 @@ def _worker_tools(session_disabled: dict | set | None = None) -> list[dict]:
     return tools
 
 
-# ── Provider-agnostic 429 cooldown & circuit breaker (universal worker fix) ───
-# Workers iterate endpoints sequentially; on any rate-limited provider the
-# old loop caught the 429, dropped the endpoint and IMMEDIATELY fired the
-# next one — a cascade of 14+ consecutive 429s burned the whole sweep. The
-# knobs below are 100% provider- and target-agnostic:
+# ── Provider-agnostic 429 cooldown & circuit breaker ──────────────────────────
+# Workers iterate endpoints sequentially; on a rate-limited provider the
+# loop must cool down before the next endpoint instead of dropping it and
+# immediately firing the next one — a zero-sleep cascade of consecutive
+# 429s burns the whole sweep. The knobs below are 100% provider- and
+# target-agnostic:
 #   RHODAWK_WORKER_429_COOLDOWN_S        base cooldown (default 5)
 #   RHODAWK_WORKER_429_COOLDOWN_CAP_S    cooldown ceiling (default 30)
 #   RHODAWK_WORKER_MAX_CONSECUTIVE_429   circuit-breaker threshold (default 3)
@@ -3395,7 +3370,7 @@ class EphemeralEndpointWorker:
             for _turn in range(self.endpoint_budget):
                 try:
                     self.agent._assert_budget()
-                    # Bug 4: worker schema respects the session-suppressed
+                    # The worker schema respects the session-suppressed
                     # tool set shared with the main ReAct loop.
                     resp = client.chat(
                         messages,
@@ -3408,7 +3383,7 @@ class EphemeralEndpointWorker:
                 except Exception as exc:  # noqa: BLE001 - one endpoint must not kill the sweep
                     print(f"{YELLOW}[Worker {ep.get('route', '?')}] LLM error: {exc}{NC}",
                           flush=True)
-                    # BUG-007: failed worker turns are recorded at $0.0.
+                    # failed worker turns are recorded at $0.0.
                     self.agent._log_failed_call(str(exc), tier="workhorse")
                     if _is_rate_limit_error(exc):
                         # Provider-agnostic 429 handling: cool down before the
@@ -3442,7 +3417,7 @@ class EphemeralEndpointWorker:
                     for tc in resp.tool_calls:
                         name = tc.get("name", "")
                         args = tc.get("arguments", {}) or {}
-                        # QA batch 8 (Finding 3): sweep-class tools are
+                        # Sweep-class tools are
                         # main-agent only — a worker asking for one gets a
                         # refusal observation instead of a nested
                         # multi-minute scan; every worker tool call/result
@@ -3456,13 +3431,13 @@ class EphemeralEndpointWorker:
                                    f"the per-endpoint tools.")
                         elif name in getattr(self.agent,
                                              "session_disabled_tools", {}):
-                            # Bug 4: a tool already suppressed for the
+                            # A tool already suppressed for the
                             # session is refused without dispatch — same
                             # contract as the main loop's stale-call guard.
                             obs = self.agent._disabled_tool_refusal(name)
                         else:
                             obs = dispatcher.dispatch(name, args)
-                        # Bug 4: an approval refusal means the tool can
+                        # An approval refusal means the tool can
                         # never execute unattended — suppress it for the
                         # whole session (main loop + remaining workers).
                         if (isinstance(obs, str)
@@ -3662,16 +3637,16 @@ def run_agent_hunt(
     Main entry point for agent-driven autonomous hunting.
     Called by hunt.py when --agent flag is passed, and by rhodawk-agent CLI.
 
-    v2.3.0 additions: multi-provider tool calling (provider/base_url),
-    token telemetry (telemetry_ledger: telemetry.TokenLedger), the <$5/day
+    Supports multi-provider tool calling (provider/base_url), token
+    telemetry (telemetry_ledger: telemetry.TokenLedger), the <$5/day
     pre-turn budget circuit breaker (max_cost_usd), ephemeral <=4 KB
     per-endpoint workers (endpoint_budget; 0 disables) and --sandbox enclave
     execution (sandbox_runner).
 
-    v2.3.1: operator_bump — pre-run operator guidance written to the bump
+    operator_bump — pre-run operator guidance written to the bump
     file BEFORE step 1 (consumed by ReActAgent._check_bump at the start of
-    every step). Programmatic callers (e.g. the pi-lab live receipt run)
-    use it to steer the first turn without racing the random session dir.
+    every step). Programmatic callers use it to steer the first turn
+    without racing the random session dir.
     """
     h = _h()
     model = model or os.environ.get("BRAIN_MODEL") or None
@@ -3769,11 +3744,11 @@ def run_agent_hunt(
             telemetry_ledger = telemetry_ledger,
             max_cost_usd = max_cost_usd,
             provider_client = provider_client,
-            run_id      = session_id,  # BUG-007: real session id in rows
+            run_id      = session_id, # real session id in rows
         )
         agent.bump_file = bump_path
 
-        # v2.3.1: operator-provided guidance lands in the bump file BEFORE
+        # operator-provided guidance lands in the bump file BEFORE
         # step 1 — the canonical bump channel (ReActAgent._check_bump consumes
         # it at the start of each step), so a pre-seeded-recon target starts
         # at the analysis tools instead of re-running the recon sweep.
@@ -3781,7 +3756,7 @@ def run_agent_hunt(
             Path(bump_path).write_text(operator_bump + "\n",
                                        encoding="utf-8")
 
-        # ── v2.3.0 Component 4: ephemeral <=4 KB per-endpoint workers ──────
+        # ── Ephemeral <=4 KB per-endpoint workers ──────────────────────
         # When recon_truth.json exists for the target, sweep prioritized
         # endpoints in fresh isolated histories BEFORE the main loop; only
         # structured candidates survive (findings_candidates.json).
@@ -3811,15 +3786,14 @@ def run_agent_hunt(
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _agent_preflight_backend(args, resolved_provider: str | None = None) -> None:
-    """v2.1.4 Bug #10, updated for v2.3.0: fail fast (exit 1, no traceback)
-    when the configured backend cannot possibly start — BEFORE run_agent_hunt
-    creates the session directory.
+    """Fail fast (exit 1, no traceback) when the configured backend cannot
+    possibly start — BEFORE run_agent_hunt creates the session directory.
 
-    v2.3.0 contract change: the builtin ReAct loop no longer needs the
-    `ollama` pip package at all (REST /api/chat). The package is only
-    mandatory for the --langgraph backend (langchain-ollama). When the
-    resolved provider is a cloud provider, the API key was already validated
-    by resolve_provider_config() in main()."""
+    The builtin ReAct loop needs no `ollama` pip package at all
+    (REST /api/chat). The package is only mandatory for the --langgraph
+    backend (langchain-ollama). When the resolved provider is a cloud
+    provider, the API key was already validated by resolve_provider_config()
+    in main()."""
     if getattr(args, "langgraph", False):
         if not _LANGGRAPH_OK:
             print(f"{RED}[Agent] LangGraph backend requested but not installed.{NC}")
@@ -3847,9 +3821,10 @@ def _agent_preflight_backend(args, resolved_provider: str | None = None) -> None
 
 
 def _probe_ollama_server() -> None:
-    """One short REST probe so an unreachable Ollama server fails HERE (before
-    the session dir exists) with the fix, instead of mid-startup inside
-    run_agent_hunt. v2.3.0: plain HTTP GET /api/tags — no ollama package."""
+    """One short REST probe so an unreachable Ollama server fails HERE
+    (before the session dir exists) with an actionable fix, instead of
+    mid-startup inside run_agent_hunt. Plain HTTP GET /api/tags — no
+    ollama package required."""
     host = os.environ.get("OLLAMA_HOST", OLLAMA_HOST)
     try:
         import requests as _rq  # noqa: PLC0415 - core dep, always present
@@ -3863,14 +3838,14 @@ def _probe_ollama_server() -> None:
 
 
 def _resolve_ollama_model_or_fail(provider_cfg: dict) -> str:
-    """Fix 2 (v2.3.0): an unresolved/empty Ollama model must fail fast.
+    """An unresolved/empty Ollama model must fail fast.
 
     When no model came from -m/--model, BRAIN_MODEL, or the saved config,
-    auto-discover one via GET /api/tags. An EMPTY result used to flow into
-    the loop as model="" → Ollama answered HTTP 400 {"error": "model is
-    required"} while the run still exited 0. Now: no models → ONE actionable
-    line (`ollama pull <model>` / `rhodawk setup`) and exit 1 BEFORE any
-    session directory exists. Returns the picked model on success."""
+    auto-discover one via GET /api/tags. No models → ONE actionable line
+    (`ollama pull <model>` / `rhodawk setup`) and exit 1 BEFORE any session
+    directory exists — an empty model string would only surface as an
+    Ollama HTTP 400 {"error": "model is required"} after the loop booted.
+    Returns the picked model on success."""
     model = str(provider_cfg.get("model") or "").strip()
     if model:
         return model
@@ -3905,7 +3880,7 @@ def _resolve_ollama_model_or_fail(provider_cfg: dict) -> str:
     return picked
 
 
-# ── v2.3.0 Component 5: signed --scope / --proxy / --sandbox helpers ─────────
+# ── Signed --scope / --proxy / --sandbox helpers ──────────────────────────
 
 _METADATA_HOSTS = ("169.254.169.254", "metadata.google.internal",
                    "fd00:ec2::254", "fe80::",)
@@ -4020,24 +3995,22 @@ def _load_scope_from_manifest(scope_value: str, target: str):
             f"target {target} resolves to a cloud-metadata / link-local address "
             f"({', '.join(_METADATA_HOSTS[:2])}, fe80::/10, ...) — refused")
     # Auto-populate max_rps from the manifest for every child scanner.
-    # Live-QA fix (PR #55): ProjectDiscovery httpx -rate-limit and ffuf -rate
-    # are Go flag INTS — a float string ("5.0", str(manifest.max_rps)) failed
-    # with `invalid value "5.0" for flag -rate-limit: parse error` and zeroed
-    # the live-host count of every scoped agent run. Export an integer
-    # ceiling (>= 1); the float precision stays on manifest.max_rps for
-    # Python-internal limiters that read it directly.
-    # Worker-scope seam (live ephemeral-worker fix): the manifest was verified
-    # IN-PROCESS only, so every scanner subprocess spawned via
-    # safe_scanner_env() (a copy of os.environ) resolved no manifest and the
-    # shell gate fail-closed with `no compiled scope manifest resolved for
-    # target '<none>'` (list-mode calls like `param_discovery.sh -l` pass an
-    # empty target too). Export the VERIFIED path — the verified authority
-    # outranks any inherited env value, the same contract engine.py uses for
-    # its children (`child_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path`) —
-    # plus the normalized run target so _scope_gate.sh resolution and audit
-    # rows never operate on an empty target. No security change: the path
-    # exported here is the one that already passed SHA-256 + membership +
-    # metadata checks above.
+    # ProjectDiscovery httpx -rate-limit and ffuf -rate are Go flag INTS —
+    # export an integer ceiling (>= 1), since a float string ("5.0") is a
+    # `parse error` that zeroes the live-host count of every scoped agent
+    # run. The float precision stays on manifest.max_rps for Python-internal
+    # limiters that read it directly.
+    # Worker-scope seam: export the VERIFIED manifest path so every scanner
+    # subprocess spawned via safe_scanner_env() (a copy of os.environ)
+    # resolves the same manifest the in-process checks above verified — the
+    # verified authority outranks any inherited env value, the same contract
+    # engine.py uses for its children
+    # (`child_env["RHODAWK_SCOPE_MANIFEST"] = manifest_path`) — plus the
+    # normalized run target so _scope_gate.sh resolution and audit rows
+    # never operate on an empty target (list-mode calls like
+    # `param_discovery.sh -l` pass an empty target too). No security change:
+    # the path exported here is the one that already passed SHA-256 +
+    # membership + metadata checks above.
     os.environ["RHODAWK_SCOPE_MANIFEST"] = str(manifest_path)
     os.environ.setdefault("RHODAWK_TARGET", str(target or "").strip())
     os.environ.setdefault(
@@ -4105,7 +4078,7 @@ def _start_sandbox_enclave(scope_value: str, target: str):
 
 
 def _verify_sandbox_audit_chain(session) -> None:
-    """v2.3.3 (Issue 2): best-effort audit_chain.jsonl verification AFTER
+    """best-effort audit_chain.jsonl verification AFTER
     teardown, before the agent returns — a tampered ledger must be visible
     on the exact run that produced it, never only on a later
     `rhodawk proxy status`. Never raises (best-effort by contract)."""
@@ -4166,14 +4139,12 @@ class EnclaveToolRunner:
             return f"SKIPPED in sandbox: {tool_name} has no enclave mapping"
         cmd = ["rhodawk", phase, str(domain),
                "--scope-manifest", "/etc/rhodawk/compiled_scope.json",
-               # PR48 (fix 2): the in-enclave stage runs SCANNERS ONLY
+               # the in-enclave stage runs SCANNERS ONLY
                # (--scan-only — the same split `rhodawk recon --sandbox` /
                # `rhodawk hunt --sandbox` use). Without it the runner-side
-               # pipeline still invoked brain.py, which tried the LLM
-               # provider INSIDE the air-gapped container ("[Brain] Ollama
-               # connection failed (http://localhost:11434): Connection
-               # refused" → "[!] No LLM provider available") — LLM reasoning
-               # stays host-side by construction.
+               # pipeline would invoke brain.py, which would try the LLM
+               # provider INSIDE the air-gapped container and fail — LLM
+               # reasoning stays host-side by construction.
                "--scan-only"]
         # extra_env=None: the runner gets NO host environment — provider API
         # keys cannot enter the untrusted container by construction.
@@ -4187,19 +4158,17 @@ class EnclaveToolRunner:
 
 
 def _load_credential_vault() -> None:
-    """BUG-004 (v2.3.3 QA): load the shared managed credential vault.
+    """Load the shared managed credential vault.
 
-    rhodawk-agent used to read os.environ / config.json only — API keys
-    saved in the managed credential vault ($RHODAWK_HOME/.env) were
-    invisible to the agent while every `rhodawk` subcommand loads them via
-    engine.py's 4-tier loader (env -> $RHODAWK_CREDENTIALS_FILE ->
-    $RHODAWK_HOME/.env). This calls the SAME shared loader
-    (tools.credentials.load_credentials), non-interactive, honoring
-    $RHODAWK_HOME isolation (the loader reads ONLY the vault under
-    $RHODAWK_HOME — never a path outside it). Explicit env vars keep
-    priority (tier 1), blank KEY="" entries are ignored, permissions are
-    auto-tightened (dir 0700 / file 0600), and a vault failure must never
-    kill the agent."""
+    rhodawk-agent loads API keys through the SAME shared loader every
+    `rhodawk` subcommand uses (engine.py's 4-tier loader:
+    env -> $RHODAWK_CREDENTIALS_FILE -> $RHODAWK_HOME/.env), so keys saved
+    in the managed credential vault are visible to the agent too. The call
+    is non-interactive, honoring $RHODAWK_HOME isolation (the loader reads
+    ONLY the vault under $RHODAWK_HOME — never a path outside it). Explicit
+    env vars keep priority (tier 1), blank KEY="" entries are ignored,
+    permissions are auto-tightened (dir 0700 / file 0600), and a vault
+    failure must never kill the agent."""
     try:
         from rhodawk.tools.credentials import load_credentials  # noqa: PLC0415
     except ImportError:
@@ -4249,7 +4218,7 @@ Token budget:
   RHODAWK_MAX_DAILY_COST_USD=2.50 rhodawk-agent --target example.com
 """
     )
-    # v2.1.2 CLI polish: `rhodawk-agent --version` / `-V` prints
+    # CLI polish: `rhodawk-agent --version` / `-V` prints
     # `rhodawk-agent <version>` and exits 0. The version string is sourced
     # live from rhodawk.__version__ (never hardcoded), with an
     # importlib.metadata fallback for bare-checkout launches.
@@ -4263,7 +4232,7 @@ Token budget:
         except Exception:
             pass
         if not _agent_version:
-            # QA Batches 1-5: bare-checkout SCRIPT mode (python3
+            # bare-checkout SCRIPT mode (python3
             # rhodawk/agent.py --version) keeps __init__.py beside this file
             # even though the package is not importable — read the literal
             # before "unknown" so --version never lies about itself.
@@ -4295,7 +4264,7 @@ Token budget:
     parser.add_argument("--exclude-domain", "-x", action="append", default=[],
                         help="Domain pattern excluded by the program despite matching "
                              "--domain, e.g. blog.target.com. Repeat or comma-separate.")
-    # ── v2.3.0 Component 5: signed containment wiring ─────────────────────
+    # ── Signed containment wiring ────────────────────────────────────
     parser.add_argument("--scope", type=str, default=None,
                         help="Compiled scope authority: program handle or path to "
                              "compiled_scope.json. Verified (SHA-256, require_valid_hash) "
@@ -4310,7 +4279,7 @@ Token budget:
                         help="Execute scanner tools INSIDE the 3-plane Docker enclave "
                              "(host-LLM / enclave-tool isolation: provider API keys never "
                              "enter the container). Requires the [proxy] extra + Docker.")
-    # ── v2.3.0 Component 2: multi-provider flags ──────────────────────────
+    # ── Multi-provider flags ──────────────────────────────────────────
     parser.add_argument("--provider", "-p", type=str, default=None,
                         help="LLM provider (ollama, nvidia, openai, openrouter, groq, "
                              "deepseek, grok, cerebras, mistral, litellm, orcarouter, "
@@ -4323,13 +4292,13 @@ Token budget:
     parser.add_argument("--reasoning-model", type=str, default=None,
                         help="Tier-2 model for high-signal hypothesis synthesis over "
                              "<=4KB endpoint summaries (workhorse model handles routine turns)")
-    # ── v2.3.0 Component 3: token budget ──────────────────────────────────
+    # ── Token budget ──────────────────────────────────────────────────
     parser.add_argument("--max-cost-usd", type=float,
                         default=None,
                         help="Hard daily token budget per target in USD (default 5.00; "
                              "env RHODAWK_MAX_DAILY_COST_USD). The pre-turn circuit "
                              "breaker halts with exit 4 BEFORE any over-budget LLM call.")
-    # ── v2.3.0 Component 4: ephemeral workers ─────────────────────────────
+    # ── Ephemeral workers ─────────────────────────────────────────────
     parser.add_argument("--endpoint-budget", type=int, default=8,
                         help="Turns per ephemeral per-endpoint worker (default 8; 0 "
                              "disables the per-endpoint sweep)")
@@ -4344,11 +4313,11 @@ Token budget:
     args = parser.parse_args()
 
     if args.list_models:
-        # v2.3.0: provider-aware listing over REST — preserves the Ollama
+        # provider-aware listing over REST — preserves the Ollama
         # listing behavior without requiring the ollama package.
-        # B6-04: an unreachable provider or an HTTP 401 used to print
-        # "Available models via <provider> (0):" and exit 0 — the failure
-        # reason is now surfaced and the exit code is 1.
+        # An unreachable provider or an HTTP 401 surfaces the failure
+        # reason and exits 1 — never a silent "Available models via
+        # <provider> (0):" with exit 0.
         _list_error = None
         try:
             if _PROVIDERS_OK:
@@ -4383,12 +4352,11 @@ Token budget:
 
     if args.bump:
         session_dir, message = args.bump
-        # B6-01: a typo'd/nonexistent session dir used to crash with a raw
-        # FileNotFoundError traceback at write_text(). Validate first —
-        # clean exit 2, zero traceback.
-        # B-7 (v2.3.3 QA): an EMPTY session_dir used to slip past the is_dir
-        # check (Path("") == "." — the CWD) and silently drop agent_bump.txt
-        # into whatever directory the operator happened to be in.
+        # Validate before writing. A typo'd/nonexistent session dir must
+        # exit 2 cleanly — never a raw FileNotFoundError traceback at
+        # write_text(). An EMPTY session_dir must be refused too:
+        # Path("") == "." (the CWD) would silently drop agent_bump.txt into
+        # whatever directory the operator happens to be in.
         if not str(session_dir).strip():
             print(f"{RED}[Agent] Empty session directory argument.{NC}")
             print(f"{YELLOW}[Agent] Pass the run's session directory (printed "
@@ -4413,10 +4381,10 @@ Token budget:
         return
 
     if args.resume and not args.target:
-        # B6-04: README Workflow 4 runs `rhodawk-agent --resume <id>` without
-        # --target; the old flow dumped the entire --help screen and exited 1.
-        # Resolve the session from $RHODAWK_HOME/recon/*/sessions/<id> and
-        # infer the target when it matches exactly one run.
+        # `rhodawk-agent --resume <id>` runs without --target (README
+        # Workflow 4). Resolve the session from
+        # $RHODAWK_HOME/recon/*/sessions/<id> and infer the target when it
+        # matches exactly one run.
         _home = Path(os.environ.get("RHODAWK_HOME", "").strip()
                      or (Path.home() / ".rhodawk")).expanduser()
         _recon_root = _home / "recon"
@@ -4447,13 +4415,13 @@ Token budget:
         parser.print_help()
         sys.exit(1)
 
-    # ── Fix 1 (v2.3.0): unconditional cloud-metadata pre-flight block ─────
+    # ── Unconditional cloud-metadata pre-flight block ──────────────
     # 169.254.0.0/16 / fe80::/10 / fd00:ec2::254 / metadata.google.internal
     # are NEVER valid hunting targets. The check runs HERE — before provider
     # resolution, the backend probe and any session directory — whether
-    # --scope / -d was passed or not (the scope-path check inside
-    # _load_scope_from_manifest alone left the no-scope path wide open).
-    # Refusal = audit row + SCOPE REFUSED line + exit 3.
+    # --scope / -d was passed or not, so the no-scope path is covered too
+    # (the scope-path check inside _load_scope_from_manifest alone would
+    # miss it). Refusal = audit row + SCOPE REFUSED line + exit 3.
     if _is_metadata_target(args.target):
         _audit_scope_event(args.target,
                            "cloud metadata / link-local target blocked "
@@ -4466,7 +4434,7 @@ Token budget:
               f"refused before any session state was created.{NC}")
         sys.exit(3)
 
-    # ── v2.3.0: provider resolution + key validation BEFORE session state ─
+    # ── Provider resolution + key validation BEFORE session state ──────
     if not _PROVIDERS_OK:
         print(f"{RED}[Agent] agent_providers unavailable — `requests` is a core "
               f"dependency; reinstall the package (pip install requests).{NC}")
@@ -4486,7 +4454,7 @@ Token budget:
         print(f"{DIM}[Agent] Provider: {provider_cfg['provider']} "
               f"(model: {provider_cfg['model']}, {key_note}){NC}", flush=True)
 
-    # ── v2.3.0: budget default (env RHODAWK_MAX_DAILY_COST_USD) ───────────
+    # ── Budget default (env RHODAWK_MAX_DAILY_COST_USD) ─────────────────
     try:
         max_cost_usd = float(
             args.max_cost_usd
@@ -4501,7 +4469,7 @@ Token budget:
               f"(must be > 0).{NC}")
         sys.exit(2)
 
-    # ── v2.3.0 Component 5: --scope / --proxy / --sandbox, fail-closed ────
+    # ── --scope / --proxy / --sandbox, fail-closed ─────────────────────
     # SECURITY GATES FIRST: signed-scope verification (exit 3 + audit row)
     # and containment wiring run BEFORE the LLM backend reachability probe —
     # a broken scope must surface as a scope refusal, never hide behind a
@@ -4533,12 +4501,11 @@ Token budget:
                     print(f"{YELLOW}[Agent] Fix the --domain/--exclude-domain patterns "
                           f"and retry.{NC}")
                     sys.exit(2)
-                # B6-02: -d/-x IS a scope authority — enforce it on the
-                # target PRE-FLIGHT exactly like a signed --scope manifest
-                # does (audit row + SCOPE REFUSED + exit 3). The old flow
-                # built the checker but never checked args.target with it,
-                # so `-d '*.lab.local' -x admin.lab.local` happily connected
-                # to the LLM and started a session for an excluded target.
+                # -d/-x IS a scope authority — enforce it on the target
+                # PRE-FLIGHT exactly like a signed --scope manifest does
+                # (audit row + SCOPE REFUSED + exit 3): the checker must be
+                # applied to args.target, not just built — an excluded
+                # target must never reach the LLM or start a session.
                 _expl = scope_checker.explain(args.target)
                 if not _expl.get("in_scope"):
                     _reason = str(_expl.get("reason") or "out of scope")
@@ -4553,7 +4520,7 @@ Token budget:
             elif excludes:
                 # Exclude-only (no allowlist): tool traffic stays fail-closed
                 # below, but an explicitly EXCLUDED target must still be
-                # refused up front (B6-02) instead of reaching the provider.
+                # refused up front instead of reaching the provider.
                 try:
                     _excl_checker = ScopeChecker(
                         domains=[args.target],
@@ -4594,29 +4561,28 @@ Token budget:
     # target can never leak into a child environment.
     os.environ.setdefault("RHODAWK_TARGET", str(args.target or "").strip())
 
-    # v2.1.4 Bug #10 (backend probe now AFTER the security gates): check the
+    # Backend probe runs AFTER the security gates: check the
     # LLM backend BEFORE creating any session state — startup failures print
     # ONE actionable line and exit 1, with no traceback and no session
     # directory left behind.
     _agent_preflight_backend(args, resolved_provider=provider_cfg["provider"])
 
-    # ── Fix 2 (v2.3.0): empty/unresolved Ollama model fails fast ──────────
+    # ── Empty/unresolved Ollama model fails fast ─────────────────────
     # Auto-discovery via /api/tags; empty result → actionable error + exit 1
-    # BEFORE any session directory exists or Step 1 begins (the old behavior
-    # booted the loop with model="" and exited 0 after an HTTP 400).
+    # BEFORE any session directory exists or Step 1 begins (Ollama would
+    # reject model="" with HTTP 400).
     if provider_cfg["provider"] == "ollama":
         provider_cfg["model"] = _resolve_ollama_model_or_fail(provider_cfg)
 
     if args.sandbox:
         try:
             sandbox_ctx = _start_sandbox_enclave(args.scope, args.target)
-            # v2.3.3 (live-VPS Issues 1+2): keep the TYPED session and its
-            # str handle apart. Interpolating the EnclaveSession object used
-            # to repr() the compose env (host LLM/platform API keys) into the
-            # startup banner, and passing the object where a handle string
-            # was expected crashed every tool call with
-            # [Errno 36] File name too long and skipped teardown
-            # (orphaned containers).
+            # Keep the TYPED session and its str handle apart. The
+            # EnclaveSession object must never be interpolated into the
+            # startup banner (repr() would leak the compose env — host
+            # LLM/platform API keys) nor passed where a handle string is
+            # expected (tool calls would crash with [Errno 36] File name too
+            # long and skip teardown, orphaning the containers).
             orch, enclave_session = sandbox_ctx
             enclave_handle = enclave_session.handle
             sandbox_runner = EnclaveToolRunner(orch, enclave_handle)
@@ -4631,19 +4597,19 @@ Token budget:
             print(f"{RED}[Agent] SANDBOX REFUSED: {exc}{NC}")
             sys.exit(1)
 
-    # ── v2.3.0 Component 3: token ledger for this target ──────────────────
+    # ── Token ledger for this target ──────────────────────────────────────
     telemetry_ledger = None
     if _TELEMETRY_OK:
         try:
-            # Fix 3: key the ledger bucket on the SAME shared slug as the
+            # key the ledger bucket on the SAME shared slug as the
             # recon/session tree (127.0.0.1:18080 → 127.0.0.1_18080).
             telemetry_ledger = TokenLedger(_target_fs_slug(args.target))
         except Exception:  # noqa: BLE001 - telemetry is best-effort
             telemetry_ledger = None
 
-    # v2.3.3 (Issue 2): when --sandbox is active, SIGTERM joins SIGINT in
+    # when --sandbox is active, SIGTERM joins SIGINT in
     # raising KeyboardInterrupt so the finally block below ALWAYS tears the
-    # enclave down (a plain `kill` used to bypass the teardown path and
+    # enclave down (a plain `kill` would bypass the teardown path and
     # orphan both enclave containers). Handlers are restored afterwards.
     _prev_agent_handlers = None
     if sandbox_ctx is not None:
@@ -4679,7 +4645,7 @@ Token budget:
             sandbox_runner=sandbox_runner,
         )
     except BudgetExceededError as exc:
-        # v2.3.0 Component 3: the budget circuit breaker can fire from the
+        # The budget circuit breaker can fire from the
         # ephemeral worker sweep before run() installs its own handler. The
         # checkpoint is already on disk; halt with exit 4 — never send the
         # over-budget LLM call.
@@ -4688,7 +4654,7 @@ Token budget:
               f"24h window drains or raise --max-cost-usd.{NC}")
         sys.exit(4)
     except (RuntimeError, ImportError, ConnectionError, OSError) as exc:
-        # v2.1.4 Bug #10: backend/startup failures surface as ONE concise,
+        # backend/startup failures surface as ONE concise,
         # actionable line — never a raw Python traceback (exit 1).
         print(f"{RED}[Agent] Startup failure: {exc}{NC}")
         print(f"{YELLOW}[Agent] Fix the backend and retry "
@@ -4697,7 +4663,7 @@ Token budget:
     finally:
         # --sandbox clean teardown on exit, max-steps, budget halt (exit 4),
         # unhandled exception AND on SIGINT/SIGTERM (both raise
-        # KeyboardInterrupt through the call above). v2.3.3 (Issue 2): the
+        # KeyboardInterrupt through the call above). The
         # teardown receives the TYPED EnclaveSession (down() coerces it) and
         # the audit_chain.jsonl is verified before the process returns.
         if _prev_agent_handlers is not None:
@@ -4718,9 +4684,9 @@ Token budget:
             _verify_sandbox_audit_chain(sandbox_ctx[1])
 
     if result.get("status") == "budget_halted":
-        # v2.3.0 Component 3: clean budget halt — exit 4, checkpoint already
+        # Clean budget halt — exit 4, checkpoint already
         # written (agent_session.json + findings_candidates.json).
-        # Fix 5 (v2.3.0): show the REAL rolling 24h spend from the budget
+        # Show the REAL rolling 24h spend from the budget
         # breaker (never the run-scoped $0.0000), and format small non-zero
         # thresholds with up to 6 decimals so 0.000001 doesn't print as 0.00.
         spent = result.get("budget_spent_24h_usd")

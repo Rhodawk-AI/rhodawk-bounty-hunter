@@ -1,4 +1,4 @@
-"""QA Stage-1 regression tests (Bugs 1-4 of the pre-release QA round).
+"""regression tests (Bugs 1-4 of the pre-release QA round).
 
 Bugs covered here (the npm-wrapper and credential-vault halves live in
 test_packaging_wrapper.py / test_credentials.py):
@@ -125,7 +125,7 @@ def test_doctor_probe_llm_flag_still_runs_live_probe(keyless_doctor_env,
 
 def test_doctor_strict_exits0_on_clean_keyless_install(keyless_doctor_env,
                                                        capsys):
-    """QA Stage-1 (Bug 3B): Managed Chromium, PDCP_API_KEY, CHAOS_API_KEY,
+    """(Bug 3B): Managed Chromium, PDCP_API_KEY, CHAOS_API_KEY,
     blank platform credentials and the optional --rtw-deps capabilities are
     [SKIP] rows on a keyless install — --strict must exit 0."""
     engine = keyless_doctor_env
@@ -250,7 +250,7 @@ def test_capabilities_state_files_written_0600(tmp_path, monkeypatch):
 
 
 def test_rtwdeps_refresh_preserves_chromium_path(tmp_path, monkeypatch):
-    """Fix 1 (QA Stage 2-4, S3): install_tools.sh --browser records
+    """S3): install_tools.sh --browser records
     chromium_path in capabilities.json; a later `install_tools.sh
     --rtw-deps` run (capability_registry rebuild) must NOT wipe it. The
     rebuild is read-modify-write: foreign keys survive, capability IDs are
@@ -293,10 +293,10 @@ def test_rtwdeps_refresh_preserves_chromium_path(tmp_path, monkeypatch):
     assert stat.S_IMODE(os.stat(caps_path).st_mode) == 0o600
 
 
-# ── Fix 3: env-only capability gaps point at rhodawk setup, not installers ────
+# ── env-only capability gaps point at rhodawk setup, not installers ───────────
 
 def test_missing_reason_differentiates_tools_from_env():
-    """Fix 3 (QA Stage 2-4): --install-capability / --rtw-deps cannot set an
+    """install-capability / --rtw-deps cannot set an
     env key — an env-only gap must direct to exports / `rhodawk setup`."""
     sys.path.insert(0, str(REPO / "rhodawk" / "tools"))
     try:
@@ -322,7 +322,7 @@ def test_missing_reason_differentiates_tools_from_env():
 
 
 def test_doctor_capabilities_row_env_only_hint(keyless_doctor_env, capsys):
-    """Fix 3: with every backing binary installed and only PDCP_API_KEY /
+    """with every backing binary installed and only PDCP_API_KEY /
     CHAOS_API_KEY missing, the doctor capabilities row directs to
     `rhodawk setup` / exports — never to --rtw-deps."""
     engine = keyless_doctor_env

@@ -536,7 +536,7 @@ def print_summary():
 
 def main():
     parser = argparse.ArgumentParser(description="HackerOne Cross-User IDOR Scanner")
-    # Audit R-08: tokens arrive via the environment (RHODAWK_H1_TOKEN_A/B) so
+    # Tokens arrive via the environment (RHODAWK_H1_TOKEN_A/B) so
     # they never sit on a command line visible in `ps`; argv still works for
     # interactive use.
     parser.add_argument("--token-a", default=os.environ.get("RHODAWK_H1_TOKEN_A"),
@@ -563,7 +563,7 @@ def main():
         return n not in skip
 
     print("HackerOne IDOR Scanner")
-    # Audit R-08: never print token material (not even a prefix) — stdout may
+    # Never print token material (not even a prefix) — stdout may
     # be tee'd into a findings log.
     print("Token A: set (value masked)")
     print("Token B: set (value masked)")

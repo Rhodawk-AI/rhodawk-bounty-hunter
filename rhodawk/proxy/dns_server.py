@@ -1,4 +1,4 @@
-"""dns_server.py — Plane 2 scoped DNS forwarder (v2.2.0, pure stdlib).
+"""dns_server.py — Plane 2 scoped DNS forwarder (pure stdlib).
 
 A clean asyncio RFC 1035 stub-resolver forwarder that shares the EXACT
 ``ProxyPolicyEngine`` + ``DnsGuard`` + ``AuditChainWriter`` instances as

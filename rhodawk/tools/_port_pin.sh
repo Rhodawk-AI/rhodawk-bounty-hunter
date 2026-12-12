@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # =============================================================================
-# _port_pin.sh — port-scope bleed guard for the recon pipeline (v2.3.2, fix 13)
+# _port_pin.sh — port-scope bleed guard for the recon pipeline
 #
 # Sourced (never executed) by recon_engine.sh. When the target carries an
 # EXPLICIT port (scheme://host:port or host:port), the probe/live corpus must

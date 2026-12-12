@@ -33,7 +33,7 @@ Keyless tools (zero credentials): h1scope, bounty-targets-data.
        -> ~/.rhodawk/.env (or $RHODAWK_HOME/.env when $RHODAWK_HOME is set)
      There is NO host-level fallback: the retired /root/.secrets/h1_api
      path (and any other hardcoded /root/ credential path) is never read.
-     QA Stage-1 (S2 isolation leak): with $RHODAWK_HOME explicitly set the
+     (S2 isolation leak): with $RHODAWK_HOME explicitly set the
      loaders read ONLY $RHODAWK_HOME/.env plus explicit env vars /
      $RHODAWK_CREDENTIALS_FILE — never ~/.rhodawk/.env or a pwd home path.
   3. Only non-empty values are exported into os.environ — blank `KEY=""`
@@ -176,7 +176,7 @@ CREDENTIAL_GROUPS = [
              "desc": "Groq free-tier API key"},
             {"var": "DEEPSEEK_API_KEY", "secret": True,
              "desc": "DeepSeek API key"},
-            # v2.3.2 (fix 17): the setup wizard saves these into config.json
+            # the setup wizard saves these into config.json
             # / the vault, but the doctor row only knew the five above — a
             # fully-configured NVIDIA NIM setup reported "SKIPPED (blank)".
             {"var": "NVIDIA_API_KEY", "secret": True,
@@ -209,13 +209,13 @@ KEYLESS_TOOLS = [
 ALL_MANAGED_VARS = [f["var"] for g in CREDENTIAL_GROUPS for f in g["fields"]]
 
 # ---------------------------------------------------------------------------
-# Scanner child-env redaction (mission fix 4).
+# Scanner child-env redaction.
 #
 # load_credentials() exports vault values into os.environ so the Python-side
 # consumers (scope compiler, MCP servers, brain) can read them. Every scanner
-# child, however, inherits that environment too — a live repro on this HEAD
-# showed an exported H1_API_TOKEN inside a stubbed subfinder's env during a
-# plain `rhodawk recon example.com`. The contract below strips vault secrets
+# child, however, inherits that environment too, so an exported
+# H1_API_TOKEN would reach even a stubbed subfinder during a plain
+# `rhodawk recon example.com`. The contract below strips vault secrets
 # from scanner children while KEEPING:
 #   - PDCP_API_KEY / CHAOS_API_KEY — recon binaries (subfinder, chaos)
 #     legitimately consume these at runtime; stripping them would degrade
@@ -238,7 +238,7 @@ EXTRA_LLM_SECRET_VARS = (
 # Common developer/VCS/cloud/registry credentials that live in the operator
 # shell environment (GITHUB_TOKEN for gh, AWS keys for terraform/awscli,
 # registry publish tokens, ...). None of them is a recon-provider input, so
-# none of them may reach a scanner subprocess (v2.0.7 §7): an exported
+# none of them may reach a scanner subprocess: an exported
 # GITHUB_TOKEN or AWS_SECRET_ACCESS_KEY inside a stubbed subfinder's env is
 # exactly the leak class the vault-strip contract exists to prevent.
 # PDCP_API_KEY / CHAOS_API_KEY (recon allowlist) and the RHODAWK_AUTH_*
@@ -249,8 +249,8 @@ EXTRA_DEV_CLOUD_SECRET_VARS = (
     "NPM_TOKEN", "PYPI_API_TOKEN", "TWINE_PASSWORD",
 )
 
-# v2.0.8 final audit sweep (REALITY_CHECK_AUDIT.md §3.1): the explicit sets
-# above can never cover secret env vars an operator exports that the vault
+# The explicit sets above can never cover secret env vars an operator exports
+# that the vault
 # does not know about (STRIPE_API_KEY, GITLAB_TOKEN, DB_PASSWORD,
 # UNLISTED_CORP_SECRET, ...). Any variable whose NAME carries a secret-like
 # suffix is therefore stripped by case-insensitive pattern too, closing the
@@ -272,7 +272,7 @@ SECRET_LIKE_SUFFIXES = (
 _SECRET_PATTERN_ALLOWLIST_EXACT = tuple(RECON_PROVIDER_KEYS)
 _SECRET_PATTERN_ALLOWLIST_PREFIXES = ("RHODAWK_AUTH_", "BBHUNT_AUTH_")
 
-# v2.1.0: proxy/CA transport wiring the runner images and
+# proxy/CA transport wiring the runner images and
 # --proxy runs depend on. None of these names carries a secret-like suffix
 # (so redact_env_for_scanners() already passes them through); they are pinned
 # here as an explicit exact-name allowlist so a FUTURE suffix (e.g. _PROXY)
@@ -309,7 +309,7 @@ def _matches_secret_pattern(name: str) -> bool:
 def secret_env_vars_to_strip() -> tuple:
     """Vault secret vars minus the recon-provider allowlist, plus the
     H1_TOKEN input alias (user:token), environment-only LLM keys, and the
-    common developer/VCS/cloud/registry tokens (v2.0.7 §7)."""
+    common developer/VCS/cloud/registry tokens."""
     strip = {f["var"] for g in CREDENTIAL_GROUPS for f in g["fields"]
              if f.get("secret")} - set(RECON_PROVIDER_KEYS)
     strip.add("H1_TOKEN")
@@ -322,7 +322,7 @@ def redact_env_for_scanners(env: dict) -> dict:
     """Return a copy of `env` safe to hand to a scanner subprocess.
 
     Vault/platform/LLM secrets are removed — both the explicit secret-name
-    sets and, since v2.0.8, ANY unlisted name carrying a secret-like suffix
+    sets and ANY unlisted name carrying a secret-like suffix
     (_API_KEY, _TOKEN, _SECRET, _PASSWORD, ..., case-insensitive — see
     SECRET_LIKE_SUFFIXES) — while everything else (PATH, scope wiring, auth
     session, recon-provider keys) passes through unchanged. The input dict is
@@ -333,13 +333,12 @@ def redact_env_for_scanners(env: dict) -> dict:
 
 
 def safe_scanner_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    """Single shared child-env builder for every scanner/tool spawn (B-1).
+    """Single shared child-env builder for every scanner/tool spawn.
 
-    The MCP adapters (tools/mcp run_recon/run_hunt) and the RTW delegation
-    used to pass os.environ.copy() to subprocesses unredacted, so vault /
-    platform / LLM secrets leaked to every child on those paths. Route ALL
-    spawns through here instead: redact_env_for_scanners() over a copy of
-    os.environ, then merge explicit child-only overrides.
+    Route ALL scanner/tool spawns through here: redact_env_for_scanners()
+    over a copy of os.environ (never a raw os.environ.copy(), which leaks
+    vault / platform / LLM secrets to every child), then merge explicit
+    child-only overrides.
 
     os.environ itself is never mutated — a later call in the same process
     must not observe an earlier child's overrides (e.g. RHODAWK_SCOPE_UNSAFE
@@ -356,13 +355,11 @@ STATUS_READY = "READY"
 STATUS_SKIPPED = "SKIPPED (blank)"
 STATUS_KEYLESS = "KEYLESS"
 
-# QA Stage-1 (S2 isolation leak): the legacy /root/.secrets/h1_api host
-# fallback was REMOVED. A hardcoded host credential path ignored $RHODAWK_HOME
-# entirely — `rhodawk doctor` under a scrubbed environment (env -i, isolated
-# empty $RHODAWK_HOME) still loaded the host's H1_USERNAME/H1_API_TOKEN as
-# [PASS] READY. Credentials now come ONLY from explicit env vars,
+# Credentials come ONLY from explicit env vars,
 # $RHODAWK_CREDENTIALS_FILE, and the managed vault ($RHODAWK_HOME/.env, or
-# ~/.rhodawk/.env when $RHODAWK_HOME is unset).
+# ~/.rhodawk/.env when $RHODAWK_HOME is unset) — never a hardcoded host
+# path such as /root/.secrets/h1_api, which ignores $RHODAWK_HOME and
+# defeats isolated/scrubbed environments (env -i, empty $RHODAWK_HOME).
 
 H1_VERIFY_URL = "https://api.hackerone.com/v1/hackers/me/reports?page%5Bsize%5D=1"
 
@@ -372,10 +369,10 @@ H1_VERIFY_URL = "https://api.hackerone.com/v1/hackers/me/reports?page%5Bsize%5D=
 def vault_dir() -> Path:
     """Managed-vault data home: $RHODAWK_HOME when set, else ~/.rhodawk.
 
-    Same RHODAWK_HOME contract as engine._data_home() and hunt._bh_home()
-    (Layer 2 hardening): blank-container and multi-target testing set
-    RHODAWK_HOME to isolate every runtime write; the vault helpers
-    previously ignored it and kept resolving Path.home() / ".rhodawk".
+    Same RHODAWK_HOME contract as engine._data_home() and hunt._bh_home():
+    blank-container and multi-target testing set
+    RHODAWK_HOME to isolate every runtime write, and the vault honors it
+    the same way.
     """
     ensure_home_migrated()
     env = get_env("RHODAWK_HOME")
@@ -392,11 +389,11 @@ def vault_env_file() -> Path:
 def _stdin_isatty() -> bool:
     """TTY probe (isolated so tests can force the interactive branch).
 
-    QA Stage 2-4 (Fix 4A): BOTH ends must be a TTY. `./install.sh ... >
-    install.log` with a TTY stdin and a piped stdout used to pass the old
-    stdin-only check, launch the wizard, and hang forever on the first
-    prompt — the wizard's interactive I/O contract needs a real terminal on
-    both sides (sys.stdin.isatty() and sys.stdout.isatty())."""
+    A): BOTH ends must be a TTY. `./install.sh ... >
+    install.log` with a TTY stdin and a piped stdout must NOT launch the
+    wizard — the wizard's interactive I/O contract needs a real terminal on
+    both sides (sys.stdin.isatty() and sys.stdout.isatty()) or the first
+    prompt would hang forever."""
     try:
         return bool(sys.stdin and sys.stdin.isatty()
                     and sys.stdout and sys.stdout.isatty())
@@ -517,7 +514,7 @@ def _resolve_all() -> tuple[dict[str, str], list[str]]:
 
     _derive_h1_pair(values)
 
-    # Tier 2b (v2.3.2, fix 17): config.json fallback. `rhodawk setup` saves
+    # Tier 2b: config.json fallback. `rhodawk setup` saves
     # LLM keys (NVIDIA_API_KEY, GROQ_API_KEY, ...) into $RHODAWK_HOME/
     # config.json — but status_rows() (doctor, --verify) only consulted env
     # + vault files, so `rhodawk providers` said "key set" while doctor
@@ -669,9 +666,9 @@ def write_env_file(values: dict[str, str], path: Path | None = None) -> Path:
     atomic: content lands in a freshly created 0600 temp file that is
     os.replace()d over the target, so a pre-existing loose-permission vault
     is never readable while partially rewritten, and the new file's 0600
-    mode is guaranteed even if the old file was looser (release audit R-14).
+    mode is guaranteed even if the old file was looser.
     Values containing newlines are rejected outright — one injected CR/LF
-    would smuggle an extra KEY=value line into the .env file (audit L-10)."""
+    would smuggle an extra KEY=value line into the .env file."""
     target = Path(path) if path is not None else vault_env_file()
     target.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(target.parent, 0o700)
@@ -743,8 +740,8 @@ def verify_h1_auth(username: str, token: str,
                        so the pair is genuinely bad;
       - "UNREACHABLE": a network-level failure (DNS, timeout, connection
                        refused). NO verdict is possible — an offline operator
-                       must not be locked out of working credentials (B-11:
-                       the old code collapsed this into "INVALID").
+                       must not be locked out of working credentials, so a
+                       network-level failure is never reported as INVALID.
 
     The Authorization header (which carries the secret) is never printed,
     logged, or included in error messages."""

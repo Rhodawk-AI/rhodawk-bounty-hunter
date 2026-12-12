@@ -1,5 +1,5 @@
-"""Tests for the ReAct-agent runtime's run_rtw_capability dispatch (Fix 3
-parity: runtime 2 of 4). The dispatcher must:
+"""Tests for the ReAct-agent runtime's run_rtw_capability dispatch (runtime
+2 of 4). The dispatcher must:
 
 - route run_rtw_capability through the same AutopilotGuard scope gate as every
   other network tool (fail-closed BLOCK with no checker, before the adapter);

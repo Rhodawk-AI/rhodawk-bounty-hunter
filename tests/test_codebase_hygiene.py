@@ -304,8 +304,7 @@ class TestDoctor:
         assert "Environment doctor" in proc.stdout
 
     def test_doctor_reports_missing_rtw_as_skip(self, tmp_path, monkeypatch):
-        # Updated by fix 6 (mission item 6), then by the QA Stage-1 strict
-        # fix (Bug 3): every delegated capability is optional, so an ABSENT
+        # Every delegated capability is optional, so an ABSENT
         # reconFTW checkout is informational [SKIP] — the native stack runs
         # fully without it and doctor --strict must exit 0 on a clean
         # keyless install. A present-but-broken checkout stays [WARN].
@@ -328,12 +327,11 @@ class TestDoctor:
         assert "export PDCP_API_KEY=" in proc.stdout
 
     def test_ci_workflow_template_and_gitignore_hygiene(self):
-        """The CI workflow lives directly at .github/workflows/ci.yml — the
-        duplicate docs/ template was retired in the v2.0.0 standalone
-        release. Keep the workflow content and .gitignore hygiene in
-        lockstep.
+        """The CI workflow lives directly at .github/workflows/ci.yml (no
+        duplicate docs/ template). Keep the workflow content and .gitignore
+        hygiene in lockstep.
 
-        CI matrix sync (780dabd refactor): the test must validate the
+        CI matrix sync: the test must validate the
         STRENGTHENED workflow shape, not the retired 3-file bash -n list —
         a 3-version Python matrix (3.10/3.11/3.12), the shell syntax gate
         over every tracked .sh via `git ls-files '*.sh' | xargs -r bash -n`

@@ -1,4 +1,4 @@
-"""socks_server.py — Plane 3 scoped SOCKS5 forwarder (v2.2.0, stdlib).
+"""socks_server.py — Plane 3 scoped SOCKS5 forwarder (stdlib).
 
 A clean asyncio RFC 1928 SOCKS5 server that shares the EXACT
 ``ProxyPolicyEngine`` + ``DnsGuard`` + ``AuditChainWriter`` instances as
@@ -163,11 +163,11 @@ class ScopedSOCKS5Server:
                 self.stats["bad_request"] += 1
                 await self._reply(writer, REP_GENERAL_FAILURE, ATYP_IPV4)
                 return
-            # P0-1 (v2.2.2): thread the client's StreamReader through to the
-            # relay — the StreamWriter passed here before has NO .read(), so
-            # the client->upstream pump raised AttributeError the instant
-            # L4_ALLOW fired and every allowed session died with a broken
-            # pipe before a single payload byte was forwarded.
+            # The relay needs the client's StreamReader (not just the
+            # StreamWriter, which has no .read()) — otherwise the
+            # client->upstream pump raises AttributeError the instant
+            # L4_ALLOW fires and every allowed session dies with a broken
+            # pipe before a single payload byte is forwarded.
             await self._connect_and_relay(reader, writer, host, port,
                                           client_addr)
         except (asyncio.TimeoutError, asyncio.IncompleteReadError,
@@ -305,9 +305,8 @@ class ScopedSOCKS5Server:
         finally:
             for task in (t1, t2):
                 task.cancel()
-            # P0-1 (v2.2.2): deterministic teardown closes BOTH ends — the
-            # client socket was previously left open on this path, and the
-            # pump sources were never the real client StreamReader.
+            # Deterministic teardown closes BOTH ends — the client and
+            # upstream sockets must never be left open on this path.
             for w in (client_writer, upstream_writer):
                 try:
                     w.close()

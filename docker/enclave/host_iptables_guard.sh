@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # host_iptables_guard.sh — optional host-side defense-in-depth for the
-# Air-gapped enclave (v2.1.0).
+# Air-gapped enclave.
 #
 # Even though pentest_net is `internal: true` (no gateway route), a
 # compromised container could still reach host-forwarded routes. This

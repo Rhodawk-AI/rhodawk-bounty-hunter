@@ -1,4 +1,4 @@
-"""v2.3.2 brain/CLI polish regression suite (batch 4).
+"""brain/CLI polish regression suite.
 
 Covers the live-VPS validate/triage failures and the CLI-UX polish batch:
 
@@ -73,7 +73,7 @@ class _StubLLM:
 
 
 # ─────────────────────────────────────────────────────────────────────
-# Fix 14a — reasoning budget + tolerant VERDICT parsing
+# reasoning budget + tolerant VERDICT parsing
 # ─────────────────────────────────────────────────────────────────────
 
 def test_reasoning_budget_floor():
@@ -130,7 +130,7 @@ def test_triage_finding_unknown_when_never_parsable(capsys):
 
 
 # ─────────────────────────────────────────────────────────────────────
-# Fix 14b — single print + fail-closed UNKNOWN in cmd_validate
+# single print + fail-closed UNKNOWN in cmd_validate
 # ─────────────────────────────────────────────────────────────────────
 
 def test_cmd_validate_prints_streamed_body_once(tmp_path, monkeypatch, capsys):
@@ -156,7 +156,7 @@ def test_cmd_validate_prints_streamed_body_once(tmp_path, monkeypatch, capsys):
 def test_cmd_validate_unknown_fails_closed_even_online(tmp_path, monkeypatch,
                                                        capsys):
     """The gate must exit non-zero on UNKNOWN regardless of provider state
-    (a truncated-but-enabled run used to fall through to exit 0)."""
+    (a truncated-but-enabled run must never fall through to exit 0)."""
     brain_mod._BRAIN_TELEMETRY["ledger"] = None
     b = _bare_brain()
     monkeypatch.setattr(engine_mod, "_get_brain", lambda: b)
@@ -170,7 +170,7 @@ def test_cmd_validate_unknown_fails_closed_even_online(tmp_path, monkeypatch,
 
 
 # ─────────────────────────────────────────────────────────────────────
-# Fix 15 — genuinely non-interactive setup
+# genuinely non-interactive setup
 # ─────────────────────────────────────────────────────────────────────
 
 def test_setup_flag_mode_skips_vault_wizard_on_real_tty(tmp_path):
@@ -203,7 +203,7 @@ def test_setup_flag_mode_skips_vault_wizard_on_real_tty(tmp_path):
 
 
 # ─────────────────────────────────────────────────────────────────────
-# Fix 16 — telemetry: clean --json + metered standalone gate
+# telemetry: clean --json + metered standalone gate
 # ─────────────────────────────────────────────────────────────────────
 
 def test_telemetry_json_parses_without_no_banner(tmp_path):
@@ -236,7 +236,7 @@ def test_standalone_validate_writes_metered_ledger_row(tmp_path, monkeypatch):
 
 
 # ─────────────────────────────────────────────────────────────────────
-# Fix 17 — credential source unification + doc drift
+# credential source unification + doc drift
 # ─────────────────────────────────────────────────────────────────────
 
 def test_doctor_llm_row_sees_config_json_nvidia_key(tmp_path, monkeypatch):

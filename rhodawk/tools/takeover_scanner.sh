@@ -34,7 +34,7 @@ done
 
 [ -z "$INPUT" ] || [ ! -s "$INPUT" ] && { err "subdomains file required and non-empty"; exit 2; }
 
-# ── Fail-closed scope gate (R-16) ────────────────────────────────────────────
+# ── Fail-closed scope gate ────────────────────────────────────────────
 # Same manifest contract as recon_engine.sh / vuln_scanner.sh: $RHODAWK_SCOPE_MANIFEST
 # or a resolvable compiled_scope.json must pass SHA-256 verification (a missing
 # or tampered manifest is exit 3 + JSONL audit), and the target must be inside
@@ -67,7 +67,7 @@ if _have dnsreaper; then
   log "dnsReaper on $(wc -l < "$INPUT" | tr -d ' ') subdomains..."
   dnsreaper file --file "$INPUT" --out "$OUT_DIR/dnsreaper.json" --out-format json 2>/dev/null || true
   if [ -s "$OUT_DIR/dnsreaper.json" ]; then
-    # Audit R-15: path via sys.argv[1], never interpolated into the code string
+    # Path via sys.argv[1], never interpolated into the code string
     n=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(len(d))" "$OUT_DIR/dnsreaper.json" 2>/dev/null || echo 0)
     [ "$n" -gt 0 ] && hit "dnsReaper: $n candidate(s)" || ok "dnsReaper: clean"
   fi

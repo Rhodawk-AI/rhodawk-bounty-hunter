@@ -42,8 +42,8 @@ SECRET_TOKEN = "h1-token-xyz-DO-NOT-PRINT"
 @pytest.fixture
 def vault_home(tmp_path, monkeypatch):
     """Isolated HOME + clean managed env (no legacy host path is ever read —
-    the /root/.secrets/h1_api fallback was removed; see the QA Stage-1
-    regression tests below)."""
+    the /root/.secrets/h1_api fallback is retired; see the regression tests
+    below)."""
     monkeypatch.setenv("HOME", str(tmp_path))
     for var in credentials.ALL_MANAGED_VARS + ["H1_TOKEN",
                                                "RHODAWK_CREDENTIALS_FILE",
@@ -269,7 +269,7 @@ class TestLoader:
 
     def test_legacy_root_secrets_file_never_loaded(
             self, vault_home, monkeypatch):
-        """QA Stage-1 (S2 isolation leak) regression: a populated legacy
+        """(S2 isolation leak) regression: a populated legacy
         /root/.secrets/h1_api-style file must NEVER be read, in either the
         bare "user:token" or the env-style form. The hardcoded host fallback
         ignored $RHODAWK_HOME entirely — `rhodawk doctor` under a scrubbed
@@ -290,7 +290,7 @@ class TestLoader:
 
     def test_legacy_root_secrets_env_style_never_loaded(
             self, vault_home, monkeypatch):
-        """QA Stage-1 regression: an env-style legacy file with explicit
+        """regression: an env-style legacy file with explicit
         H1_USERNAME/H1_API_TOKEN entries is never consulted either."""
         root_file = vault_home / "root-secrets" / "h1_api"
         root_file.parent.mkdir(parents=True)
@@ -301,7 +301,7 @@ class TestLoader:
 
     def test_isolated_rhodawk_home_never_reads_host_vault(
             self, vault_home, monkeypatch):
-        """QA Stage-1 regression: with $RHODAWK_HOME explicitly set, the
+        """regression: with $RHODAWK_HOME explicitly set, the
         credential loaders read ONLY $RHODAWK_HOME/.env (+ explicit env vars
         / $RHODAWK_CREDENTIALS_FILE) — never ~/.rhodawk/.env under the real
         home, and never any hardcoded host path."""
@@ -338,11 +338,10 @@ class TestLoader:
 
     def test_vault_h1_token_precedence_over_stray_h1_file(
             self, vault_home, monkeypatch):
-        """Regression (v2.0.5 Issue #3, updated for the QA Stage-1 fix):
-        H1_TOKEN=user:token in the managed vault ($RHODAWK_HOME/.env) must
-        take STRICT precedence — a stray H1-bearing file elsewhere on disk
-        is not even read (first-hit-wins per variable, and only candidate
-        files are ever opened)."""
+        """H1_TOKEN=user:token in the managed vault ($RHODAWK_HOME/.env)
+        must take STRICT precedence — a stray H1-bearing file elsewhere on
+        disk is not even read (first-hit-wins per variable, and only
+        candidate files are ever opened)."""
         _write_vault(vault_home, 'H1_TOKEN="vaultuser:vault-token-123"\n')
         stray_file = vault_home / "root-secrets" / "h1_api"
         stray_file.parent.mkdir(parents=True)
@@ -527,7 +526,7 @@ class TestCLI:
 
         Uses a non-H1 key so no live network call happens at all. No /root
         probe is needed anymore: the legacy host fallback tier was removed
-        (QA Stage-1), so the subprocess can never read host secrets."""
+        so the subprocess can never read host secrets."""
         _write_vault(vault_home, 'GROQ_API_KEY="gsk_sub_test"\n')
         env = {k: v for k, v in os.environ.items()
                if k not in credentials.ALL_MANAGED_VARS + ["H1_TOKEN",
@@ -581,7 +580,7 @@ class TestEngineWiring:
         monkeypatch.setattr(credentials.getpass, "getpass",
                             _answers({"H1_API_TOKEN": SECRET_TOKEN}))
         monkeypatch.setattr(credentials, "_http_request", lambda *a, **k: 200)
-        # v2.2.2: save_config honors $RHODAWK_CONFIG_FILE (engine/brain path
+        # save_config honors $RHODAWK_CONFIG_FILE (engine/brain path
         # parity) — point the override at the vault fixture path.
         monkeypatch.setenv("RHODAWK_CONFIG_FILE",
                            str(vault_home / "config.json"))
@@ -591,7 +590,7 @@ class TestEngineWiring:
 
         engine.cmd_setup(_setup_args())
 
-        # v2.3.2 (fix 15): flag-driven setup is non-interactive ON A TTY —
+        # flag-driven setup is non-interactive ON A TTY —
         # the 15-field wizard never runs, the vault stays untouched, and the
         # provider/model still persist to config.json.
         out = capsys.readouterr().out

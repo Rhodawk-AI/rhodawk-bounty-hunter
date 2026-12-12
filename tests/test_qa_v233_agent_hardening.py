@@ -1,8 +1,8 @@
-"""v2.3.3 QA — B-7 / B-8 / B-9 regressions.
+"""QA — B-7 / B-8 / B-9 regressions.
 
 B-7: `rhodawk-agent --bump <dir> <msg>` must reject EMPTY or nonexistent
-session directories with a non-zero exit (an empty arg used to slip past the
-is_dir check as "." and drop agent_bump.txt into the CWD).
+session directories with a non-zero exit (an empty arg must not slip past
+the is_dir check as "." and drop agent_bump.txt into the CWD).
 B-8: bare bracketless IPv6 URLs (http://fd00:ec2::254/) are SSRF-blocked at
 hop-0 like their bracketed form.
 B-9: `from rhodawk import agent` imports as a plain Python module (the flat

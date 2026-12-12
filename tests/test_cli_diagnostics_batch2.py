@@ -1,4 +1,4 @@
-"""QA Batch 2-3 (Ubuntu 24.04 CLI/diagnostics bugs) regression tests.
+"""(Ubuntu 24.04 CLI/diagnostics bugs) regression tests.
 
 Covers B1-08, B2-01..B2-05, B3-01, B3-02 as reported by independent QA
 (`rhodawk-qa-b1`):
@@ -133,7 +133,7 @@ class _NoTtyStdin:
 
 class TestB201SetupNonTtyAndMenu:
     def test_setup_without_tty_exits_2_cleanly(self, monkeypatch, capsys):
-        """`rhodawk setup < /dev/null` used to crash with an unhandled
+        """`rhodawk setup < /dev/null` must exit cleanly — never an unhandled
         EOFError traceback after the clean no-TTY onboarding note."""
         monkeypatch.setattr(engine.sys, "stdin", _NoTtyStdin())
         with pytest.raises(SystemExit) as exc:

@@ -1,14 +1,13 @@
 """Regression tests for the provider-agnostic 429 cooldown & circuit breaker
-in the MAIN ``ReActAgent.run()`` loop (live VPS bug 2).
+in the MAIN ``ReActAgent.run`` loop.
 
-PR #62 gave ``EphemeralEndpointWorker.run()`` an escalating cooldown, a
-consecutive-429 counter and a circuit breaker — but the main ReAct loop kept
-hitting a rate-limited provider with ZERO sleep: every ``step()`` returned
-``"LLM error: ... HTTP 429"`` immediately, 14+ consecutive 429s burned the
-whole step budget in ~2 minutes via the blocked-retry force-advance.
-
-The fix reuses the exact PR #62 helpers (``_is_rate_limit_error``,
-``_rate_limit_retry_after``, ``_worker_429_cooldown``) inside the main loop:
+The main ReAct loop must never hit a rate-limited provider with ZERO sleep:
+every ``step()`` returning ``"LLM error: ... HTTP 429"`` immediately would
+burn the whole step budget in ~2 minutes via the blocked-retry force-advance
+(14+ consecutive 429s). ``EphemeralEndpointWorker.run`` already ships an
+escalating cooldown, a consecutive-429 counter and a circuit breaker — the
+main loop reuses the same helpers (``_is_rate_limit_error``,
+``_rate_limit_retry_after``, ``_worker_429_cooldown``):
 
   * escalating cooldown (``RHODAWK_AGENT_429_COOLDOWN_S`` 5 -> 15 -> 30,
     ``Retry-After`` honored clamped to 120 s, capped at
@@ -47,7 +46,8 @@ from tools.scope_checker import ScopeChecker  # noqa: E402
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Shared fixtures / helpers (same harness conventions as the PR #62 tests)
+# Shared fixtures / helpers (same harness conventions as the sibling
+# backoff/cooldown tests)
 # ══════════════════════════════════════════════════════════════════════════════
 
 _AGENT_429_ENV_KEYS = (

@@ -520,7 +520,7 @@ class TestPortAttribution:
         assert len(truth["unattributed_ports"]) == 1
         row = truth["unattributed_ports"][0]
         assert row["port"] == 80 and row["source_host"] == "127.0.0.1"
-        # QA batch 8 (Finding 5): the E9 guard still keeps the shared-IP row
+        # (Finding 5): the E9 guard still keeps the shared-IP row
         # out of the per-host port list, but counts.open_ports is now the
         # DISCOVERED total (attributed + unattributed) — a shared-IP run
         # never silently reports ports=0 again. The unattributed share is
@@ -529,7 +529,7 @@ class TestPortAttribution:
         assert truth["counts"]["open_ports_unattributed"] == 1
 
     def test_ip_literal_single_host_self_resolves(self, tmp_path):
-        """QA batch 8 (Finding 5): the engine's Phase 2.5 self-resolution
+        """(Finding 5): the engine's Phase 2.5 self-resolution
         writes `127.0.0.1<TAB>127.0.0.1<TAB>` — the literal IS the address.
         Fusion must then attribute the nmap rows to that host: a single-host
         IP-literal run reports origin_ips=1 and open_ports=1 (not ports=0)."""

@@ -1,4 +1,4 @@
-"""PR47 regression tests — enclave runner, manifest authority, reconFTW fusion,
+"""regression tests — enclave runner, manifest authority, reconFTW fusion,
 scope-manifest hygiene, host:port scoping, and DOC-DRIFT sync.
 
 Six fix areas, one regression test each (root causes verified on a live
@@ -22,8 +22,8 @@ Ubuntu 24.04 dev VPS):
    closed on ambiguity but no longer floods stderr with warnings from
    unrelated manifests.
 5. Explicit host:port targets pin Phase 3 nmap to -p <port>.
-6. PR46 follow-up: RHODAWK_HTTPX_BIN explicit-pin authority and the
-   `-z zen` DOC-DRIFT sync.
+6. RHODAWK_HTTPX_BIN explicit-pin authority and the `-z zen` DOC-DRIFT
+   sync.
 """
 
 import argparse
@@ -63,7 +63,7 @@ TARGET = "target.goodscope.example"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Fix 6b: `-z` DOC-DRIFT sync (help says zen, README says zen — upstream
+# `-z` DOC-DRIFT sync (help says zen, README says zen — upstream
 # reconftw's getopt defines -z/--zen → zen_menu).
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -85,7 +85,7 @@ class TestFix6bZenDocSync:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Fix 1a: Dockerfile.runner scanner contract.
+# Dockerfile.runner scanner contract.
 # ══════════════════════════════════════════════════════════════════════════════
 
 _RUNNER_REQUIRED_BINS = ("subfinder", "httpx", "katana", "gau", "ffuf",
@@ -140,12 +140,12 @@ class TestFix1RunnerImageContract:
         assert "entrypoint-runner.sh" in RUNNER_DF
 
     def test_builder_toolchain_satisfies_pinned_go_directives(self):
-        """PR47 follow-up (live build Bug 1): subfinder v2.17.0 requires
-        go >= 1.26.0 and httpx v1.13.1 / katana v1.9.0 require go >= 1.27.4
-        (verified via proxy.golang.org @v/<ver>.mod). The docker golang
-        images default to GOTOOLCHAIN=local, so the builder must ship a
-        CURRENT major toolchain AND allow the auto toolchain download —
-        golang:1.23 (or any 1.2x below the floor) failed the live build."""
+        """subfinder v2.17.0 requires go >= 1.26.0 and httpx v1.13.1 /
+        katana v1.9.0 require go >= 1.27.4 (verified via proxy.golang.org
+        @v/<ver>.mod). The docker golang images default to
+        GOTOOLCHAIN=local, so the builder must ship a CURRENT major
+        toolchain AND allow the auto toolchain download (golang:1.23, or
+        any 1.2x below the floor, cannot build these pins)."""
         m = re.search(r"^FROM golang:(\S+) AS scanner-builder", RUNNER_DF, re.M)
         assert m, "scanner-builder stage not found"
         ver = m.group(1).split("-")[0].split(".")   # e.g. ["1", "27"]
@@ -164,7 +164,7 @@ class TestFix1RunnerImageContract:
             "the builder stage must fail closed when a scanner was not built"
 
     def test_installed_cli_knows_scan_only_contract(self):
-        """PR47 follow-up (live Bug 1 follow-up): the runner image installs
+        """follow-up (live Bug 1 follow-up): the runner image installs
         the CURRENT repo code and must recognize the in-enclave
         --scan-only contract at build time (a stale copy would run the
         full pipeline — brain inside the enclave)."""
@@ -192,7 +192,7 @@ class TestFix1RunnerImageContract:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Fix 2a: Dockerfile.reconftw urless / python-tool contract.
+# Dockerfile.reconftw urless / python-tool contract.
 # ══════════════════════════════════════════════════════════════════════════════
 
 class TestFix2ReconftwImageContract:
@@ -203,7 +203,7 @@ class TestFix2ReconftwImageContract:
             "the Go-bin mirror must also mirror the uv/pipx bin dir"
 
     def test_mirror_copies_symlinks_not_only_files(self):
-        """PR47 follow-up (live build Bug 2, failure mode 1): uv tool
+        """follow-up (live build Bug 2, failure mode 1): uv tool
         entries in /root/.local/bin are SYMLINKS into their venvs — a
         `find -type f` mirror skipped urless entirely."""
         assert "-type f -o -type l" in RECONFTW_DF, \
@@ -214,7 +214,7 @@ class TestFix2ReconftwImageContract:
             "the venv tree behind the links must be traversable for 10002"
 
     def test_urless_installed_into_isolated_venv(self):
-        """PR47 follow-up (live build Bug 2): urless must be installed into
+        """follow-up (live build Bug 2): urless must be installed into
         a dedicated venv (/opt/urless-venv, a+rX for UID 10002) and
         symlinked onto PATH — the old best-effort `uv tool install || true`
         silently failed (no git in the image) and deferred the real error
@@ -249,7 +249,7 @@ class TestFix2ReconftwImageContract:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Fix 2b/2c: fusion — first-party origin-IP preservation + HTML-fragment
+# fusion — first-party origin-IP preservation + HTML-fragment
 # rejection.
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -317,13 +317,12 @@ class TestFix2FusionOriginIpAndHtml:
         assert "1.2.3.4" in hosts, \
             "the origin-IP web probe (http://1.2.3.4/) must become a host row"
 
-    # ── PR47 follow-up (live-VPS Bug 3): hosts/cdn_providers.txt still
-    #    quarantined the target's origin IP (18.215.71.186 on
-    #    rest.vulnweb.com) because hosts/ips.txt carried a BARE "ip" line
-    #    the pair-only pre-pass skipped. ─────────────────────────────────
+    # ── hosts/cdn_providers.txt must not quarantine the target's origin
+    #    IP: a BARE "ip" line in hosts/ips.txt must not be skipped by the
+    #    pair-only pre-pass. ─────────────────────────────────────────────
 
     def test_cdn_providers_origin_ip_not_quarantined(self, tmp_path):
-        """The exact live failure: bare-IP hosts/ips.txt line +
+        """Scenario: bare-IP hosts/ips.txt line +
         hosts/cdn_providers.txt records. The target's own origin IP must
         NOT be quarantined; the out-of-scope IP must be."""
         from tools.recon_fusion import ingest_reconftw_dir
@@ -444,11 +443,11 @@ class TestFix2FusionOriginIpAndHtml:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Fix 4: scope-manifest discovery hygiene.
+# scope-manifest discovery hygiene.
 # ══════════════════════════════════════════════════════════════════════════════
 
 # A pattern that reliably fires the ScopeChecker construction warning
-# (path-constrained patterns warn per v2.1.4 Bug #16 semantics).
+# (path-constrained patterns warn by design).
 _UNRELATED_WARNING_PATTERNS = ("https://unrelated.example.com/private",
                                "https://cloudflare.example.com/dashboard")
 
@@ -480,7 +479,7 @@ class TestFix4ScopeDiscoveryHygiene:
 
     def test_explicit_patterns_skip_discovery_entirely(self, tmp_path,
                                                        capsys, monkeypatch):
-        """PR47 (fix 4): with explicit --scope-domain patterns the engine
+        """with explicit --scope-domain patterns the engine
         must NOT auto-discover: even a home full of TAMPERED manifests
         (discovery would fail closed on) is neither globbed nor parsed —
         the CLI patterns are themselves the authority."""
@@ -535,7 +534,7 @@ class TestFix4ScopeDiscoveryHygiene:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Fix 3: the verified compiled manifest is a FIRST-CLASS authority for the
+# the verified compiled manifest is a FIRST-CLASS authority for the
 # delegated gap-fill phases (rtw_adapter.py Phases 1.5/5.5).
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -713,7 +712,7 @@ class TestFix1BrainHostSideSplit:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Fix 5: explicit host:port targets pin Phase 3 nmap to -p <port>.
+# explicit host:port targets pin Phase 3 nmap to -p <port>.
 # Engine-level, with an nmap ARGV recorder stub (hermetic: no real nmap).
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -824,7 +823,7 @@ class TestFix5ExplicitPortPinsNmap:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Fix 6a: the engine's runtime resolver shares the explicit-pin contract.
+# the engine's runtime resolver shares the explicit-pin contract.
 # ══════════════════════════════════════════════════════════════════════════════
 
 class TestFix6aEngineResolverPin:

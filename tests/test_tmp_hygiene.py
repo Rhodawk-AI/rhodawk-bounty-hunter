@@ -1,4 +1,4 @@
-"""BUG-2 (v2.3.4 QA batch 1) regression tests — /tmp hygiene.
+"""regression tests — /tmp hygiene.
 
 QA symptom: running the full pytest suite filled /tmp until
 `OSError: [Errno 28] No space left on device`, and the suite was killed by
@@ -57,7 +57,7 @@ class TestChaosScratchDirsTracked:
         bare = [ln for ln in src.splitlines()
                 if "tempfile.mkdtemp(" in ln and 'prefix="' in ln
                 and not ln.strip().startswith("#")]
-        assert not bare, f"untracked mkdtemp call(s) re-open BUG-2: {bare}"
+        assert not bare, f"untracked mkdtemp call(s): {bare}"
 
     def test_atexit_cleanup_registered(self):
         src = CHAOS.read_text(encoding="utf-8")

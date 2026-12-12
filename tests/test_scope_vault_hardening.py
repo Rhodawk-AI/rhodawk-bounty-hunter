@@ -76,7 +76,7 @@ def _make_recon(tmp_path: Path, target: str = "unscoped.test") -> Path:
     return recon
 
 
-# ── Issue #1: $RHODAWK_HOME-aware vault + scope mirror paths ─────────────────
+# ── $RHODAWK_HOME-aware vault + scope mirror paths ───────────────────────────
 
 def test_vault_dir_honors_rhodawk_home_without_touching_real_home(
         tmp_path, monkeypatch):
@@ -132,7 +132,7 @@ def test_scope_compiler_mirror_under_rhodawk_home_never_home_dot_rhodawk(
         home_a / ".rhodawk" / "scope" / "acme_compiled_scope.json"
 
 
-# ── Issue #2: fail-closed scope gate + explicit opt-out ──────────────────────
+# ── fail-closed scope gate + explicit opt-out ────────────────────────────────
 
 def test_vuln_scanner_fails_closed_without_manifest(tmp_path):
     recon = _make_recon(tmp_path)
@@ -199,7 +199,7 @@ def test_vuln_scanner_unsafe_opt_out_writes_under_rhodawk_home(tmp_path):
     assert _repo_snapshot() == before
 
 
-# ── Issue #3: MCP serverInfo.version parity ──────────────────────────────────
+# ── MCP serverInfo.version parity ────────────────────────────────────────────
 
 def test_mcp_serverinfo_version_equals_package_version(tmp_path):
     import rhodawk  # noqa: PLC0415
@@ -221,8 +221,9 @@ def test_mcp_serverinfo_version_equals_package_version(tmp_path):
     resp = json.loads(lines[0])
     server_info = resp["result"]["serverInfo"]
     assert server_info["name"] == "rhodawk"
-    # live-sandbox finding: used to report the hardcoded "0.1.0" whenever
-    # .claude-plugin/plugin.json was absent (pip/pipx/uv installs).
-    # v2.1.2: compared dynamically against rhodawk.__version__ — a literal
-    # pin here ("2.1.0") silently broke on every routine release bump.
+    # serverInfo.version must be compared dynamically against
+    # rhodawk.__version__ — never the hardcoded "0.1.0" reported whenever
+    # .claude-plugin/plugin.json is absent (pip/pipx/uv installs), and
+    # never a literal pin ("2.1.0") that silently breaks on every routine
+    # release bump.
     assert server_info["version"] == rhodawk.__version__

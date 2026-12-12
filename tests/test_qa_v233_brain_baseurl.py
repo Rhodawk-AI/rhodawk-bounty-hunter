@@ -1,18 +1,19 @@
-"""v2.3.3 QA — BUG-006 + B-3 regressions: brain.py must honor custom base
+"""QA+ B-3 regressions: brain.py must honor custom base
 URLs and persisted models exactly like the agent side does.
 
-BUG-006:
-  * `openai` in brain.py used to hardcode https://api.openai.com/v1 —
+6:
+  * `openai` in brain.py must not hardcode https://api.openai.com/v1 —
     $OPENAI_BASE_URL and config.json["base_url"] (the rhodawk-agent
-    --base-url parity) were ignored.
-  * A persisted config model (cfg["model"] / cfg["models"]["nvidia"]) was
-    overridden by the static default nvidia/nemotron-3-ultra-550b-a55b in
-    Brain.__init__ whenever --model / $BRAIN_MODEL was unset.
+    --base-url parity) must be honored.
+  * A persisted config model (cfg["model"] / cfg["models"]["nvidia"]) must
+    never be overridden by the static default
+    nvidia/nemotron-3-ultra-550b-a55b in Brain.__init__ whenever --model /
+    $BRAIN_MODEL is unset.
 
-B-3: `rhodawk models` used to return the static catalog even when a custom
-base URL was configured. Now a custom base ($NVIDIA_NIM_BASE_URL /
-$OPENAI_BASE_URL / config.json["base_url"]) is queried LIVE at
-{base_url}/models first (parity with agent_providers.py); the static catalog
+B-3: `rhodawk models` must honor a custom base URL
+($NVIDIA_NIM_BASE_URL / $OPENAI_BASE_URL / config.json["base_url"]) by
+querying it LIVE at {base_url}/models first (parity with
+agent_providers.py); the static catalog
 is only the fallback on error, and the official endpoints keep their curated
 lists with zero network traffic.
 
@@ -149,7 +150,7 @@ class TestBug006NvidiaModelPersisted:
                                                          monkeypatch):
         config_file.write_text(json.dumps({
             "provider": "nvidia",
-            # PR48 (fix 4): the EOL qwen/qwen2.5-coder-32b-instruct id
+            # the EOL qwen/qwen2.5-coder-32b-instruct id
             # (HTTP 410 Gone, retired 2026-05-12) is out of the catalogs —
             # the override round-trip is exercised with an ACTIVE NIM id.
             "models": {"nvidia": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"},

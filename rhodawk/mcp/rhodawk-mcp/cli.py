@@ -47,7 +47,7 @@ def cmd_tools() -> int:
 def cmd_doctor() -> int:
     print("RhodawkAI Bounty Hunter MCP doctor")
     print(f"repo: {_REPO}")
-    # v2.3.4 QA (Issue 2): '[mcp,proxy]' combined in ONE environment resolves
+    # QA: '[mcp,proxy]' combined in ONE environment resolves
     # ONLY on Python >= 3.12 (mitmproxy 11.x pins h11<=0.14 while mcp>=2.2.0
     # requires h11>=0.16 — pipx fails with resolution-too-deep and uv
     # silently downgrades the package to 2.0.8). Surface it here so an
@@ -91,7 +91,7 @@ def cmd_doctor() -> int:
     # memory / config — resolve through the same root adapters.py reads and
     # writes (explicit RHODAWK_MEMORY_DIR wins, else the data home +
     # /hunt-memory). The old CWD-relative "hunt-memory" default reported a
-    # path no runtime ever populated (v2.0.4).
+    # path no runtime ever populated.
     if str(_DIR) not in sys.path:
         sys.path.insert(0, str(_DIR))
     try:
@@ -103,7 +103,7 @@ def cmd_doctor() -> int:
         _base = Path(_home).expanduser() if _home else Path.home() / ".rhodawk"
         mem = Path(_env).expanduser() if _env else _base / "hunt-memory"
     print(f"[*] RHODAWK_MEMORY_DIR={mem} exists={mem.exists()}")
-    # v2.1.4 Bug #19: provider config honors $RHODAWK_HOME like every other
+    # provider config honors $RHODAWK_HOME like every other
     # runtime write (parity with engine.CONFIG / brain._load_saved_config).
     _cfg_home = get_env("RHODAWK_HOME")
     _cfg_base = Path(_cfg_home).expanduser() if _cfg_home else Path.home() / ".rhodawk"

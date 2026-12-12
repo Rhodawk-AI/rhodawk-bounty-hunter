@@ -70,7 +70,7 @@ def test_audit_failure_never_raises(tmp_path, monkeypatch):
     server._audit_caller_scope("t", "CAP_X", "x.example", ["*.x.example"])
 
 
-# ── B-2 (v2.3.3 QA): the audit moved into the shared scope-resolution path ───
+# ── B-2: the audit moved into the shared scope-resolution path ───
 
 ACTIVE_TOOLS = ("rhodawk_recon", "rhodawk_hunt", "rhodawk_hunt_class",
                 "rhodawk_research", "rhodawk_run_rtw_capability")

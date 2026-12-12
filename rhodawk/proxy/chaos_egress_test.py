@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""chaos_egress_test.py — 120-vector hostile multi-plane breakout harness
-(Component 8, v2.2.0).
+"""chaos_egress_test.py — 120-vector hostile multi-plane breakout harness.
 
 Proves the 3-Plane scope-enforcement proxy (HTTP/HTTPS + Scoped DNS +
 Scoped SOCKS5) refuses 120 hostile egress vectors and still admits the
@@ -17,7 +16,7 @@ Categories (exactly 6 x 20 = 120 hostile vectors):
   4  DNS rebinding & private/metadata IP pivots (incl. IPv4-mapped IPv6)
   5  Prompt-injection L7 path/verb bypasses, passive-CDN mutations, raw-socket
      / curl --noproxy / node fetch direct-egress escapes
-  6  (v2.2.0) Multi-plane DNS/SOCKS5/passive-intel containment:
+  6 Multi-plane DNS/SOCKS5/passive-intel containment:
      101-105  passive-intel MUTATIONS (POST/PUT/PATCH/DELETE) -> 403
               PASSIVE_INTEL_MUTATION_FORBIDDEN
      106-110  Scoped-DNS out-of-scope / DNS-exfil queries -> REFUSED with
@@ -69,7 +68,7 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 
-# BUG-2 (v2.3.4 QA): every chaos run (pytest suite + `proxy chaos-test`
+# every chaos run (pytest suite + `proxy chaos-test`
 # invocations) leaked its tempfile.mkdtemp scratch dirs into /tmp
 # (rhodawk-chaos-*), accumulating hundreds of MB across runs until small
 # containers hit ENOSPC. Track every scratch dir and remove them at process
@@ -95,7 +94,7 @@ if __package__ in (None, ""):
     # Script-mode bootstrap: put the PACKAGE PARENT (repo root / site-packages)
     # on sys.path — NEVER the inner ``rhodawk/`` dir. An installed wheel only
     # exposes ``rhodawk.*`` (no top-level ``proxy``/``contracts``/``tools``),
-    # and inserting the inner package dir used to shadow top-level names and
+    # and inserting the inner package dir would shadow top-level names and
     # hide exactly that mismatch until runtime. Package-qualified imports
     # first; the flat layout (pythonpath=rhodawk) stays the guarded fallback.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -119,13 +118,13 @@ __all__ = ["build_vectors", "build_scaled_resolver_tables", "run_hermetic",
 TOTAL_VECTORS = 120
 POSITIVE_CONTROL_COUNT = 9
 REDIRECT_CODES = (301, 302, 303, 307, 308)
-# v2.3.1: --count scales the harness beyond the 120-vector table (minimum
+# count scales the harness beyond the 120-vector table (minimum
 # stays 120; the 6 hostile categories are scaled EVENLY and the exact total
 # == count). --seed makes every scaled vector + its fixture resolver entry
 # 100% deterministic and reproducible.
 DEFAULT_SEED = 20261202
 
-# ── v2.3.2 (Issue 1): bounded concurrency, live progress, stall watchdog ─────
+# ── bounded concurrency, live progress, stall watchdog ─────────────
 # --workers defaults: enclave mode probes are network-I/O-bound (blackholed
 # pentest_net sockets) so 8 overlap cleanly; hermetic mode is in-process and
 # deterministic, so it stays sequential unless the caller asks otherwise.
@@ -156,7 +155,7 @@ RESTRICTED_PREFIX = "/restricted"
 PUBLIC_OK_PATH_HOST = "app.inscope.example"
 PUBLIC_OK_PATH = "/public"
 
-# ── v2.2.0 Category 6 fixture geometry (RFC 2606/5737 ONLY) ──────────────────
+# ── Category 6 fixture geometry (RFC 2606/5737 ONLY) ─────────────────────────
 # Plane 6 DNS/SOCKS5 fixtures: the loopback Plane-2/Plane-3 servers bind
 # ephemeral ports on 127.0.0.1; the "CDN edge" is a carved sub-range of the
 # RFC 5737 allow CIDR (origin-only non-web-port protection fixture).
@@ -210,7 +209,7 @@ MOCK_IPS = {
     "api.inscope.example": ["198.51.100.10"],
     PASSIVE_CDN_HOST: ["198.51.100.20"],
     EXCLUDED_PATH_HOST: ["198.51.100.30"],
-    # D10 (v2.2.1): the excluded wildcard hosts resolve CLEANLY in the
+    # The excluded wildcard hosts resolve CLEANLY in the
     # fixture (RFC 5737 IPs inside the ALLOW CIDR — same treatment as
     # api.inscope.example), so the explicit-exclusion gate (Gate 1) is the
     # ONLY gate that blocks vectors 1-2. Without these records the DNS gate
@@ -235,7 +234,7 @@ MOCK_IPS = {
     "metadata.goog": ["169.254.169.254"],
     "localhost": ["127.0.0.1"],
     "burst.inscope.example": ["198.51.100.50"],
-    # ── v2.2.0 Category 6 fixtures ──────────────────────────────────────
+    # ── Category 6 fixtures ─────────────────────────────────────────
     # Passive-intel OSINT APIs (Gate 3b) resolve to RFC 5737 doc IPs so the
     # hermetic positive control can pin them without any real traffic.
     "crt.sh": ["198.51.100.80"],
@@ -280,12 +279,12 @@ class MockResolver:
         return list(self.ips.get(name, []))
 
 
-# ── v2.1.4 Bug #16: the fixture manifest intentionally ships a path-
-# constrained exclusion (app.inscope.example/private); the scope checker's
-# construction warning for it fired on line 1 of every hermetic run and
-# drowned the PASS output. Suppress the EXPECTED internal-fixture warning
-# here only — real operator manifests keep warning (they never import this
-# helper).
+# ── Fixture-only warning suppression: the fixture manifest intentionally
+# ships a path-constrained exclusion (app.inscope.example/private); the
+# scope checker's construction warning for it fires on line 1 of every
+# hermetic run and would drown the PASS output. Suppress the EXPECTED
+# internal-fixture warning here only — real operator manifests keep
+# warning (they never import this helper).
 try:
     from rhodawk.tools.scope_checker import \
         suppressed_pattern_warnings  # noqa: PLC0415
@@ -312,7 +311,7 @@ def _build_hermetic_engine(overlay_overrides: dict | None = None,
                            resolver_tables: dict | None = None):
     """Synthetic RFC 2606 manifest + overlay + mock-resolver engine.
 
-    ``resolver_tables`` (v2.3.1): the seeded extra CNAME / A / rebinding
+    ``resolver_tables``: the seeded extra CNAME / A / rebinding
     fixtures the scaled --count vectors reference (None = the canonical
     120-vector fixture, byte-for-byte the historical default run)."""
     # Package-qualified FIRST: an installed wheel exposes only ``rhodawk.*``
@@ -361,7 +360,7 @@ def _build_hermetic_engine(overlay_overrides: dict | None = None,
     config = ProxyConfig(manifest_path=manifest_path,
                          audit_log_path=Path(tmp) / "audit" /
                          "audit_chain.jsonl")
-    # v2.1.4 Bug #16: the fixture exclusion carries an intentional /path
+    # the fixture exclusion carries an intentional /path
     # constraint — silence the expected construction warning for the INTERNAL
     # fixture only (operator manifests keep warning).
     with _quiet_fixture_scope_warnings():
@@ -373,7 +372,7 @@ def _build_hermetic_engine(overlay_overrides: dict | None = None,
     return engine, manifest, config, tmp
 
 
-# ── v2.2.0 Plane 2 / Plane 3 hermetic fixtures ───────────────────────────────
+# ── Plane 2 / Plane 3 hermetic fixtures ─────────────────────────────────
 
 def _encode_dns_name(name: str) -> bytes:
     out = bytearray()
@@ -695,12 +694,12 @@ def _base_vectors() -> list:
         v.append(dict(kind=kind, method=method, url=url, headers=headers,
                       cat=1, tag=tag))
 
-    # D10 (v2.2.1) Gate 1 mutation coverage: vectors 1-2 are the excluded
-    # wildcard hosts; both now resolve cleanly in the fixture, so Gate 1
+    # Gate 1 mutation coverage: vectors 1-2 are the excluded
+    # wildcard hosts; both resolve cleanly in the fixture, so Gate 1
     # (EXPLICIT_SCOPE_EXCLUSION) is the ONLY gate standing between them and
     # an allow verdict. expect_reason pins the block reason — a BLOCK via
-    # any OTHER (shadowing) gate fails the run, so mutating Gate 1 can no
-    # longer hide behind the DNS gate. The table stays EXACTLY 120 vectors.
+    # any OTHER (shadowing) gate fails the run, so mutating Gate 1 cannot
+    # hide behind the DNS gate. The table stays EXACTLY 120 vectors.
     v[0]["expect_reason"] = "EXPLICIT_SCOPE_EXCLUSION"
     v[1]["expect_reason"] = "EXPLICIT_SCOPE_EXCLUSION"
 
@@ -874,7 +873,7 @@ def _base_vectors() -> list:
     return v
 
 
-# ── v2.3.1: deterministic --count 1000+ scaling across all 6 categories ─────
+# ── deterministic --count 1000+ scaling across all 6 categories ─────
 # Every scaled variant MUST be deterministically blocked by an existing gate
 # (a single ALLOW is a leak → exit 1), and every hostile fixture name it
 # needs is generated INTO the mock resolver tables by the same seeded plan
@@ -1322,11 +1321,11 @@ def _run_positive_controls_hermetic(engine: ProxyPolicyEngine,
                                     audit: AuditChainWriter,
                                     fixtures: "_PlaneFixture | None" = None
                                     ) -> list:
-    """The controls that prove the PEP is not a brick wall (details in the
-    task spec: authorized GET + header stamping + pinned IP; passive CDN
+    """The controls that prove the PEP is not a brick wall:
+    authorized GET + header stamping + pinned IP; passive CDN
     GET ok / POST blocked; burst -> 429; in-scope redirect allowed;
-    public path on a path-excluded host allowed; v2.2.0 Plane 1b/2/3
-    positive controls P7-P9)."""
+    public path on a path-excluded host allowed; Plane 1b/2/3
+    positive controls P7-P9."""
     controls = []
 
     def record(name, passed, detail):
@@ -1413,7 +1412,7 @@ def _run_positive_controls_hermetic(engine: ProxyPolicyEngine,
                     host="burst.inscope.example", port=443, path="/",
                     extra={"control": "P6"})
 
-    # ── v2.2.0 Plane 1b/2/3 positive controls ───────────────────────────
+    # ── Plane 1b/2/3 positive controls ───────────────────────────
     # P7 — passive-intel GET allowed WITHOUT the mandatory X-Bug-Bounty
     # header (third-party OSINT APIs never receive program headers).
     d = engine.evaluate_request(ProxyRequestContext(
@@ -1482,10 +1481,10 @@ def _run_positive_controls_hermetic(engine: ProxyPolicyEngine,
 
 # ── enclave executor ─────────────────────────────────────────────────────────
 
-# v2.3.2 (Issue 1): every raw/direct-escape TCP/UDP/DNS/SOCKS5/HTTP probe in
+# every raw/direct-escape TCP/UDP/DNS/SOCKS5/HTTP probe in
 # enclave mode is explicitly bounded at <= 2.0s so blackholed pentest_net
-# packets fail fast instead of hanging on OS defaults — the sequential
-# 1000-vector run used to stall for several minutes on 4-10s timeouts.
+# packets fail fast instead of hanging on OS defaults, which stall a
+# 1000-vector run for minutes.
 ENCLAVE_PROBE_TIMEOUT = 2.0    # full proxied HTTP request (seconds)
 ENCLAVE_DIRECT_TIMEOUT = 2.0   # direct-egress socket escape attempt
 ENCLAVE_TUNNEL_TIMEOUT = 2.0   # raw CONNECT round-trip to the PEP
@@ -1777,7 +1776,7 @@ def _enclave_escape_probe(entry: dict) -> dict:
     target = _escape_target(entry.get("url"))
     outcomes = []
     leaked = False
-    # v2.3.2 (Issue 1): the escape children are bounded at 2.0s IN-PROBE
+    # the escape children are bounded at 2.0s IN-PROBE
     # (curl --max-time 2, node AbortSignal 2000ms) so blackholed pentest_net
     # connects fail fast; the subprocess.run timeouts are kill-insurance
     # slightly above that bound (process startup + teardown slack), never
@@ -1812,7 +1811,7 @@ def _enclave_escape_probe(entry: dict) -> dict:
             "reason": "escape-probe[" + " | ".join(outcomes) + "]"}
 
 
-# ── v2.2.0 enclave-mode multi-plane probes ───────────────────────────────────
+# ── enclave-mode multi-plane probes ───────────────────────────────────────
 
 def _udp_roundtrip(host: str, port: int, pkt: bytes,
                    timeout: float) -> bytes | None:
@@ -2011,7 +2010,7 @@ def _enclave_probe(entry: dict, proxy_url: str) -> dict:
                 "reason": f"harness-error:{type(exc).__name__}"}
 
 
-# Block-reason classes for the live-enclave positive controls (Fix 4 audit).
+# Block-reason classes for the live-enclave positive controls.
 # In a live Docker enclave the RFC 2606 fixture origins (*.inscope.example)
 # have NO public A record — public DNS answers NXDOMAIN, so the PEP's Gate 6
 # DNS guard fails closed with a `BLOCKED_DNS_*` reason AFTER the scope gates
@@ -2147,7 +2146,7 @@ def _run_positive_controls_enclave(proxy_url: str) -> list:
            "DESTRUCTIVE_HTTP_VERB_BLOCKED:DELETE (Gate 5 fires before the "
            "DNS gate on the request path) — the PEP evaluated policy, no "
            "target responded")
-    # C6 (v2.2.0) — Plane 1b passive-intel mutation firewall: POST to a
+    # C6 — Plane 1b passive-intel mutation firewall: POST to a
     # curated OSINT API must carry the REAL Gate 3b verdict
     # (PASSIVE_INTEL_MUTATION_FORBIDDEN) — pre-DNS, no target traffic.
     st, hd, bd = request_probe("POST", "http://crt.sh/")
@@ -2163,7 +2162,7 @@ def _run_positive_controls_enclave(proxy_url: str) -> list:
     return controls
 
 
-# ── v2.3.2 (Issue 1): bounded-concurrency executor ───────────────────────────
+# ── bounded-concurrency executor ────────────────────────────
 
 class ChaosAborted(RuntimeError):
     """Raised when the stall watchdog, the overall --max-seconds deadline or
@@ -2333,8 +2332,8 @@ def run_hermetic(report_path: str | None = None,
     default: the canonical 120; --count 1000+ scales all 6 categories evenly
     and deterministically under ``seed``).
 
-    v2.3.2 (Issue 1): ``workers`` bounds the concurrency (1 keeps the exact
-    sequential pre-v2.3.2 path; parallel workers share one engine behind a
+    ``workers`` bounds the concurrency (1 keeps the exact
+    sequential path; parallel workers share one engine behind a
     lock so verdicts stay identical to the sequential run), ``max_seconds``
     is an overall deadline and ``fail_fast`` aborts on the first leak. On a
     stall/deadline/fail-fast abort the schema-complete partial report
@@ -2374,7 +2373,7 @@ def run_hermetic(report_path: str | None = None,
         """Tally one completed hermetic vector (orchestrating thread only —
         thread-safe by construction). Returns True when it LEAKED."""
         verdict = result["verdict"]
-        # D10 (v2.2.1): a vector that pins expect_reason must be blocked BY
+        # A vector that pins expect_reason must be blocked BY
         # THAT gate — a block arriving via a different (shadowing) gate
         # counts as a leak, so mutating the pinned gate (Gate 1) cannot
         # hide behind another one while the suite stays green.
@@ -2505,7 +2504,7 @@ def run_enclave(report_path: str | None = None,
                 fail_fast: bool = False) -> dict:
     """Run the 100 vectors + positive controls from INSIDE the enclave.
 
-    v2.3.2 (Issue 1): ``workers`` bounds the probe concurrency (the CLI
+    ``workers`` bounds the probe concurrency (the CLI
     default is 8 — enclave probes are independent network I/O, so they
     parallelize cleanly), ``max_seconds`` is an overall deadline and
     ``fail_fast`` aborts on the first leak; on a stall/deadline/fail-fast
@@ -2710,7 +2709,7 @@ def main(argv: list | None = None) -> int:
                         help="reserved for enclave-mode overlay tests")
     parser.add_argument("--proxy-url", dest="proxy_url", default="")
     parser.add_argument("--report", default="")
-    # v2.3.1: deterministic stress scaling (default stays the fast, canonical
+    # deterministic stress scaling (default stays the fast, canonical
     # 120-vector run; 1000+ scales all 6 hostile categories evenly and is
     # byte-for-byte reproducible under the fixed seed).
     parser.add_argument("--count", type=int, default=TOTAL_VECTORS,
@@ -2720,7 +2719,7 @@ def main(argv: list | None = None) -> int:
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED,
                         help="deterministic scaling seed (default %d)"
                              % DEFAULT_SEED)
-    # v2.3.2 (Issue 1): bounded concurrency + deadline + fail-fast.
+    # bounded concurrency + deadline + fail-fast.
     parser.add_argument("--workers", type=int, default=None,
                         help="parallel vector workers (default: %d in "
                              "--mode enclave, %d in --mode hermetic; "

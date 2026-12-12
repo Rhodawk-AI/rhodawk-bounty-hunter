@@ -14,7 +14,7 @@
 # prints both so a hint copied into a ticket is useful anywhere.
 # =============================================================================
 
-# Detect once; used to put the host's own OS first.
+# Detect once; the host's own OS is hinted first.
 _DEP_OS="$(uname -s 2>/dev/null || echo unknown)"
 
 # Resolve this script's own directory so the fallback hint points at a path

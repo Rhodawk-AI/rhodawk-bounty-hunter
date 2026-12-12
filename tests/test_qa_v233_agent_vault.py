@@ -1,4 +1,4 @@
-"""v2.3.3 QA — BUG-004 regression: rhodawk-agent must load the shared
+"""QAregression: rhodawk-agent must load the shared
 managed credential vault ($RHODAWK_HOME/.env) at startup.
 
 The `rhodawk` CLI loads the 4-tier credential vault in engine.main(), but
@@ -54,8 +54,8 @@ class TestBug004AgentVault:
         agent._load_credential_vault()
         assert os.environ.get(VAULT_KEY) == VAULT_VALUE
         # load_credentials exports DIRECTLY into os.environ — unregister via
-        # monkeypatch so the export cannot leak into later tests (it used to
-        # make cmd_chain's fallback path see a "configured" OpenAI client).
+        # monkeypatch so the export cannot leak into later tests (otherwise
+        # cmd_chain's fallback path would see a "configured" OpenAI client).
         monkeypatch.delenv(VAULT_KEY, raising=False)
         # blank KEY="" entries are never exported
         assert os.environ.get("GROQ_API_KEY", "") == ""

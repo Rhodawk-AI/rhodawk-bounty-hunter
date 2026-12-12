@@ -268,7 +268,7 @@ class TestHookScopeGuard:
         # B-4: target-derived discovery anchors to $RHODAWK_HOME (the conftest
         # pins it per-test) — the manifest must be written THERE, not in the
         # CWD: a planted working-directory manifest can no longer self-authorize.
-        # v2.1.4 Bug #6: the target must be INSIDE the manifest. The old
+        # the target must be INSIDE the manifest. The old
         # payload used the bare program handle ("shopify") against a
         # *.shopify.com allowlist — out of scope, yet allowed (fail-open).
         write_manifest(Path(os.environ["RHODAWK_HOME"]), "shopify",
@@ -279,7 +279,7 @@ class TestHookScopeGuard:
         assert proc.returncode == 0, proc.stderr.decode()
 
     def test_allows_bash_command_carrying_scope_manifest(self, tmp_path):
-        # v2.1.4 Bug #6: apex target must be IN the manifest (the old
+        # apex target must be IN the manifest (the old
         # *.target.com-only allow never authorized "target.com" itself).
         manifest = write_manifest(tmp_path, "target.com",
                                   allow=("target.com", "*.target.com"))

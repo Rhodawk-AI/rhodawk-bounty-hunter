@@ -65,7 +65,7 @@ class TestHuntGraphqlAuditNoInjection:
 
 
 class TestHuntTargetValidation:
-    """Issue #153: run_recon (and the cve/zero-day/lead-board paths reached
+    """run_recon (and the cve/zero-day/lead-board paths reached
     through hunt_target) build shell=True strings by interpolating the target.
     A target of $(...) or `...` was evaluated by the shell. hunt_target must
     reject any target carrying shell metacharacters before it runs."""

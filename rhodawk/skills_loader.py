@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 skills_loader.py — shared SKILL.md playbook loader + <=4 KB recon endpoint
-slices for rhodawk-agent (v2.3.0, Pillar A).
+slices for rhodawk-agent.
 
 Two jobs
 ────────
@@ -42,7 +42,7 @@ _NOISE_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# ── Worker-sweep URL hygiene (live ephemeral-worker fix) ─────────────────────
+# ── Worker-sweep URL hygiene ────────────────────────────────────────────────
 # katana / js-crawl over SPA targets capture JS template EXPRESSIONS that the
 # running app resolved into request paths — `{{href}}` became
 # /%7B%7Bhref%7D%7D/socket.io/main.js, `+_(i[8])+` became /%60+_%28i%5B8%5D%29
@@ -54,7 +54,7 @@ _NOISE_LINE_RE = re.compile(
 # dispatch point); the raw corpus stays untouched on disk for jsmax /
 # run_js_analysis mining.
 #
-# Live VPS testing surfaced four MORE universal crawler-noise classes that
+# Four MORE universal crawler-noise classes that
 # no framework-name allowlist can cover (any SPA, any host:port):
 #   4. static client-side SCRIPT files of any name (.js/.mjs/.cjs/.ts/.tsx/
 #      .jsx — /Zone.js, /about.component-IIQZi-j4.js, /application/scripts.js)
@@ -535,7 +535,7 @@ def prioritized_endpoints(truth: dict[str, Any] | None,
 
     Priority: parameterized routes > auth-ish routes > API/GraphQL routes >
     non-CDN origin hosts > plain URLs. Structured OpenAPI/Swagger rows
-    (truth["api_endpoints"], feat/openapi-surface-ingestion) rank FIRST:
+    (truth["api_endpoints"]) rank FIRST:
     mutating POST/PUT/DELETE/PATCH operations, ``{id}``-style IDOR
     candidates and auth/admin/file/exec routes are exactly what an
     ephemeral worker should probe before blindly hitting ``/``. Every row
@@ -550,7 +550,7 @@ def prioritized_endpoints(truth: dict[str, Any] | None,
     blocks), minified-JS member-access tokens (/a.number/t.do) and IANA
     MIME-type path artifacts (/application/vnd.…, /text/plain, …) are
     dropped, and the remaining rows are deduplicated on their normalized
-    endpoint path BEFORE fan-out — a katana crawl over an Angular SPA used to
+    endpoint path BEFORE fan-out, so a katana crawl over an Angular SPA cannot
     burn every worker slot on /%7B%7Bhref%7D%7D/socket.io/main.js-style
     non-endpoints."""
     if not truth or not isinstance(truth, dict):
@@ -622,8 +622,8 @@ def prioritized_endpoints(truth: dict[str, Any] | None,
         if any(k in route for k in ("api", "graphql", "gql", "/v1", "/v2",
                                     "/v3", "/rest/")):
             s += 3
-        # OpenAPI/Swagger structured rows (feat/openapi-surface-ingestion):
-        # mutating operations, {id}-style IDOR candidates and auth / admin /
+        # OpenAPI/Swagger structured rows: mutating operations, {id}-style
+        # IDOR candidates and auth / admin /
         # file / exec markers are the high-value routes a worker must hit
         # before wasting turns on the 404-stub root.
         if ep.get("api_spec"):

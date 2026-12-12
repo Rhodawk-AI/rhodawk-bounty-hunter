@@ -1,4 +1,4 @@
-"""QA Batch 1 (Ubuntu 24.04 installer bugs B1-01..B1-07) regression tests.
+"""(Ubuntu 24.04 installer bugs B1-01..B1-07) regression tests.
 
 Coverage:
 - B1-01  install_tools.sh --browser bootstraps playwright PEP 668-safe into
@@ -177,7 +177,7 @@ class TestB102Sisakulint:
 
 class TestB104DefaultRunGating:
     def test_default_run_never_attempts_or_counts_sisakulint(self, tmp_path):
-        # B-4 (v2.3.3 QA): a default run with ZERO core tools present now
+        # B-4: a default run with ZERO core tools present now
         # fails closed (exit 1 + explicit failure status) instead of the old
         # false-green exit 0 — the sisakulint gating assertions are unchanged.
         proc = _run_tools([], tmp_path,

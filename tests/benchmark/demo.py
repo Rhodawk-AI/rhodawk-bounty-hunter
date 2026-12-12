@@ -5,8 +5,8 @@ The plan requires confirming live-vs-hardened BEFORE trusting the fixture as a
 precision / true-negative benchmark target. `tests/benchmark/_hardened_fixture.py`
 ships fully hardened (all 6 bug classes fixed), so it is our PRECISION /
 true-negative target: the verifier must reject every probe against it. This
-driver boots the fixture directly (no repo-root dependency — the retired
-root-level demo app it used to launch is gone) and asserts exactly that, so a future
+driver boots the fixture directly (no repo-root dependency — the root-level
+demo app it once launched is retired) and asserts exactly that, so a future
 regression that re-introduces a bug into the fixture (or weakens a verifier
 into a false positive) fails loudly.
 

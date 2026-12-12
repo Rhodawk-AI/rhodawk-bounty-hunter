@@ -1,4 +1,4 @@
-"""Fix 6 red-to-green: `rhodawk doctor` must NOT hard-fail (exit 1) when the
+"""red-to-green: `rhodawk doctor` must NOT hard-fail (exit 1) when the
 reconFTW checkout is absent.
 
 Defect (rhodawk-blueprint.md gap #8 / mission item 6): every delegated
@@ -34,7 +34,7 @@ def test_doctor_missing_reconftw_is_skip_not_fail(tmp_path):
     assert proc.returncode == 0, f"doctor exited {proc.returncode}:\n{out[-800:]}"
     assert "[FAIL]" not in out, f"unexpected FAIL line:\n{out[-800:]}"
     assert "reconFTW checkout" in out  # still reported
-    # QA Stage-1 (Bug 3): an absent OPTIONAL checkout is informational SKIP,
+    # (Bug 3): an absent OPTIONAL checkout is informational SKIP,
     # not a WARN — `rhodawk doctor --strict` must exit 0 without it.
     for line in out.splitlines():
         if "reconFTW checkout" in line:

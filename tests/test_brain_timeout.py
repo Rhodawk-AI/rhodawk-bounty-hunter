@@ -1,20 +1,18 @@
-"""QA Batch 8, Finding 2 regression — brain.py chat POST timeout + retry.
+"""Finding 2 regression — brain.py chat POST timeout + retry.
 
-Two verified day-0 (v2.3.4 walkthrough) defects on NVIDIA NIM:
+Two pinned behaviors on NVIDIA NIM:
 
-1.  `analyze_recon()` never wrote `recon_brief.md` on NIM: the nemotron
-    reasoning models deliberate for minutes before the first token, but the
-    chat POST was hardcoded `timeout=120` — every call died as
-    requests.exceptions.ReadTimeout, chat() returned "" and the brief was
-    skipped. The timeout is now resolved per call: $RHODAWK_BRAIN_TIMEOUT /
+1.  `analyze_recon()` must write `recon_brief.md` on NIM even though the
+    nemotron reasoning models deliberate for minutes before the first
+    token: the chat POST timeout resolves per call — $RHODAWK_BRAIN_TIMEOUT /
     config.json ["brain_timeout"] override (honored verbatim, even below the
     reasoning floor), then a >=300s floor for reasoning/ultra/omni model
-    families, else the historical 120s default. The NVIDIA default model
+    families, else the 120s default. The NVIDIA default model
     stays nvidia/nemotron-3-ultra-550b-a55b (no churn).
 
-2.  A single transient NIM stall killed the whole analysis. Both the
+2.  A single transient NIM stall must not kill the whole analysis. Both the
     OpenAI-compatible path (_chat_openai_compat) and the Claude HTTP
-    fallback (_chat_claude) now get ONE bounded retry (~5s backoff) on
+    fallback (_chat_claude) get ONE bounded retry (~5s backoff) on
     requests.exceptions.ReadTimeout — max 1 retry, never a third call.
 
 Offline-deterministic: the HTTP session is a recording fake; nothing

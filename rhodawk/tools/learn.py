@@ -33,10 +33,10 @@ try:
     import certifi
     _SSL_CTX = ssl.create_default_context(cafile=certifi.where())
 except ImportError:
-    # certifi isn't installed — never disable verification: see
-    # SECURITY-REVIEW-2026-08-22.md finding #9 — this fallback used to
-    # disable verification outright, silently exposing every request to
-    # MITM on any stock install, since certifi is not a declared dependency.
+    # certifi isn't installed — never disable verification: the fallback
+    # below stays a verifying
+    # context (system CA store), since certifi is not a declared dependency
+    # and a non-verifying fallback would expose every request to MITM.
     _SSL_CTX = ssl.create_default_context()
 
 # ─── Color codes ──────────────────────────────────────────────────────────────

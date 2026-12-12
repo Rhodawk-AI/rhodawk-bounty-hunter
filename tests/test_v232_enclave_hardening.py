@@ -1,4 +1,4 @@
-"""v2.3.2 enclave/sandbox hardening regression suite (live-VPS E2E batch 2).
+"""enclave/sandbox hardening regression suite (live-VPS E2E batch 2).
 
 Covers the four P0/P1 enclave defects from the dual-agent RCA:
 
@@ -90,7 +90,7 @@ def test_locked_cfg_module_disabled_for_passive_mode(tmp_path, manifest):
 
 
 # ─────────────────────────────────────────────────────────────────────
-# URL / host:port target normalization (fix 8)
+# URL / host:port target normalization
 # ─────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("raw,expected_host", [
@@ -129,7 +129,7 @@ def test_compile_bundle_preserves_port_for_scope_evaluation(tmp_path, manifest):
 
 
 # ─────────────────────────────────────────────────────────────────────
-# session_dir hardening + shared scope-value resolution (fix 7)
+# session_dir hardening + shared scope-value resolution
 # ─────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("bad", ["../escape", "/abs/path.json", "a/b",
@@ -220,7 +220,7 @@ def test_down_with_state_invokes_compose_down_with_profile(tmp_path, orch,
 
 
 # ─────────────────────────────────────────────────────────────────────
-# SIGTERM during a sandboxed reconftw run tears the enclave down (fix 6)
+# SIGTERM during a sandboxed reconftw run tears the enclave down
 # ─────────────────────────────────────────────────────────────────────
 
 def _make_docker_stub(log_path: Path, tmp_path: Path) -> Path:
@@ -295,7 +295,7 @@ def test_sigterm_during_run_reconftw_triggers_down(tmp_path, manifest):
 
 
 # ─────────────────────────────────────────────────────────────────────
-# Dockerfile / entrypoint / compose static contracts (fix 5)
+# Dockerfile / entrypoint / compose static contracts
 # ─────────────────────────────────────────────────────────────────────
 
 def test_dockerfile_pins_digest_and_neutralizes_preflight():
@@ -343,7 +343,7 @@ def test_bundle_omits_x_when_excludes_empty(tmp_path):
     assert bundle.pass_out_of_scope_file is False
     argv = bundle.reconftw_argv()
     assert "-x" not in argv
-    # v2.3.3 (Issue 4): -o is NEVER passed (upstream output() deletes the
+    # o is NEVER passed (upstream output deletes the
     # workspace before its post-run writers run) — the out dir travels via
     # RHODAWK_RECONFTW_OUTPUT_DIR to the enclave shim instead.
     assert "-i" in argv and "-f" in argv
@@ -389,7 +389,7 @@ def test_container_argv_uses_container_paths(tmp_path):
     path = Path(m.save(str(tmp_path / "scope" / "p.json")))
     bundle = compile_bundle(path, "127.0.0.1",
                             home=tmp_path / "rhodawk-home", mode="r")
-    # v2.3.3 (Issue 4): out_dir stays accepted for backwards compatibility
+    # out_dir stays accepted for backwards compatibility
     # but is NO LONGER rendered onto the argv (no -o) — it reaches the shim
     # via the RHODAWK_RECONFTW_OUTPUT_DIR exec env instead.
     argv = bundle.reconftw_argv(out_dir="/c/run/out", base_dir="/c/run")

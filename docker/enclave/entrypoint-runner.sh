@@ -29,7 +29,7 @@ export HTTP_PROXY="${PROXY_URL}" HTTPS_PROXY="${PROXY_URL}" ALL_PROXY="${PROXY_U
 export http_proxy="${PROXY_URL}" https_proxy="${PROXY_URL}" all_proxy="${PROXY_URL}"
 export NO_PROXY="localhost,127.0.0.1,${PROXY_IP}"
 export no_proxy="${NO_PROXY}"
-# v2.2.0 3-Plane endpoints for the chaos harness (HTTP :8080, Scoped DNS
+# 3-Plane endpoints for the chaos harness (HTTP:8080, Scoped DNS
 # :53, Scoped SOCKS5 :1080 — all configurable).
 export RHODAWK_PROXY_DNS="${RHODAWK_PROXY_DNS:-${PROXY_IP}:${RHODAWK_PROXY_DNS_PORT:-53}}"
 export RHODAWK_PROXY_SOCKS5="${RHODAWK_PROXY_SOCKS5:-${PROXY_IP}:${RHODAWK_PROXY_SOCKS_PORT:-1080}}"
@@ -43,7 +43,7 @@ export RHODAWK_SCOPE_MANIFEST="${RHODAWK_SCOPE_MANIFEST:-/etc/rhodawk/compiled_s
 
 echo "[rhodawk-runner] egress locked to PEP ${PROXY_URL} (air-gapped pentest_net)" >&2
 if [ "$#" -eq 0 ]; then
-    # Idle keep-alive (live-Docker Fix 1): compose starts the runner with
+    # Idle keep-alive: compose starts the runner with
     # `sleep infinity`, and `docker compose exec` sessions must find it Up.
     # An interactive `exec bash` would exit 0 immediately without a TTY,
     # killing the container right after its banner (the reported bug).

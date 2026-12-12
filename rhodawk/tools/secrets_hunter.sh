@@ -27,7 +27,7 @@ warn() { echo -e "${YELLOW}[!]${NC} $1"; }
 hit()  { echo -e "${MAG}[SECRET]${NC} $1"; }
 err()  { echo -e "${RED}[-]${NC} $1" >&2; }
 
-# umask 077 (R-18): secret scans produce files full of credential material —
+# umask 077: secret scans produce files full of credential material —
 # never world-readable.
 umask 077
 MODE=""; TARGET=""; OUT_DIR="${SECRETS_OUT_DIR:-${RHODAWK_HOME:-$HOME/.rhodawk}/findings/secrets/$(date +%Y%m%d_%H%M%S)}"
@@ -48,7 +48,7 @@ done
 
 mkdir -p "$OUT_DIR"
 
-# ── Fail-closed scope gate (R-16) ────────────────────────────────────────────
+# ── Fail-closed scope gate ────────────────────────────────────────────
 # Same manifest contract as recon_engine.sh: a resolvable compiled_scope.json
 # must pass SHA-256 verification before this tool runs (missing/tampered =
 # exit 3 + JSONL audit). js-bundle mode auto-detects the session manifest from
@@ -97,9 +97,9 @@ _run_gitleaks() {
   gitleaks "$subcmd" --source "$target" --report-format json --report-path "$OUT_DIR/gitleaks.json" --redact \
     >/dev/null 2>&1 || true
   if [ -s "$OUT_DIR/gitleaks.json" ]; then
-    # Audit R-15: pass the path as sys.argv[1] — the old inline code
-    # interpolated OUT_DIR into a python string literal, which broke (or
-    # executed) whenever OUT_DIR contained shell metacharacters.
+    # Pass the path as sys.argv[1]: interpolating OUT_DIR into a python
+    # string literal would break (or execute) whenever OUT_DIR contains
+    # shell metacharacters.
     local n; n=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))))" "$OUT_DIR/gitleaks.json" 2>/dev/null || echo 0)
     [ "$n" -gt 0 ] && hit "gitleaks: $n leak(s)" || ok "gitleaks: clean"
   fi

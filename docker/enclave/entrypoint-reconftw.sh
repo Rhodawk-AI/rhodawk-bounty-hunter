@@ -1,5 +1,5 @@
 #!/bin/bash
-# entrypoint-reconftw.sh — air-gapped FULL reconFTW runner shim (v2.2.0).
+# entrypoint-reconftw.sh — air-gapped FULL reconFTW runner shim.
 #
 # Verifies the 3-plane PEP wiring BEFORE any reconFTW code runs, then
 # execs reconftw.sh with the arguments given (the LOCKED compiled config
@@ -47,7 +47,7 @@ export no_proxy="${NO_PROXY}"
 export SSL_CERT_FILE="${CA_CERT}" REQUESTS_CA_BUNDLE="${CA_CERT}" CURL_CA_BUNDLE="${CA_CERT}"
 export RHODAWK_PROXY_SOCKS_URL="${SOCKS_URL}"
 
-# Locked proxychains conf (Live-Docker Fix 2, v2.2.0): the bundle's
+# Locked proxychains conf: the bundle's
 # strict_chain + proxy_dns + socks5 <PEP> :1080 conf arrives via the exec
 # env (run_reconftw passes RHODAWK_RECONFTW_PROXYCHAINS_CONF at the
 # IN-CONTAINER path). proxychains4 honors PROXYCHAINS_CONF_FILE; the
@@ -76,7 +76,7 @@ fi
 echo "[reconftw-runner] egress locked to 3-plane PEP ${PROXY_IP} " \
      "(http:${HTTP_PORT} dns:${DNS_PORT} socks5:${SOCKS_PORT})" >&2
 
-# ── offline resolver pre-bake (v2.3.2) ───────────────────────────────────────
+# ── offline resolver pre-bake ───────────────────────────────────────
 # The locked cfg sets update_resolvers=false + generate_resolvers=false, but
 # upstream still READS resolvers.txt from its checkout at startup; a missing
 # file sent preflight down the "fetch resolvers from trickest (github)" path
@@ -94,12 +94,12 @@ else
          "${PROXY_IP}:${DNS_PORT} (${RTW_RESOLVERS})" >&2
 fi
 
-# ── ProjectDiscovery Go tools → Plane 1 HTTP PEP (v2.3.3 follow-up) ──────────
+# ── ProjectDiscovery Go tools → Plane 1 HTTP PEP ──────────
 # Go binaries IGNORE proxychains4 (LD_PRELOAD) and the pinned httpx/katana/
 # subfinder/urlfinder/nuclei builds ignore HTTP_PROXY/HTTPS_PROXY env for
 # their direct probes; inside air-gapped pentest_net (internal: true) those
-# direct TCP probes time out silently (live evidence: webprobe_full 38s with
-# ZERO plane:"http" audit entries → Web hosts: 0 → EMPTY_SURFACE). Their ONLY
+# direct TCP probes time out silently (zero plane:"http" audit entries →
+# Web hosts: 0 → EMPTY_SURFACE). Their ONLY
 # reliable route is each tool's DEFAULT config file
 # ($HOME/.config/<tool>/config.yaml) — verified flag types from tool source:
 #   httpx     -proxy/-http-proxy  StringVar   → scalar YAML  (runner/options.go
@@ -142,7 +142,7 @@ write_pd_proxy_configs() {
 }
 
 # nuclei templates: reconftw passes `-t "${NUCLEI_TEMPLATES_PATH}"` (= $HOME/
-# nuclei-templates) EXPLICITLY on every nuclei invocation, so the live
+# nuclei-templates) EXPLICITLY on every nuclei invocation, so
 # "[FTL] Could not run nuclei: no templates provided for scan" means that
 # path did not resolve to a populated dir. The Dockerfile symlinks
 # $HOME/nuclei-templates -> /root/nuclei-templates only when the base image
@@ -175,12 +175,12 @@ resolve_nuclei_templates() {
 write_pd_proxy_configs
 resolve_nuclei_templates
 
-# Tail dispatch (Live-Docker Fix 1, v2.2.0 — the rc=128→rc=137 race):
+# Tail dispatch (the rc=128→rc=137 race):
 # compose runs the ENTRYPOINT with CMD ["sleep", "infinity"], so $#=2 and a
-# bare `[ "$#" -eq 0 ]` test fell through to `reconftw.sh sleep infinity` —
-# reconftw.sh printed its usage for ~2s, exited 128, Docker restarted the
-# container and SIGKILLed (137) any `docker compose exec` recon run that was
-# in flight. Dispatch on the FIRST argument instead:
+# bare `[ "$#" -eq 0 ]` test would fall through to `reconftw.sh sleep
+# infinity` — reconftw.sh would print its usage and exit 128, Docker would
+# restart the container and SIGKILL (137) any in-flight `docker compose
+# exec` recon run. Dispatch on the FIRST argument instead:
 #   ""     → idle keep-alive (exec sessions never pass zero args);
 #   sleep  → compose idle keep-alive — exec it verbatim, NEVER forward to
 #            reconftw.sh;
@@ -197,11 +197,11 @@ case "${1:-}" in
 esac
 cd "${RTW_HOME}"
 
-# v2.3.3 follow-up 2 (dnsx open-stdin hang): `docker compose exec -T` keeps
+# dnsx open-stdin hang: `docker compose exec -T` keeps
 # stdin as an OPEN PIPE (not a TTY), and Go tools (dnsx, subfinder, httpx…)
 # read a non-TTY stdin even when `-l <file>`/`-d <domain>` is supplied —
-# `sub_active` (dnsx -l .tmp/subs_no_resolved.txt) waited forever with ZERO
-# DNS queries sent (live A/B: open_stdin_rc=124 vs devnull_stdin_rc=0).
+# `sub_active` (dnsx -l .tmp/subs_no_resolved.txt) would wait forever with
+# ZERO DNS queries sent.
 # Both run paths below inherit stdin from this shell, so point the shell's
 # inherited stdin at EOF BEFORE dispatching to reconftw.sh. This does NOT
 # touch tools inside reconFTW that explicitly pipe or redirect (`< file`,
@@ -210,7 +210,7 @@ cd "${RTW_HOME}"
 # interactive on purpose (manual `exec` sessions keep their terminal).
 exec </dev/null
 
-# v2.3.3 (live-VPS Issue 4): reconftw.sh runs WITHOUT `exec` so the shim can
+# reconftw.sh runs WITHOUT `exec` so the shim can
 # sync outputs after it exits. Upstream modes.sh calls core.sh output() when
 # -o is passed — which DELETES the /reconftw/Recon/<domain> workspace before
 # build_hotlist / the RESULTS summary / write_perf_summary (.log/) /
@@ -219,10 +219,10 @@ exec </dev/null
 # ".log/perf_summary.json: No such file or directory" and
 # "[FAIL] Failed to create directories: report" plus a 0/0 RESULTS block
 # (EMPTY_SURFACE) even on productive runs. The LOCKED run path (enclave.py)
-# no longer passes -o; reconftw.sh keeps its default workspace intact for the
-# WHOLE run, and the shim copies it into the bind-mounted bundle output dir
-# (RHODAWK_RECONFTW_OUTPUT_DIR) afterwards — the host-side
-# sync_runner_outputs()/recon_fusion path reads from there as before.
+# therefore never passes -o: reconftw.sh keeps its default workspace intact
+# for the WHOLE run, and the shim copies it into the bind-mounted bundle
+# output dir (RHODAWK_RECONFTW_OUTPUT_DIR) afterwards — the host-side
+# sync_runner_outputs()/recon_fusion path reads from there.
 # An explicit `-o` in a MANUAL shim invocation is still forwarded verbatim.
 for _a in "$@"; do
     if [ "$_a" = "-o" ]; then

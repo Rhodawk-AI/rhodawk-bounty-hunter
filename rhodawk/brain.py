@@ -177,7 +177,7 @@ if _ollama_lib is None:
 
     _ollama_lib = _OllamaHTTPModule()
 
-# ── v2.3.0 (Pillar A, Component 6): brain-phase token telemetry ────────────────
+# ── brain-phase token telemetry ───────────────────────────────────────────────
 # Every brain.py LLM call (analyze_recon, interpret_scan, chain, report,
 # triage) appends ONE row to $RHODAWK_HOME/telemetry/<target>/token_ledger.jsonl
 # with component="brain" (or "chain" for the chain builder) — the <$5/day
@@ -199,7 +199,7 @@ def configure_brain_telemetry(target: str, ledger=None, home=None) -> None:
         _BRAIN_TELEMETRY["ledger"] = ledger
         _BRAIN_TELEMETRY["target"] = target
         _BRAIN_TELEMETRY["run_id"] = (
-        f"brain-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}")  # noqa: E501 (v2.3.2: tz-aware, Py3.12-clean)
+        f"brain-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}")  # noqa: E501
     except Exception:  # noqa: BLE001 - telemetry is best-effort
         _BRAIN_TELEMETRY["ledger"] = None
 
@@ -226,7 +226,7 @@ def _log_brain_llm_call(label: str, prompt: str, response: str,
     Usage estimation: providers that report counts (cloud /api responses,
     Ollama's prompt_eval_count/eval_count) are used verbatim; otherwise the
     deterministic ceil(len/4) fallback applies with usage_estimated=True.
-    BUG-007: ``error`` marks a FAILED call (HTTP 4xx/5xx, SSL, timeout) —
+    ``error`` marks a FAILED call (HTTP 4xx/5xx, SSL, timeout) —
     the row is still written (with the error text) but the ledger forces
     estimated_cost_usd to 0.0 so outages never accrue billable spend."""
     try:
@@ -265,12 +265,11 @@ def _log_brain_llm_call(label: str, prompt: str, response: str,
         pass
 
 
-# ── v2.3.0 (Pillar A, Component 6): grounded <=4 KB recon truth slice ─────────
-# The recon-analysis prompt previously fed mostly AGGREGATE counts ("42 urls,
-# 12 hosts") — the model hallucinated around numbers. This renders the
-# CONCRETE, deduplicated, redacted artifacts (top JS paths, 200/401/403 hits,
-# parameterized API/GraphQL/auth routes, non-CDN origin hosts, tech
-# fingerprints) capped at a hard 4096 bytes.
+# ── grounded <=4 KB recon truth slice ─────────────────────────────────────────
+# The recon-analysis prompt is fed CONCRETE, deduplicated, redacted artifacts
+# (top JS paths, 200/401/403 hits, parameterized API/GraphQL/auth routes,
+# non-CDN origin hosts, tech fingerprints) — not AGGREGATE counts, which the
+# model hallucinates around — capped at a hard 4096 bytes.
 _GROUNDED_SLICE_MAX_BYTES = 4096
 
 
@@ -462,7 +461,7 @@ class LLMClient:
     # NVIDIA NIM accepts friendly aliases; everything normalizes to "nvidia".
     NIM_ALIASES = {"nim": "nvidia", "nvidia-nim": "nvidia", "nvidia_nim": "nvidia"}
 
-    # QA batch 8 (Finding 2): NVIDIA NIM reasoning models (nemotron-ultra and
+    # (Finding 2): NVIDIA NIM reasoning models (nemotron-ultra and
     # friends) routinely deliberate for 3-10 minutes before the first token;
     # the hardcoded 120s POST timeout turned every such call into
     # requests.exceptions.ReadTimeout, chat() returned "" and analyze_recon()
@@ -497,18 +496,18 @@ class LLMClient:
         self._http       = None   # requests session for OpenAI-compatible APIs
         self.available   = False
         self.description = ""
-        # B2-05: a configured-but-offline provider (e.g. ollama) is probed by
-        # the explicit init AND again by the auto-detect fallback walk below —
-        # the same "[Brain] Ollama connection failed" line printed twice,
-        # back-to-back. Record warned providers so each failure prints once
-        # per invocation.
+        # A configured-but-offline provider (e.g. ollama) is probed by
+        # the explicit init AND again by the auto-detect fallback walk below,
+        # which would print the same "[Brain] Ollama connection failed" line
+        # twice, back-to-back. Record warned providers so each failure prints
+        # once per invocation.
         self._warned_providers: set = set()
-        # Live-run fix: ~/.rhodawk/config.json (written by `rhodawk setup`)
-        # is the durable provider config — provider, API key, NIM base URL and
-        # model. The setup wizard only exported those into ITS OWN process, so
-        # a fresh `rhodawk <target> -recon` shell reached _init_provider with
-        # no key in the environment and printed "No LLM provider available".
-        # Load the saved config here (see _load_saved_config / _saved_value).
+        # ~/.rhodawk/config.json (written by `rhodawk setup`) is the durable
+        # provider config — provider, API key, NIM base URL and model. The
+        # setup wizard only exports those into ITS OWN process, so a fresh
+        # `rhodawk <target> -recon` shell reaches _init_provider with no key
+        # in the environment. Load the saved config here (see
+        # _load_saved_config / _saved_value).
         self._saved_cfg  = self._load_saved_config()
 
         saved_provider = self.NIM_ALIASES.get(
@@ -563,7 +562,7 @@ class LLMClient:
         ensure_home_migrated()
         """Load the provider config saved by `rhodawk setup` — the same file
         engine.py writes (now $RHODAWK_HOME/config.json, default
-        ~/.rhodawk/config.json — v2.1.4 Bug #19 parity). RHODAWK_CONFIG_FILE
+        ~/.rhodawk/config.json). RHODAWK_CONFIG_FILE
         overrides the path for tests/CI. Accepts both the uppercase keys the
         wizard saves (NVIDIA_API_KEY, NVIDIA_NIM_BASE_URL) and the lowercase
         variants (nvidia_api_key, nvidia_nim_base_url). Never raises."""
@@ -608,11 +607,11 @@ class LLMClient:
 
     def _init_provider(self, provider: str) -> None:
         self.available = False
-        # Live-run fix: a key saved by `setup` (cfg["NVIDIA_API_KEY"],
-        # cfg["GROQ_API_KEY"], ...) must work in a fresh shell even when the
-        # env var isn't exported — the setup wizard only ever exported it in
-        # its own process. setdefault keeps explicitly exported vars winning;
-        # lowercase config variants are accepted too.
+        # A key saved by `setup` (cfg["NVIDIA_API_KEY"], cfg["GROQ_API_KEY"],
+        # ...) must work in a fresh shell even when the env var isn't
+        # exported — the setup wizard only exports it in its own process.
+        # setdefault keeps explicitly exported vars winning; lowercase config
+        # variants are accepted too.
         env_name = self.PROVIDER_KEY_ENV.get(provider, "")
         if env_name and not os.environ.get(env_name):
             saved_key = self._saved_value(env_name, env_name.lower(),
@@ -630,11 +629,10 @@ class LLMClient:
             except Exception as e:
                 # Passive inspections (rhodawk status) probe Ollama on a fresh
                 # machine all the time — a refused local connection there is
-                # expected, not actionable, and used to print straight above
-                # the clean "Provider: not configured" status line.
-                # B2-05: print at most once per invocation — the explicit
-                # init AND the auto-detect fallback walk both probe ollama,
-                # which duplicated the connection-refused line back-to-back.
+                # expected, not actionable, so it never prints above the clean
+                # "Provider: not configured" status line. Warn at most once
+                # per invocation: the explicit init AND the auto-detect
+                # fallback walk both probe ollama.
                 if (not getattr(self, "_quiet", False)
                         and provider not in self._warned_providers):
                     self._warned_providers.add(provider)
@@ -671,7 +669,7 @@ class LLMClient:
             self._http = requests.Session()
             self._http.headers.update({"Authorization": f"Bearer {key}",
                                        "Content-Type": "application/json"})
-            # BUG-006 (v2.3.3 QA): honor a custom OpenAI-compatible endpoint
+            # honor a custom OpenAI-compatible endpoint
             # (parity with rhodawk-agent --base-url). Precedence mirrors
             # agent_providers.resolve_provider_config: $OPENAI_BASE_URL env >
             # saved config base_url (generic or openai-prefixed) > official
@@ -913,7 +911,7 @@ class LLMClient:
         if not self.available:
             return ""
         model = model or self.model
-        # BUG-007: remember the LAST chat failure so callers that must
+        # remember the LAST chat failure so callers that must
         # distinguish "empty response" from "call failed" (Brain._stream
         # telemetry) can — chat() keeps its "" return contract.
         self._last_chat_error = ""
@@ -937,7 +935,7 @@ class LLMClient:
             ):
                 return self._chat_openai_compat(model, system, user, max_tokens, temperature)
         except Exception as e:
-            # BUG-007: capture the failure for the telemetry layer before
+            # capture the failure for the telemetry layer before
             # honoring the "" return contract.
             self._last_chat_error = f"{type(e).__name__}: {e}"
             print(
@@ -963,7 +961,7 @@ class LLMClient:
         return (resp.get("message", {}).get("content") or "").strip()
 
     def _brain_timeout(self, model: str | None = None) -> int:
-        """QA batch 8 (Finding 2): resolve the chat POST read timeout.
+        """(Finding 2): resolve the chat POST read timeout.
 
         Precedence:
           1. $RHODAWK_BRAIN_TIMEOUT env, then config.json ["brain_timeout"]
@@ -1030,7 +1028,7 @@ class LLMClient:
         import json as _json
         body = {"model": m, "max_tokens": max_tokens, "system": system,
                 "messages": [{"role": "user", "content": user}]}
-        # QA batch 8 (Finding 2): resolved timeout + Claude parity for the
+        # (Finding 2): resolved timeout + Claude parity for the
         # OpenAI-compat bounded read-timeout retry.
         r = self._post_with_readtimeout_retry(
             "https://api.anthropic.com/v1/messages",
@@ -1110,8 +1108,8 @@ class LLMClient:
                              {"role": "user",   "content": user}]}
         if self.provider == "deepseek":
             body["model"], body["thinking"] = self._deepseek_model_and_thinking(m)
-        # QA batch 8 (Finding 2): resolved timeout + one bounded ReadTimeout
-        # retry instead of the hardcoded 120s single-shot POST.
+        # Resolved timeout + one bounded ReadTimeout
+        # retry — never a hardcoded 120s single-shot POST.
         r = self._post_with_readtimeout_retry(
             f"{base}/chat/completions",
             data=_json.dumps(body), timeout=self._brain_timeout(m))
@@ -1130,7 +1128,7 @@ class LLMClient:
         payload = r.json()
         choice = (payload.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
-        # v2.3.2 (fix 14): surface the truncation state so the 7-Question
+        # surface the truncation state so the 7-Question
         # Gate can retry instead of parsing a half-thought as UNKNOWN.
         #   finish_reason "length"  → the completion budget was exhausted;
         #   _last_content_empty     → the answer channel was null and the
@@ -1148,7 +1146,7 @@ class LLMClient:
         return text
 
     def _live_openai_models(self, official_base: str) -> list[str]:
-        """B-3 (v2.3.3 QA): live GET ``{base_url}/models`` on a CUSTOM base.
+        """Live GET ``{base_url}/models`` on a CUSTOM base.
 
         Fires only when a self-hosted / proxy base URL is configured
         ($NVIDIA_NIM_BASE_URL / $OPENAI_BASE_URL / config.json["base_url"] —
@@ -1198,7 +1196,7 @@ class LLMClient:
         elif self.provider == "claude":
             return ["claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5-20251001"]
         elif self.provider == "openai":
-            # B-3: custom base URL ($OPENAI_BASE_URL / config.json
+            # Custom base URL ($OPENAI_BASE_URL / config.json
             # ["base_url"]) -> live {base_url}/models first, static official
             # catalog only as the fallback.
             live = self._live_openai_models("https://api.openai.com/v1")
@@ -1246,7 +1244,7 @@ class LLMClient:
                 "openrouter/auto",
             ]
         elif self.provider == "nvidia":
-            # B-3: a self-hosted NIM endpoint exposes exactly its own loaded
+            # A self-hosted NIM endpoint exposes exactly its own loaded
             # model — query {base_url}/models live first when a custom
             # NVIDIA_NIM_BASE_URL / config base_url is configured; the
             # static hosted-catalog highlights below are the FALLBACK.
@@ -1471,7 +1469,7 @@ def _pick_triage_model(preferred: str = None) -> str | None:
     return _pick_model()  # fall back to analysis model
 
 
-# ── v2.3.2 (fix 14): reasoning-model budgeting + tolerant gate parsing ────────
+# ── reasoning-model budgeting + tolerant gate parsing ────────────────
 # Reasoning-capable models (NVIDIA NIM nemotron, deepseek-r1, "thinking" /
 # "reasoning" variants, o1/o3-class, QwQ) burn most of the completion budget
 # inside reasoning_content BEFORE emitting the answer: a 1,000-token gate
@@ -1491,14 +1489,14 @@ def _reasoning_token_budget(base: int, model: str) -> int:
 
 # The 7-Question Gate's contract is a "VERDICT: SUBMIT|CHAIN|DROP" line, but
 # models decorate it (markdown bold, leading bullets/quotes, extra spaces) or
-# embed it inside reasoning text. The old strict line.startswith("VERDICT:")
-# missed all of those and degraded good verdicts to UNKNOWN.
+# embed it inside reasoning text, so a strict line.startswith("VERDICT:")
+# match would miss all of those and degrade good verdicts to UNKNOWN.
 _VERDICT_RE = re.compile(
     r"(?im)^[ \t]*(?:[*>\-`#]+[ \t]*)*\**[ \t]*VERDICT[ \t]*:[ \t]*\**[ \t]*"
     r"(SUBMIT|CHAIN|DROP)\b")
 
 
-# QA Batches 1-5 (Issue 5): Ollama reasoning models (qwen3 family) stream a
+# Ollama reasoning models (qwen3 family) stream a
 # <think>…</think> deliberation INSIDE the answer channel. The deliberation
 # drafts verdicts too ("VERDICT: DROP" mid-think), so a first-match search
 # over the raw text could latch onto a discarded draft instead of the final
@@ -1558,10 +1556,9 @@ class Brain:
         self._llm = LLMClient(provider or os.environ.get("BRAIN_PROVIDER"), model=model)
 
         if not self._llm.available:
-            # B4-06: the old hint ("Set BRAIN_PROVIDER and API key") sent
-            # operators hunting for an undocumented env var — the supported
-            # route is `rhodawk setup`. BRAIN_PROVIDER stays a valid override,
-            # so the hint names the CLI first and keeps the override mention.
+            # The supported route is `rhodawk setup`, so the hint names the
+            # CLI first; BRAIN_PROVIDER stays a valid override and keeps its
+            # mention.
             print(f"{YELLOW}[!] No LLM provider available — run: rhodawk setup "
                   f"(or export BRAIN_PROVIDER + its API key, or start Ollama). "
                   f"Check configured providers: rhodawk providers{NC}")
@@ -1586,11 +1583,9 @@ class Brain:
             # This avoids silently switching to a second local model.
             self.triage_model = self.model if model else (_pick_triage_model() or self.model)
         else:
-            # BUG-006 (v2.3.3 QA): a persisted config model (cfg["model"] or
+            # a persisted config model (cfg["model"] or
             # cfg["models"][<provider>] — already resolved inside LLMClient)
-            # must NOT be overridden by the provider's static default
-            # (nvidia/nemotron-3-ultra-550b-a55b used to clobber any saved
-            # nvidia model whenever --model / $BRAIN_MODEL was unset).
+            # must NOT be overridden by the provider's static default.
             self.model        = (model or self._llm.model
                                  or LLMClient.DEFAULT_MODELS.get(
                                      self._llm.provider))
@@ -1670,10 +1665,10 @@ Keep it under 80 words total."""
     def _stream_fast(self, user_prompt: str, label: str, max_tokens: int = 1500) -> str:
         """Stream using the fast triage model (BaronLLM if installed).
 
-        v2.3.2 (fix 14): the model swap is restored in ``finally`` — an
-        exception inside _stream used to leave ``self.model`` stuck on the
-        triage model for the rest of the Brain instance's life — and
-        reasoning-capable triage models get a ≥4096 completion budget."""
+        The model swap is restored in ``finally`` so an exception inside
+        _stream can never leave ``self.model`` stuck on the triage model for
+        the rest of the Brain instance's life; reasoning-capable triage
+        models get a ≥4096 completion budget."""
         orig = self.model
         self.model = self.triage_model
         try:
@@ -1686,7 +1681,7 @@ Keep it under 80 words total."""
                 system: str = BRAIN_SYSTEM) -> str:
         """Call the active LLM provider, print response live (Ollama streams; cloud APIs print after).
 
-        v2.3.0: `system` is parameterizable so the chain builder can use a
+        `system` is parameterizable so the chain builder can use a
         clean structured-completion system prompt instead of the agentic
         BRAIN_SYSTEM; every call is recorded in the token ledger
         (component brain/chain/validate)."""
@@ -1732,7 +1727,7 @@ Keep it under 80 words total."""
                     max_tokens=max_tokens, temperature=0.3,
                 )
                 print(full_text, flush=True)
-                # BUG-007: LLMClient.chat swallows transport failures
+                # LLMClient.chat swallows transport failures
                 # (HTTP 4xx/5xx, SSL, timeout) and returns "" — the
                 # recorded error keeps the telemetry row honest.
                 llm_error = str(getattr(self._llm, "_last_chat_error", "") or "")
@@ -1750,11 +1745,10 @@ Keep it under 80 words total."""
 
         latency_ms = int((time.time() - t0) * 1000)
         if llm_error:
-            # BUG-007 (v2.3.3 QA): a failed call must be VISIBLE in the
-            # ledger (error field) but never accrue billable spend — the
-            # old path logged it as a successful estimated-prompt-token
-            # row, so a transient outage tripped the pre-turn $5/day
-            # budget breaker prematurely.
+            # a failed call must be VISIBLE in the
+            # ledger (error field) but never accrue billable spend — an
+            # outage must not trip the pre-turn $5/day budget breaker as if
+            # it were real usage.
             _log_brain_llm_call(
                 label, user_prompt, "",
                 provider=self._llm.provider, model=self.model,
@@ -1762,7 +1756,7 @@ Keep it under 80 words total."""
             )
             print(f"\n{DIM}{'─'*60}{NC}\n")
             return ""
-        # v2.3.0 Component 6: every brain LLM call lands in the token ledger
+        # Every brain LLM call lands in the token ledger
         # (component brain | chain | validate per the phase label).
         _log_brain_llm_call(
             label, user_prompt, full_text,
@@ -1788,7 +1782,7 @@ Keep it under 80 words total."""
                        quiet: bool = False) -> "str | None":
         """Save brain analysis to disk.
 
-        BUG-002/BUG-003 (v2.3.3 QA): a failed or empty LLM response must
+        A failed or empty LLM response must
         never clobber an existing artifact with a header-only stub, and must
         never print the success line. When ``content`` is empty or
         whitespace-only the write is SKIPPED: an existing file is preserved
@@ -1848,12 +1842,12 @@ Keep it under 80 words total."""
             return True
         # When sqlmap itself has tagged a candidate as "false positive or
         # unexploitable" in the Note column of its CSV results, the
-        # 7-Question Gate previously still chewed through those lines and
-        # could rationalise a SUBMIT verdict during gate thinking — the
-        # final auto_triage.md ends up listing every sqlmap FP as [UNKNOWN]
-        # and operators waste time re-checking sqlmap's own negatives.
-        # Drop them at the candidate-collection layer so the gate never
-        # sees something its own scanner already rejected.
+        # 7-Question Gate would still chew through those lines and could
+        # rationalise a SUBMIT verdict during gate thinking — the final
+        # auto_triage.md ends up listing every sqlmap FP as [UNKNOWN] and
+        # operators waste time re-checking sqlmap's own negatives. Drop them
+        # at the candidate-collection layer so the gate never sees something
+        # its own scanner already rejected.
         if "false positive or unexploitable" in lower:
             return True
         # CSV header lines from sqlmap_results.txt are also noise.
@@ -2195,7 +2189,7 @@ Keep it under 80 words total."""
                     "notable_urls": [u.get("url") for u in truth.get("urls", [])[:60]],
                 }
                 truth_payload = json.dumps(compact, indent=2, default=str)
-                # v2.3.0 Component 6: GROUNDED <=4 KB concrete slice — real
+                # GROUNDED <=4 KB concrete slice — real
                 # routes, status codes, parameterized API/auth routes, top JS
                 # paths and non-CDN origin hosts with tech fingerprints, so
                 # the analysis cites concrete artifacts instead of counts.
@@ -2299,7 +2293,7 @@ endpoints, URLs, APIs, credentials, or findings. If the data shows "(none)" or
             prompt = redact_text(prompt)
 
         result = self._stream(prompt, f"Recon Analysis → {target}", MAX_RESP)
-        # BUG-002 (v2.3.3 QA): a failed/empty LLM call (HTTP 500, timeout,
+        # a failed/empty LLM call (HTTP 500, timeout,
         # whitespace-only body) must NEVER overwrite a valid prior brief or
         # analysis with a header-only stub — preserve both files untouched,
         # suppress the success line, and let the [!] from _save_analysis
@@ -2484,11 +2478,10 @@ CRITICAL GROUNDING RULE: Only build chains from findings that exist in the data
 above. If all finding fields show "(none)", respond "No findings to chain." and stop.
 Do NOT fabricate hypothetical chains using invented endpoints or made-up evidence."""
 
-        # v2.3.0 Component 6: `rhodawk chain` is a PLAIN TEXT structured
-        # completion. The old path pushed the agentic BRAIN_SYSTEM (red-team
-        # tool-running persona) onto a non-agentic completion — now it gets a
+        # `rhodawk chain` is a PLAIN TEXT structured completion: it gets a
         # clean completion-only system prompt with the explicit output
-        # contract above, and the telemetry row is tagged component="chain".
+        # contract above (not the agentic BRAIN_SYSTEM red-team tool-running
+        # persona), and the telemetry row is tagged component="chain".
         _CHAIN_COMPLETION_SYSTEM = (
             "You are a senior application-security analyst writing an exploit-"
             "chain analysis. You receive structured scanner findings as plain "
@@ -2520,10 +2513,10 @@ Do NOT fabricate hypothetical chains using invented endpoints or made-up evidenc
         val_files = _glob.glob(os.path.join(findings_dir, "**", "validation.json"),
                                recursive=True)
         if not val_files:
-            # B-7: route through _compat.get_env so the pre-2.0 legacy aliases
+            # Route through _compat.get_env so the legacy aliases
             # (BBHUNT_ALLOW_UNVALIDATED_REPORT / BUGHUNTER_ALLOW_UNVALIDATED_REPORT)
-            # keep working — a bare os.environ.get() silently broke that
-            # compatibility contract.
+            # keep working — a bare os.environ.get() would silently break
+            # that compatibility contract.
             if get_env("RHODAWK_ALLOW_UNVALIDATED_REPORT",
                        "BBHUNT_ALLOW_UNVALIDATED_REPORT",
                        "BUGHUNTER_ALLOW_UNVALIDATED_REPORT",
@@ -2570,7 +2563,7 @@ Do NOT fabricate hypothetical chains using invented endpoints or made-up evidenc
         ready, gate_note = self._report_gate(findings_dir)
         if not ready:
             print(f"{YELLOW}[!] Report gate: {gate_note}{NC}")
-            # BUG-008 (v2.3.3 QA): the gate note is a BLOCK verdict, not a
+            # the gate note is a BLOCK verdict, not a
             # deliverable — the "[+] Saved:" success line must not print for
             # a blocked gate (rc=1). The note itself still lands in
             # 04_h1_reports.md for the audit trail.
@@ -2582,7 +2575,7 @@ Do NOT fabricate hypothetical chains using invented endpoints or made-up evidenc
         if not evidence.strip():
             note = "NO_REPORTS\nNo grounded report candidates were found in the validated scan artifacts."
             print(f"{YELLOW}[!] No grounded report evidence found in {findings_dir}{NC}")
-            # BUG-008: same quiet contract as the gate-blocked path above.
+            # same quiet contract as the gate-blocked path above.
             self._save_analysis(findings_dir, "04_h1_reports.md", note,
                                 quiet=True)
             return note
@@ -2698,11 +2691,10 @@ Be concise. Flag only what's actually interesting."""
         if not self.enabled:
             return "UNKNOWN", ""
 
-        # v2.3.2 (fix 16): standalone validate/triage MUST be metered — the
-        # ledger used to be attached only by cmd_recon/hunt/report/chain, so
-        # a live gate call wrote ZERO telemetry rows (targets: [], spend
-        # $0.0) and the <$5/day breaker never saw the spend. Attach lazily;
-        # never overwrites an engine-attached ledger; best-effort only.
+        # standalone validate/triage MUST be metered — the ledger is
+        # attached lazily here so a standalone gate call still writes
+        # telemetry rows and the <$5/day breaker sees the spend. Never
+        # overwrites an engine-attached ledger; best-effort only.
         if _BRAIN_TELEMETRY.get("ledger") is None:
             try:
                 configure_brain_telemetry("standalone")
@@ -2742,7 +2734,7 @@ VERDICT REASONING: Why this verdict in 2-3 sentences
 IF CHAIN: What other finding would elevate this to SUBMIT?
 IF DROP: What would need to change for this to become viable?"""
 
-        # v2.3.2 (fix 14): reasoning-capable models get a ≥4096 budget via
+        # reasoning-capable models get a ≥4096 budget via
         # _stream_fast; a run still truncated mid-reasoning (finish_reason
         # "length", or a reasoning-only response with an empty answer
         # channel) retries ONCE with a doubled budget before the gate
@@ -2754,7 +2746,7 @@ IF DROP: What would need to change for this to become viable?"""
         if verdict is None and (
                 getattr(self._llm, "_last_finish_reason", "") == "length"
                 or getattr(self._llm, "_last_content_empty", False)
-                # QA Batches 1-5 (Issue 5): the Ollama streaming path never
+                # the Ollama streaming path never
                 # sets finish_reason — a qwen3-class model that burned the
                 # whole num_predict budget inside <think> is detectable only
                 # by its unclosed tag. Same truncation, same retry.
@@ -3117,7 +3109,7 @@ NEXT ACTION: <one concrete action>
         pattern tools/spray_orchestrator.sh uses for credential sprays.
         This is the ONLY real gate for LLM-proposed commands; the denylist
         in _sanitize_exploit_command is defense in depth, not sufficient on
-        its own (see SECURITY-REVIEW-2026-08-22.md finding #1). Only pass
+        its own. Only pass
         require_confirmation=False for commands that were never derived
         from LLM output or target-controlled content.
         """
@@ -3380,11 +3372,10 @@ Based on this:
         triage_finding() call costs 1 completion; each exploit_finding()
         call is budgeted at EXPLOIT_ROUND_CAP completions (its own
         internal worst case), and is skipped — not truncated mid-flight —
-        if it would push total accounted completions past the cap. With
-        up to 25 candidates from _collect_candidate_findings() and no cap,
-        this loop could previously trigger up to 25 * (1 + 6) = 175
-        completions in a single run (SECURITY-REVIEW-2026-08-22.md
-        finding #14, MEDIUM).
+        if it would push total accounted completions past the cap. Without
+        the cap, up to 25 candidates from _collect_candidate_findings()
+        could trigger up to 25 * (1 + 6) = 175 completions in a single run;
+        the cap keeps worst-case spend bounded.
         """
         if not self.enabled:
             return []

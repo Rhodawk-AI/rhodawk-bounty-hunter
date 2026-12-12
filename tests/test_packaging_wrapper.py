@@ -47,7 +47,7 @@ def _require_node() -> str:
     return NODE
 
 
-# ── Issue #1: zero FLUXION leak gate ─────────────────────────────────────────
+# ── zero FLUXION leak gate ───────────────────────────────────────────────────
 
 def test_no_fluxion_leak_in_credentials_py():
     assert CREDENTIALS.is_file()
@@ -91,7 +91,7 @@ def test_version_parity_across_manifests():
         f"version drift across manifests: {versions}"
 
 
-# ── Issue #2: npm/bin/rhodawk.js behavioral tests ────────────────────────────
+# ── npm/bin/rhodawk.js behavioral tests ──────────────────────────────────────
 
 @pytest.fixture()
 def npx_sandbox(tmp_path):
@@ -243,15 +243,15 @@ def test_wrapper_via_node_invocation_also_sanitizes_path(npx_sandbox):
         f"wrapper copy dir leaked into child PATH: {log['path']}"
 
 
-# ── QA Stage-1 (S3) regressions: npx doctor vs pipx doctor discrepancy ───────
+# ── npx doctor vs pipx doctor discrepancy ────────────────────────────────────
 
 def test_wrapper_preserves_standard_system_path_entries(npx_sandbox):
-    """QA Stage-1 regression: standard system PATH entries (/usr/bin etc.)
+    """regression: standard system PATH entries (/usr/bin etc.)
     must NEVER be stripped from the child PATH, even when the wrapper is
     invoked through a PATH-resolved symlink inside one (npm global prefix
     /usr puts the wrapper at /usr/bin/rhodawk; dirname(argv[1]) blind-adds
-    /usr/bin and the chained Python doctor then lost nmap/jq/git there —
-    exactly the pipx-vs-npx doctor discrepancy)."""
+    /usr/bin, where the chained Python doctor would otherwise lose
+    nmap/jq/git — the npx-vs-pipx doctor discrepancy)."""
     sb = npx_sandbox
     proc, stub_out = _run_wrapper(
         sb, ["doctor"], direct=False,
@@ -304,13 +304,13 @@ def test_wrapper_keeps_protected_dir_holding_wrapper_copy(npx_sandbox):
 
 
 def test_wrapper_skips_stale_wrapper_copy_and_chains_to_real_cli(npx_sandbox):
-    """QA Stage-1 regression: a SECOND wrapper copy on PATH (stale
+    """regression: a SECOND wrapper copy on PATH (stale
     `npm i -g` install, project node_modules/.bin, another npx cache
-    version) used to be chained with RHODAWK_NPM_WRAPPER=1 — the copy hit
-    the recursion guard and every `npx @rhodawkai/bounty-hunter ...`
-    invocation aborted with 'Aborting recursive wrapper invocation.' The
-    wrapper must skip wrapper copies entirely and chain to the real Python
-    CLI."""
+    version) must never be chained with RHODAWK_NPM_WRAPPER=1 — it would
+    hit the recursion guard and every `npx @rhodawkai/bounty-hunter ...`
+    invocation would abort with 'Aborting recursive wrapper invocation.'
+    The wrapper must skip wrapper copies entirely and chain to the real
+    Python CLI."""
     sb = npx_sandbox
     stale = sb["tmp"] / "stale-global-bin"  # e.g. /usr/local/bin with old copy
     stale.mkdir()

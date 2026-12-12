@@ -1,4 +1,4 @@
-"""D3 (v2.2.1) regression — crlf_scanner.scan() end-to-end against a local
+"""D3 regression — crlf_scanner.scan end-to-end against a local
 loopback server (Python 3.10-3.12).
 
 Pre-2.2.1, scan() crashed on Python 3.12 with

@@ -46,7 +46,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# Audit R-01: runtime state (memory/leads, recon/, findings/, reports/,
+# Runtime state (memory/leads, recon/, findings/, reports/,
 # hunt-memory/) lives under the data home — mirror lead_board.py's resolution
 # so the dashboard reads exactly where the writers produce.
 _data_home_env = os.environ.get("RHODAWK_HOME")

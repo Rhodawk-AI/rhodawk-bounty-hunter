@@ -32,7 +32,7 @@ npm install -g @rhodawkai/bounty-hunter
 npx @rhodawkai/bounty-hunter doctor
 ```
 
-### Coexistence with a standalone install (v2.1.4)
+### Coexistence with a standalone install
 
 The npm wrapper and `./install.sh --agent standalone` both install a `rhodawk`
 binary. While the standalone symlink (e.g. `/usr/local/bin/rhodawk`) exists,

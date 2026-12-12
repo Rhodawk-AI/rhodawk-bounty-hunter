@@ -1,12 +1,13 @@
-"""Regression tests for the 3 universal architectural bugs found in live VPS
-testing (any web target x any LLM provider — no target/provider hardcoding).
+"""Regression tests for 3 universal architectural behaviors (any web target
+x any LLM provider — no target/provider hardcoding).
 
-Bugs pinned here (diagnosed against PR #61's worker-sweep hygiene branch):
+Behaviors pinned here:
 
  1. Provider-agnostic 429 cooldown & circuit breaker in
-    ``EphemeralEndpointWorker.run()``: a rate-limited provider used to be hit
-    endpoint-after-endpoint with ZERO cooldown (14+ consecutive 429s burned
-    the whole sweep). Now: escalating cooldown (5s -> 15s -> 30s by default,
+    ``EphemeralEndpointWorker.run()``: a rate-limited provider must never be
+    hit endpoint-after-endpoint with ZERO cooldown (14+ consecutive 429s
+    would burn the whole sweep). Pinned: escalating cooldown (5s -> 15s ->
+    30s by default,
     ``Retry-After`` honored when the exception carries one), an optional
     inter-endpoint pacing hook (``RHODAWK_WORKER_PACE_S``, default 0), and a
     consecutive-429 circuit breaker that stops the sweep cleanly with
@@ -570,7 +571,7 @@ class TestFindingsDirHostPortSlug:
     def scan_env(self, monkeypatch, tmp_path):
         """Scope gate + scanner plumbing stubbed so the helpers run their
         path logic without spawning real scanners."""
-        # hunt.py runners use setdefault for RHODAWK_TARGET (PR #61 contract):
+        # hunt.py runners use setdefault for RHODAWK_TARGET:
         # a value leaked by another test module must not shadow the run
         # target under test — clean the slate exactly like
         # test_worker_sweep_hygiene.py does.

@@ -50,7 +50,7 @@ done
 
 [ -z "$URL" ] && { err "GraphQL endpoint URL required"; exit 2; }
 
-# ── Fail-closed scope gate (R-16) ────────────────────────────────────────────
+# ── Fail-closed scope gate ────────────────────────────────────────────
 # Same manifest contract as recon_engine.sh / vuln_scanner.sh: a resolvable
 # compiled_scope.json must pass SHA-256 verification (missing/tampered =
 # exit 3 + JSONL audit), and the endpoint URL must be inside the verified
@@ -90,9 +90,9 @@ _gql_post() {
 
 # shellcheck source=banner.sh
 . "$SCRIPT_DIR/banner.sh"
-# Audit R-09: the banner must never expand the raw credential values. The old
-# line appended ${COOKIE:-}/${AUTH_HEADER:-} (i.e. the verbatim session cookie
-# and auth header) into the banner output, which is printed to stdout and
+# The banner must never expand the raw credential values: ${COOKIE:-}/${AUTH_HEADER:-}
+# are the verbatim session cookie
+# and auth header, printed to stdout and
 # stored with findings. Describe the auth state instead.
 _auth_desc=""
 [ -n "${COOKIE:-}" ]      && _auth_desc="cookie set"
@@ -272,16 +272,13 @@ fi
 # ---------------------------------------------------------------------------
 # Phase 5: Injection scan (built-in)
 # ---------------------------------------------------------------------------
-# This phase used to gate on `_have gqlmap`. That tool does not exist: the
-# referenced upstream (nicola-inchingolo/gqlmap) is a dead repo, and the PyPI
-# name is an unclaimed-name placeholder registered by a third party. The gate
-# was therefore never true, and the built-in probe below always ran while the
-# summary misreported the phase as "skipped".
-#
-# Not repointed at swisskyrepo/GraphQLmap (the real tool of that name): it is
-# an interactive REPL (`while True: input("GraphQLmap > ")`) with no batch
-# mode, so driving it from this non-interactive pipeline would block on stdin
-# or die on EOF. Use it by hand for follow-up instead.
+# No external GraphQL injection tool is gated here: the commonly referenced
+# gqlmap (nicola-inchingolo/gqlmap) is a dead repo, the PyPI name is an
+# unclaimed-name placeholder registered by a third party, and
+# swisskyrepo/GraphQLmap is an interactive REPL (`while True:
+# input("GraphQLmap > ")`) with no batch mode — driving it from this
+# non-interactive pipeline would block on stdin or die on EOF. The built-in
+# probe below always runs and the summary reports it accurately.
 log "Phase 5 -- injection scan"
 GQLMAP_OUT="$OUT_DIR/injection.txt"
 

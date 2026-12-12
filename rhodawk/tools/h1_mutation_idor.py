@@ -30,9 +30,8 @@ def make_ctx():
     except ImportError:
         # certifi isn't installed — fall back to the system CA store via
         # ssl.create_default_context(), which is already a verifying context.
-        # Never disable verification: see SECURITY-REVIEW-2026-08-22.md
-        # finding #9 — this fallback used to disable verification outright,
-        # silently exposing every request (including sprayed credentials) to
+        # Never disable verification: a non-verifying fallback would silently
+        # expose every request (including sprayed credentials) to
         # MITM on any stock install, since certifi is not a declared dependency.
         ctx = ssl.create_default_context()
     return ctx

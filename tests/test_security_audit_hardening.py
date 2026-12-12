@@ -64,7 +64,7 @@ def _hook_run(command: str, tool: str = "Bash", *,
     payload: dict = {"tool_name": tool, "tool_input": {"command": command}}
     if target:
         payload["tool_input"]["target"] = target
-    # BUG-2 (v2.3.4 QA): RHODAWK_HOME previously pointed at the shared,
+    # RHODAWK_HOME previously pointed at the shared,
     # never-cleaned /tmp/b12-hook-home — per-call TemporaryDirectory keeps
     # each hook invocation isolated and self-cleaning.
     import tempfile
@@ -93,7 +93,7 @@ def _capture_run(monkeypatch, module, exc=subprocess.TimeoutExpired(cmd=[], time
 
 
 def _capture_popen(monkeypatch, module, exc=subprocess.TimeoutExpired(cmd=[], timeout=1)):
-    """v2.2.0: the rtw delegation spawns via subprocess.Popen
+    """the rtw delegation spawns via subprocess.Popen
     (start_new_session=True) — same env-capture contract on that seam."""
     captured = {}
 
@@ -196,13 +196,12 @@ def test_b1_rtw_delegation_child_env_zero_secrets(monkeypatch, tmp_path):
 
 def test_b2_server_version_resolves_in_plain_clone():
     """On a plain clone (no editable install), server.py must still resolve
-    the real package version — the old _REPO off-by-one left `import
-    rhodawk` dead and fell back to the stale "0.1.0"."""
-    # BUG-1 follow-up (PR #50 CI): server.py fails closed (SystemExit 2)
+    the real package version — never the stale "0.1.0" fallback."""
+    # server.py fails closed (SystemExit 2)
     # without the OPTIONAL `mcp` SDK, and this probe strips the child env
     # down to PATH/HOME — so an SDK exposed only via PYTHONPATH / user-site
-    # was invisible to the subprocess and the test FAILED instead of
-    # skipping. Skip on the same contract as the other MCP suites, and
+    # would be invisible to the subprocess and the test would FAIL instead
+    # of skipping. Skip on the same contract as the other MCP suites, and
     # preserve PYTHONPATH below so a legitimately path-exposed SDK works.
     pytest.importorskip("mcp.server")
     probe = (
@@ -227,7 +226,7 @@ def test_b2_server_version_resolves_in_plain_clone():
     assert proc.returncode == 0, proc.stderr[-400:]
     data = json.loads(proc.stdout)
     assert data["repo_ok"], "_REPO must point at the repository root (B-2)"
-    # v2.1.2: resolve the expected version from pyproject.toml instead of a
+    # resolve the expected version from pyproject.toml instead of a
     # literal pin ("2.1.0") — the pin silently broke on every routine
     # release bump (it was already stale at 2.1.1).
     _expected = re.search(r'^version\s*=\s*"([^"]+)"',
@@ -237,7 +236,8 @@ def test_b2_server_version_resolves_in_plain_clone():
     assert data["v"] == _expected.group(1), \
         f"B-2: stale version {data['v']!r} on plain clone"
     # the sibling package marker must not hardcode a version assignment —
-    # it used to drift to a stale "0.1.0" while the package moved to 2.0.x
+    # it must track the real package version, never drift to a stale
+    # "0.1.0"
     init_src = (MCP_DIR / "__init__.py").read_text(encoding="utf-8")
     assert "__version__ = \"0.1.0\"" not in init_src
     assert "__version__ = _rhodawk_version or" in init_src
@@ -314,7 +314,7 @@ def test_b4_manifest_inside_data_home_still_auto_resolves(tmp_path):
     mdir = home / "recon" / "scoped.test" / "scope"
     mdir.mkdir(parents=True)
     from contracts.scope import CompiledScopeManifest
-    # v2.1.4 Bug #6: apex target must be inside the manifest (membership
+    # apex target must be inside the manifest (membership
     # is now verified by the hook — the wildcard-only allow never covered it).
     m = CompiledScopeManifest(program_handle="scoped",
                               allow_patterns=["scoped.test", "*.scoped.test"])

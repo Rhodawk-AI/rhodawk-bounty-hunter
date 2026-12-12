@@ -301,7 +301,7 @@ def test_engine_has_opt_in_phase_block():
 def test_engine_flag_reaches_recon_and_hunt(tmp_path):
     """engine.py forwards --js-crawl for both recon and hunt subcommands.
 
-    v2.3.2: the previous version asserted magic source-string counts
+    the previous version asserted magic source-string counts
     (engine.count('"--js-crawl"') == 4), which broke on any refactor of the
     forwarding call sites. Assert the BEHAVIOR instead: the shared flag
     builder emits the opt-in verbatim for a parsed CLI namespace, and the
@@ -330,7 +330,7 @@ def test_engine_rejects_js_crawl_without_scope_authority(tmp_path):
     list_file = tmp_path / "targets.txt"
     list_file.write_text("127.0.0.1\n", encoding="utf-8")
     script = str(REPO / "rhodawk" / "tools" / "recon_engine.sh")
-    # Hermetic run (v2.3.2): the gate under test fires at Phase 5.75 — AFTER
+    # Hermetic run: the gate under test fires at Phase 5.75 — AFTER
     # Phases 1-9 — so every recon binary on PATH must be an instant stub.
     # The old env leaked the host's real httpx/nuclei/ffuf (the engine re-
     # prepends /usr/local/bin when RHODAWK_NO_BIN_PATH is unset, and the stub
@@ -344,7 +344,7 @@ def test_engine_rejects_js_crawl_without_scope_authority(tmp_path):
                  "dnsx", "puredns", "gau", "gotator", "waybackurls", "katana",
                  "anew", "unfurl", "subzy", "arjun", "dalfox", "crlfuzz",
                  "naabu", "alterx", "cdncheck", "mapcidr", "notify",
-                 # v2.3.2 live-VPS fix: shadow the REAL /usr/bin network
+                 # shadow the REAL /usr/bin network
                  # tools too (Phase 6.5 curl, CNAME-quarantine dig/host).
                  "wget", "dig", "host", "nslookup"):
         tool = stub / name

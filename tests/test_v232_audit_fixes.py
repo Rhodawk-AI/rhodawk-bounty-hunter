@@ -1,4 +1,4 @@
-"""v2.3.2 audit fixes — regression suite for three verified bugs.
+"""audit fixes — regression suite for three verified bugs.
 
 * Bug 1  `rhodawk proxy status` printed a human `[+] enclave ...` summary
          line to stdout AFTER the JSON object — `rhodawk --no-banner proxy
@@ -350,7 +350,7 @@ def test_install_project_is_repo_local_and_never_hangs(tmp_path):
 
 
 def test_install_yes_flag_never_blocks_on_tty_stdin(tmp_path):
-    """Bug 3b: under a PSEUDO-TTY stdin (the case that used to hang forever
+    """Under a PSEUDO-TTY stdin (which would otherwise hang forever
     on 'Set up Burp MCP now? (y/N):' and the end-of-install credential
     wizard), --yes skips every prompt and the install completes 0 within
     the timeout."""

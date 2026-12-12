@@ -7,61 +7,58 @@ AGENT="${RHODAWK_AGENT:-claude}"
 SCOPE="global"
 SETUP_BURP="ask"
 NONINTERACTIVE=0
-# Layer 1 polish (audit item 6): optional MCP client config merge, off by
-# default — ./install.sh --agent mcp --client claude opts in.
+# Optional MCP client config merge, off by default —
+# ./install.sh --agent mcp --client claude opts in.
 CLIENT_MERGE="none"
-# B-3: --no-rtw / RHODAWK_SKIP_RTW=1 lets offline / air-gapped installs skip
+# --no-rtw / RHODAWK_SKIP_RTW=1 lets offline / air-gapped installs skip
 # the external reconFTW fetch entirely (gap-fill stays disabled — never fatal).
 SKIP_RTW="no"
 # The standalone path prints its final Done! banner at the very END of the
 # script — after the reconFTW setup and the capability-registry rebuild — so
-# "Done!" is never followed by more install output (v2.0.5 UX fix).
+# "Done!" is never followed by more install output.
 DONE_BANNER=0
 
 # Every source path below is repo-relative, so anchor to the script's own
 # directory. Without this, running `~/tools/rhodawk-bounty-hunter/install.sh`
 # from an unrelated cwd silently copies nothing.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# v2.2.2 P2 (--project CWD anchor): remember WHERE the operator invoked the
+# --project CWD anchor: remember WHERE the operator invoked the
 # installer BEFORE cd'ing away. --project installs must anchor to the
 # project the operator is IN ($INVOKED_CWD/.claude, .opencode, ...), never
 # to the repo checkout; when invoked from inside the repo, $INVOKED_CWD
 # already equals $SCRIPT_DIR, which is the documented fallback.
-# v2.3.4 QA (Issue 4, Python 3.11 verification): use the `pwd` builtin rather
-# than the inherited $PWD env var — a stale/exported PWD (e.g. a parent shell
-# that `export PWD`'d an old dir, or `env -i` runs) used to anchor --project
-# installs to the wrong directory. `$(pwd)` always reflects the process's
-# actual working directory.
+# Use the `pwd` builtin rather than the inherited $PWD env var — a
+# stale/exported PWD (e.g. a parent shell that `export PWD`'d an old dir, or
+# `env -i` runs) would anchor --project installs to the wrong directory.
+# `$(pwd)` always reflects the process's actual working directory.
 INVOKED_CWD="$(pwd)"
 cd "$SCRIPT_DIR"
 
-# ── v2.0.0 data-directory migration: pre-2.0 home -> ~/.rhodawk ──────────
-# B-10: the retired home name is written as an explicit literal. The only
-# branding gate in the repo (tests/test_install_polish.py) scans for the
-# retired product NAME — never this directory — so the old fragment
-# assembly protected nothing and only obscured the migration logic.
+# ── Data-directory migration: legacy home -> ~/.rhodawk ──────────
+# The retired home name is written as an explicit literal; the branding
+# gate in tests/test_install_polish.py scans for the retired product NAME,
+# never this directory.
 _rhw_legacy="$HOME/.bughunter"
 if [ -d "$_rhw_legacy" ] && [ ! -d "$HOME/.rhodawk" ]; then
     mv "$_rhw_legacy" "$HOME/.rhodawk" \
-        || echo "[!] could not migrate pre-2.0 data home to ~/.rhodawk"
+        || echo "[!] could not migrate legacy data home to ~/.rhodawk"
 fi
 
 # ── Permission tightening for the data home ────────────────────────────────
-# v2.0.5 P0 fix: the managed standalone venv lives under the data home and
-# MUST keep its executable bits — the old blanket `find -type f -exec chmod
-# 600` stripped +x from venv/bin/* on every (re-)run and the installed CLI
-# self-destructed on its next startup (exit 126). The venv subtree is pruned
-# from BOTH passes; sensitive config/data files (config.json, .env,
-# oauth.json, vault files, recon/findings) are still tightened. Symlinks are
-# never matched (-type d / -type f exclude them without -L), so chmod cannot
-# follow a link to its target. If RHODAWK_HOME points somewhere else, that
-# home is not walked here at all, so its venv was never at risk.
+# The managed standalone venv lives under the data home and MUST keep its
+# executable bits — a blanket `find -type f -exec chmod 600` would strip +x
+# from venv/bin/* and break the installed CLI on its next startup. The venv
+# subtree is pruned from BOTH passes; sensitive config/data files
+# (config.json, .env, oauth.json, vault files, recon/findings) are still
+# tightened. Symlinks are never matched (-type d / -type f exclude them
+# without -L), so chmod cannot follow a link to its target. If RHODAWK_HOME
+# points somewhere else, that home is not walked here at all.
 tighten_rhodawk_home_perms() {
     local rh_home="$1"
     chmod 700 "$rh_home" 2>/dev/null || true
     find "$rh_home" -path "$rh_home/venv" -prune -o \
         -mindepth 1 -type d -exec chmod 700 {} + 2>/dev/null || true
-    # Layer 1 polish (audit item 3): hooks/ holds the durable PreToolUse
+    # hooks/ holds the durable PreToolUse
     # scope-guard copy (mode 0700, needs +x) — same program-data-not-secrets
     # reasoning as venv/, so it is pruned from the 600 file pass too. The
     # directory pass above still tightens hooks/ itself to 700.
@@ -185,7 +182,7 @@ while [ "$#" -gt 0 ]; do
             SETUP_BURP="no"
             ;;
         --yes|-y)
-            # v2.3.2 audit fix (Bug 3): -y/--yes is the conventional non-
+            # -y/--yes is the conventional non-
             # interactive switch — identical contract to --non-interactive
             # (skip the Burp MCP prompt defaulting to N and the end-of-install
             # credential wizard), so CI runners with a pseudo-TTY stdin and
@@ -256,11 +253,11 @@ copy_files() {
     for item in $src_glob; do
         [ -f "$item" ] || continue
         name=$(basename "$item")
-        # Layer 1B Issue #2: commands/ and agents/ ship a repo README.md that
-        # is documentation, not a slash command or sub-agent — installing it
-        # produced ~/.claude/commands/README.md (and agents/README.md) as a
-        # broken harness entry everywhere copy_files is used. Skip README.md
-        # case-insensitively (portable bash-3.2 case pattern).
+        # commands/ and agents/ ship a repo README.md that is documentation,
+        # not a slash command or sub-agent — installing it would put a broken
+        # harness entry at ~/.claude/commands/README.md (and agents/README.md)
+        # everywhere copy_files is used. Skip README.md case-insensitively
+        # (portable bash-3.2 case pattern).
         case "$name" in
             [Rr][Ee][Aa][Dd][Mm][Ee].[Mm][Dd]) continue ;;
         esac
@@ -275,7 +272,7 @@ copy_files() {
 }
 
 register_pretooluse_scope_guard() {
-    # ── PreToolUse scope-guard hook (R-11) ────────────────────────────────────
+    # ── PreToolUse scope-guard hook ───────────────────────────────────────────
     # Plugin installs get hooks.json automatically (Claude Code resolves
     # ${CLAUDE_PLUGIN_ROOT} itself). For NON-plugin installs this registers
     # the same deterministic scope guard in settings.json so active Bash/MCP
@@ -287,9 +284,9 @@ register_pretooluse_scope_guard() {
     local guard_src="$SCRIPT_DIR/rhodawk/tools/hook_scope_guard.py"
     [ -f "$guard_src" ] || { echo "[!] scope guard script missing — hook not registered"; return 0; }
     command -v python3 >/dev/null 2>&1 || { echo "[!] python3 unavailable — PreToolUse scope guard NOT registered"; return 0; }
-    # Layer 1B Issue #4: prefer the managed-venv interpreter for the REGISTERED
-    # hook command when it exists (hook_scope_guard.py imports cleanly under
-    # both system python3 and the venv python — stdlib-only, verified by
+    # Prefer the managed-venv interpreter for the REGISTERED hook command
+    # when it exists (hook_scope_guard.py imports cleanly under both system
+    # python3 and the venv python — stdlib-only, verified by
     # tests/test_plugin_mcp_tools.py). The merger below still runs on
     # system python3 (stdlib json only).
     local guard_python="python3"
@@ -297,11 +294,10 @@ register_pretooluse_scope_guard() {
     if [ -x "$venv_python" ]; then
         guard_python="$venv_python"
     fi
-    # Layer 1 polish (audit item 3): the registered hook used to point straight
-    # into the repo checkout, so moving/deleting the checkout silently broke
-    # every gated tool call. Install a DURABLE copy under the data home and
-    # register that path instead — it survives repo moves, and uninstall.sh
-    # removes it together with the settings entry. The old repo-path entry is
+    # The registered hook points at a DURABLE copy under the data home, never
+    # into the repo checkout — a checkout that moves or disappears must not
+    # break every gated tool call. uninstall.sh removes the durable copy
+    # together with the settings entry, and a legacy repo-path entry is
     # migrated in place, keeping the registration idempotent across upgrades.
     local hooks_dir="${RHODAWK_HOME:-$HOME/.rhodawk}/hooks"
     local durable_guard="$hooks_dir/hook_scope_guard.py"
@@ -312,11 +308,11 @@ register_pretooluse_scope_guard() {
         chmod 700 "$durable_guard" 2>/dev/null || true
         echo "[+] durable scope-guard copy installed: $durable_guard (0700)"
         guard_active="$durable_guard"
-        # Live-sandbox P0 fix: record the source repo next to the durable
-        # copy (0600) so a bare-python3 run of the hook (RHODAWK_SKIP_DEPS=1
-        # installs, venv removed later, stripped env, cwd=/tmp) can still
-        # resolve rhodawk._compat / contracts.scope / scope_checker. The hook
-        # reads this record (or $RHODAWK_REPO_DIR) and prepends the repo to
+        # Record the source repo next to the durable copy (0600) so a
+        # bare-python3 run of the hook (RHODAWK_SKIP_DEPS=1 installs, venv
+        # removed later, stripped env, cwd=/tmp) can still resolve
+        # rhodawk._compat / contracts.scope / scope_checker. The hook reads
+        # this record (or $RHODAWK_REPO_DIR) and prepends the repo to
         # sys.path; if the repo is gone the hook fails CLOSED (exit 2)
         # instead of crashing with a traceback.
         if printf '%s\n' "$SCRIPT_DIR" > "$hooks_dir/.repo_root" 2>/dev/null; then
@@ -403,7 +399,7 @@ PYGUARD
 install_claude() {
     local root
     if [ "$SCOPE" = "project" ]; then
-        # v2.2.2 P2: anchor --project installs to the invocation CWD (the
+        # Anchor --project installs to the invocation CWD (the
         # operator's project), not the repo checkout (cd "$SCRIPT_DIR").
         root="$INVOKED_CWD/.claude"
     else
@@ -414,29 +410,28 @@ install_claude() {
     copy_tree_items "skills/*" "$root/skills" "skill"
     copy_files "commands/*.md" "$root/commands" "command"
     copy_files "$AGENTS_SRC/*.md" "$root/agents" "agent"
-    # Live-sandbox P0 fix: a Claude-only install used to register the scope
-    # guard with system python3 while no rhodawk package was importable, so
-    # EVERY gated tool call crashed with ModuleNotFoundError (exit 1). Build
-    # the managed venv FIRST (PEP 668-safe) so the registered interpreter can
-    # import rhodawk. With RHODAWK_SKIP_DEPS=1 (CI / offline) the hook falls
-    # back to the .repo_root record — and even if that record is lost too,
-    # the hook now fails CLOSED (exit 2), never crashes.
+    # The managed venv is built FIRST (PEP 668-safe) so the registered scope
+    # guard runs under an interpreter that can import rhodawk — registering
+    # system python3 without an importable rhodawk package would crash EVERY
+    # gated tool call with ModuleNotFoundError. With RHODAWK_SKIP_DEPS=1
+    # (CI / offline) the hook falls back to the .repo_root record — and even
+    # if that record is lost too, the hook fails CLOSED (exit 2), never
+    # crashes.
     if [ "${RHODAWK_SKIP_DEPS:-0}" != "1" ]; then
         ensure_managed_venv "$SCRIPT_DIR"
     fi
     register_pretooluse_scope_guard "$root"
-    # v2.0.7 review fix: the default Claude install never linked the rhodawk
-    # CLI, so the documented `rhodawk recon ...` primary command
-    # (commands/recon.md) was "command not found" for every Claude-only user.
-    # Link it here too — non-fatal: the skills/commands above are still
+    # The default Claude install links the rhodawk CLI too, so the documented
+    # `rhodawk recon ...` primary command (commands/recon.md) works for
+    # Claude-only users. Non-fatal: the skills/commands above are still
     # useful, and /recon's fallback resolves the engine through the managed
     # venv's interpreter when the CLI is unreachable.
     if [ "$SCOPE" = "project" ]; then
-        # v2.3.2 audit fix (Bug 3): --project is strictly repo-local (.claude/
-        # + repo-local settings/hooks) — never create or overwrite global
-        # PATH links (/usr/local/bin, ~/.local/bin). Global symlinks pointing
-        # at a temporary $RHODAWK_HOME venv used to dangle after cleanup.
-        # The /recon command fallback resolves the engine through the managed
+        # --project is strictly repo-local (.claude/ + repo-local
+        # settings/hooks) — never create or overwrite global PATH links
+        # (/usr/local/bin, ~/.local/bin); global symlinks pointing at a
+        # temporary $RHODAWK_HOME venv would dangle after cleanup. The
+        # /recon command fallback resolves the engine through the managed
         # venv interpreter when the CLI is unreachable (see commands/recon.md).
         echo "[i] --project: global rhodawk / rhodawk-agent PATH links untouched (repo-local install only)"
     elif ! install_cli_commands; then
@@ -453,18 +448,15 @@ install_claude() {
         echo "Connect to PortSwigger's Burp MCP server for live HTTP traffic visibility."
         echo "See $MCP_SRC/burp-mcp-client/README.md for setup instructions."
         echo ""
-        # Layer 1B Issue #1: under `set -e` a bare `read` hitting EOF
-        # (stdin closed: `./install.sh --agent claude < /dev/null`, CI) aborted
-        # the whole install with exit 1. Non-interactive runs (--non-interactive
-        # or stdin not a TTY) skip the prompt cleanly; even on a TTY the read is
-        # guarded so Ctrl+D degrades to "no" instead of killing the installer.
-        # QA Batches 1-5 (Issue 2): stdin is not the only interactive channel —
-        # `read -p` writes the prompt to STDERR, so an SSH session with stdin
-        # on a PTY but stdout/stderr redirected to files (./install.sh
-        # --agent claude >out.log 2>err.log) printed the prompt into err.log
-        # and hung FOREVER waiting on the never-answered TTY. Skip the prompt
-        # whenever stdout is redirected too (same contract as the credential
-        # wizard gate below: [ -t 0 ] && [ -t 1 ]).
+        # Interactive prompts require real TTYs on BOTH channels. Under
+        # `set -e` a bare `read` hitting EOF (stdin closed: `./install.sh
+        # --agent claude < /dev/null`, CI) aborts the whole install, so
+        # non-interactive runs skip the prompt cleanly and the read degrades
+        # to "no" on Ctrl+D. `read -p` writes the prompt to STDERR, so a run
+        # with redirected stdout would print the prompt into the log and hang
+        # FOREVER waiting on the never-answered TTY. Skip the prompt unless
+        # stdin AND stdout are TTYs (same contract as the credential wizard
+        # gate below: [ -t 0 ] && [ -t 1 ]).
         if [ "$NONINTERACTIVE" = "1" ] || [ ! -t 0 ] || [ ! -t 1 ]; then
             SETUP_BURP="no"
         else
@@ -493,10 +485,9 @@ install_claude() {
 
     echo ""
     echo "Start hunting:"
-    # BUG-6 (v2.3.4 QA): the old hint printed 'claude recon target.com' /
-    # 'claude hunt target.com' — not valid Claude Code CLI subcommands.
     # The recon/hunt entry points are SLASH COMMANDS inside a Claude Code
-    # session, or plain `rhodawk` invocations in the terminal.
+    # session — never `claude recon ...` CLI subcommands — or plain
+    # `rhodawk` invocations in the terminal.
     echo "  claude          # launch Claude Code, then run inside it:"
     echo "    /recon target.com"
     echo "    /hunt target.com"
@@ -599,7 +590,7 @@ install_antigravity() {
 }
 
 # ── Dedicated isolated venv (PEP 668-safe), shared by --agent standalone and
-#    --agent mcp (Layer 1B Issue #4) ──────────────────────────────────────────
+# --agent mcp ──────────────────────────────────────────
 # Ubuntu 24.04+ (PEP 668) rejects pip installs into the system Python, so bare
 # `pip3 install ...` fails on every fresh box. Preferred path: a dedicated venv
 # under the data home with the repo installed editable, so rhodawk,
@@ -613,10 +604,9 @@ ensure_managed_venv() {
     if [ "${RHODAWK_SKIP_DEPS:-0}" = "1" ]; then
         echo "[i] RHODAWK_SKIP_DEPS=1 — skipping venv + pip setup (raw engine symlink mode)"
     elif command -v python3 >/dev/null 2>&1; then
-        # v2.1.4 Bug #13: venv health = a working python AND a working pip.
-        # The old check (`-x bin/python`) printed "[+] Reusing existing venv"
-        # for a half-built pip-less venv (python3-venv/ensurepip missing) and
-        # then contradicted itself with "[i] No managed venv" in --agent mcp.
+        # venv health = a working python AND a working pip — a half-built
+        # pip-less venv (python3-venv/ensurepip missing) must never be
+        # reported as reusable.
         if [ -x "$venv_dir/bin/python" ] \
            && "$venv_dir/bin/python" -m pip --version >/dev/null 2>&1; then
             echo "[+] Reusing existing venv at $venv_dir"
@@ -649,7 +639,7 @@ ensure_managed_venv() {
                 echo "[!] pip install -e . failed (offline / no wheels?) — falling back to raw engine symlink"
             fi
         else
-            # v2.1.4 Bug #13: NEVER claim a managed venv exists when the
+            # NEVER claim a managed venv exists when the
             # health check failed — an honest warning with remediation only.
             echo "[!] No working managed venv ($venv_dir) — continuing in raw engine symlink mode" >&2
             echo "    The mcp SDK + cloud deps need the venv. Remediation: sudo apt-get install python3-venv, then re-run ./install.sh; or: uv tool install rhodawk-bounty-hunter" >&2
@@ -658,14 +648,13 @@ ensure_managed_venv() {
 }
 
 install_cli_commands() {
-    # v2.0.7 review fix: shared by --agent standalone AND the default Claude
-    # install. The default Claude mode used to copy skills/commands and
-    # register the PreToolUse guard but never link the `rhodawk` CLI — so the
-    # documented `rhodawk recon ...` primary command (commands/recon.md) died
-    # with "command not found" until the user ran --agent standalone by hand.
-    # Link the CLI in every mode; prefer updating the currently active managed
-    # installation (an old /usr/local/bin entry must not shadow a new
-    # ~/.local/bin symlink).
+    # Shared by --agent standalone AND the default Claude install. The CLI is
+    # linked in every mode — copying skills/commands and registering the
+    # PreToolUse guard without the `rhodawk` CLI would leave the documented
+    # `rhodawk recon ...` primary command (commands/recon.md) with "command
+    # not found". Prefer updating the currently active managed installation
+    # (an old /usr/local/bin entry must not shadow a new ~/.local/bin
+    # symlink).
     local repo_dir engine existing_cmd bin_dir target action
     local -a install_cmd
     repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -677,7 +666,7 @@ install_cli_commands() {
     venv_dir="${venv_dir:-${RHODAWK_HOME:-$HOME/.rhodawk}/venv}"
 
     existing_cmd="$(command -v rhodawk 2>/dev/null || true)"
-    # v2.1.4 Bug #15: an npm global install (@rhodawkai/bounty-hunter) and a
+    # an npm global install (@rhodawkai/bounty-hunter) and a
     # standalone install share the `rhodawk` name — `npm install -g` fails
     # with EEXIST while the standalone symlink exists. Detect the npm-managed
     # wrapper and print the coexistence options instead of letting the user
@@ -712,8 +701,8 @@ install_cli_commands() {
 
     # Resolve the symlink sources: the venv console scripts when the venv
     # install succeeded, raw repo files otherwise — and say so loudly instead
-    # of pretending everything succeeded (v2.0.5: rhodawk-agent used to be
-    # silently missing in every mode).
+    # of pretending everything succeeded (rhodawk-agent must never be
+    # silently missing in any mode).
     local src_rhodawk src_agent
     if [ "$venv_ok" = "1" ] \
         && [ -x "$venv_dir/bin/rhodawk" ] && [ -x "$venv_dir/bin/rhodawk-agent" ]; then
@@ -743,9 +732,8 @@ install_cli_commands() {
     # as "${install_cmd[@]}" — same idiom as tools/_auth_helper.sh.
     ${install_cmd[@]+"${install_cmd[@]}"} mkdir -p "$bin_dir"
 
-    # Each entrypoint is linked and logged exactly once (the old script linked
-    # rhodawk twice — engine symlink plus a duplicate alias link — and printed
-    # the same "[+] Installed: .../rhodawk -> .../engine.py" line two times).
+    # Each entrypoint is linked and logged exactly once — no duplicate alias
+    # links, no repeated "[+] Installed" lines.
     target="$bin_dir/rhodawk"
     action="Installed"
     if [ -e "$target" ] || [ -L "$target" ]; then
@@ -786,13 +774,13 @@ install_cli_commands() {
         fi
     fi
 
-    # ── QA Batch 1 (B1-07): shadowing check ───────────────────────────────────
+    # ── PATH shadowing check ──────────────────────────────────────────────────
     # A stale `rhodawk`/`rhodawk-agent` EARLIER in $PATH silently shadows the
     # freshly installed link (npm -g keeps /usr/local/bin ahead of the
-    # non-root standalone dir ~/.local/bin), so `rhodawk --version` kept
-    # running the old wrapper and `rhodawk-agent` could disappear entirely.
-    # Name the winner explicitly instead of leaving the user to guess why
-    # the new install "did not take".
+    # non-root standalone dir ~/.local/bin), so `rhodawk --version` would
+    # keep running the old wrapper and `rhodawk-agent` could disappear
+    # entirely. Name the winner explicitly instead of leaving the user to
+    # guess why the new install "did not take".
     for _cmd in rhodawk rhodawk-agent; do
         _resolved="$(command -v "$_cmd" 2>/dev/null || true)"
         if [ -n "$_resolved" ] \
@@ -819,7 +807,7 @@ install_standalone() {
     chmod +x "$engine"
 
     # ── Dedicated isolated venv (PEP 668-safe) ────────────────────────────────
-    # Shared helper (Layer 1B Issue #4): the SAME venv that --agent mcp uses
+    # Shared helper: the SAME venv that --agent mcp uses
     # and validates. Sets the globals venv_dir + venv_ok so the link/fallback
     # logic in install_cli_commands can keep referencing them verbatim.
     ensure_managed_venv "$repo_dir"
@@ -827,11 +815,11 @@ install_standalone() {
     # ── Install rhodawk + rhodawk-agent system commands ──────────────────────
     install_cli_commands
 
-    # v2.0.7 review fix: record that THIS install owns the CLI links + the
-    # managed venv, so `uninstall.sh --agent claude` can tell a SHARED
-    # installation (keep the links; the standalone uninstall removes them)
-    # from a Claude-only fallback install (reclaim them). 0600, no secrets —
-    # install provenance only.
+    # Record that THIS install owns the CLI links + the managed venv, so
+    # `uninstall.sh --agent claude` can tell a SHARED installation (keep the
+    # links; the standalone uninstall removes them) from a Claude-only
+    # fallback install (reclaim them). 0600, no secrets — install provenance
+    # only.
     local standalone_marker="${RHODAWK_HOME:-$HOME/.rhodawk}/.standalone-installed"
     mkdir -p "${RHODAWK_HOME:-$HOME/.rhodawk}" 2>/dev/null || true
     if printf 'installed_by=install.sh --agent standalone\n' > "$standalone_marker" 2>/dev/null; then
@@ -894,11 +882,11 @@ install_mcp() {
     echo "Active tools require scope_domains + approve=true (or RHODAWK_MCP_APPROVE=1)."
     echo "Existing Burp / Caido / HackerOne integrations are unchanged."
     echo ""
-    # v2.3.4 QA (Issue 2): '[mcp,proxy]' combined in ONE environment resolves
-    # ONLY on Python >= 3.12 (mitmproxy 11.x pins h11<=0.14 while mcp>=2.2.0
-    # requires h11>=0.16 — pipx fails with resolution-too-deep and uv
-    # silently downgrades the package to 2.0.8). Warn early so the operator
-    # gets the remedy instead of a resolver traceback later.
+    # '[mcp,proxy]' combined in ONE environment resolves ONLY on
+    # Python >= 3.12 (mitmproxy 11.x pins h11<=0.14 while mcp>=2.2.0 requires
+    # h11>=0.16 — pipx fails with resolution-too-deep and uv silently
+    # downgrades the package). Warn early so the operator gets the remedy
+    # instead of a resolver traceback later.
     if command -v python3 >/dev/null 2>&1 \
        && ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
         echo "[!] Python < 3.12 detected: installing '[mcp,proxy]' together in ONE"
@@ -909,17 +897,15 @@ install_mcp() {
         echo "    in separate venvs on this interpreter."
         echo ""
     fi
-    # Layer 1B Issue #4: the old bare `pip3 install 'mcp>=2.2.0'` failed on
-    # every PEP 668 system (Ubuntu 24.04: externally-managed-environment) even
-    # when ~/.rhodawk/venv already had mcp. Reuse the SAME PEP 668-safe
-    # managed venv as --agent standalone (ensure_managed_venv) and verify the
-    # SDK import inside it. Bare system pip3 is never invoked.
-    # BUG-001 (v2.3.3 QA): the `mcp` SDK moved out of the package's core
-    # dependencies into the optional [mcp] extra (the unconditional core pin
-    # made `pip install '.[proxy]'` unresolvable on Python 3.10-3.11 via the
-    # httpx2 -> h11 >= 0.16 vs mitmproxy 10.x h11 < 0.15 clash). The managed
-    # venv therefore no longer receives the SDK transitively — install the
-    # [mcp] extra explicitly here, then re-verify the import.
+    # Reuse the SAME PEP 668-safe managed venv as --agent standalone
+    # (ensure_managed_venv) and verify the SDK import inside it — a bare
+    # `pip3 install` fails on every PEP 668 system (Ubuntu 24.04:
+    # externally-managed-environment), so system pip3 is never invoked. The
+    # `mcp` SDK lives in the optional [mcp] extra (a core pin is
+    # unresolvable on Python 3.10-3.11 via the httpx2 -> h11 >= 0.16 vs
+    # mitmproxy 10.x h11 < 0.15 clash), so the managed venv does not receive
+    # it transitively — install the [mcp] extra explicitly here, then
+    # re-verify the import.
     ensure_managed_venv "$SCRIPT_DIR"
     if [ "$venv_ok" = "1" ] && [ -x "$venv_dir/bin/python" ]; then
         if "$venv_dir/bin/python" -c "import mcp.server" >/dev/null 2>&1; then
@@ -938,18 +924,14 @@ install_mcp() {
         echo "    python3 -m venv \"$MCP_HOME_HINT/venv\""
         echo "    \"$MCP_HOME_HINT/venv/bin/pip\" install -e \"$SCRIPT_DIR\""
     fi
-    # Layer 1 polish (audit item 6): opt-in safe merge of the shipped MCP
-    # client entry into the selected client's config (--client claude ->
-    # ~/.claude/settings.json mcpServers; --client opencode -> the opencode
-    # mcp config). Default (--client none) stays fully non-invasive:
-    # instructions only.
-    # Live-sandbox P1 fix: the shipped entry uses the bare "rhodawk" command.
-    # On a fresh MCP-only box rhodawk is not on PATH yet, so Claude Code
-    # would get a broken server. Resolve it: prefer the venv CLI (absolute
-    # path), otherwise tell the user exactly how to fix PATH.
-    # v2.3.4 QA (Issue 4): the same opt-in now covers OpenCode (--client
-    # opencode) with the identical safety guarantees; --agent all stays
-    # non-invasive (CLIENT_MERGE=none).
+    # Opt-in safe merge of the shipped MCP client entry into the selected
+    # client's config (--client claude -> ~/.claude/settings.json mcpServers;
+    # --client opencode -> the opencode mcp config). Default (--client none)
+    # stays fully non-invasive: instructions only. The shipped entry's bare
+    # "rhodawk" command only launches when rhodawk is on PATH — resolve it to
+    # the venv CLI (absolute path) when needed, otherwise tell the user
+    # exactly how to fix PATH. --agent all stays non-invasive
+    # (CLIENT_MERGE=none).
     if [ "$CLIENT_MERGE" != "none" ] && [ -n "$CLIENT_MERGE" ]; then
         local merge_cli=""
         if command -v rhodawk >/dev/null 2>&1; then
@@ -962,17 +944,16 @@ install_mcp() {
         fi
         merge_mcp_client_config "$CLIENT_MERGE" "$merge_cli"
     fi
-    # NOTE: deliberately no "Done." here (Layer 1B Issue #4) — the reconFTW
-    # capability-delegation setup and credential bootstrap run AFTER the agent
-    # dispatch; the final Done banner at the bottom of the script prints after
-    # all of it, matching the clean --agent standalone ordering.
+    # NOTE: deliberately no "Done." here — the reconFTW capability-delegation
+    # setup and credential bootstrap run AFTER the agent dispatch; the final
+    # Done banner at the bottom of the script prints after all of it,
+    # matching the clean --agent standalone ordering.
 }
 
-# ── Opt-in MCP client config merge (Layer 1 polish, audit item 6) ─────────────
-# v2.3.4 QA (Issue 4): parameterized by client —
+# ── Opt-in MCP client config merge ────────────────────────────────────────────
+# Parameterized by client —
 #   claude    : merges every mcpServers entry from the shipped
-#               claude-config.json into ~/.claude/settings.json (behavior
-#               100% unchanged from the pre-2.3.4 single-client version).
+#               claude-config.json into ~/.claude/settings.json.
 #   opencode  : merges every mcp entry from the shipped opencode-config.json
 #               into ${OPENCODE_CONFIG_DIR:-$HOME/.config/opencode}/opencode.json
 #               (or $INVOKED_CWD/opencode.json when --project is passed).
@@ -1041,7 +1022,7 @@ if not isinstance(servers, dict):
 changed, skipped = [], []
 for key, entry in inc_servers.items():
     entry = dict(entry)
-    # Live-sandbox P1 fix: a bare "rhodawk" command is only launchable when
+    # a bare "rhodawk" command is only launchable when
     # rhodawk is on PATH. Substitute the absolute venv CLI when available;
     # otherwise warn loudly so the merged config is never silently broken.
     # claude carries it as a string; opencode as command[0] of the ARRAY
@@ -1105,8 +1086,8 @@ case "$AGENT" in
         install_mcp
         ;;
     claude)
-        # Layer 1 polish (audit item 5): the closing banner prints at the very
-        # bottom, AFTER the reconFTW setup block, like standalone/mcp.
+        # The closing banner prints at the very bottom, AFTER the reconFTW
+        # setup block, like standalone/mcp.
         DONE_BANNER=1
         install_claude
         ;;
@@ -1131,12 +1112,11 @@ case "$AGENT" in
         install_antigravity
         ;;
     all)
-        # Layer 1 polish (audit item 7): --agent all runs every target and
-        # closes with ONE per-target summary banner after the reconFTW setup.
-        # Live-sandbox P1 fix: standalone FIRST — it creates the managed venv
-        # and links rhodawk/rhodawk-agent onto PATH, so install_claude
-        # registers the venv interpreter (not bare python3) and `rhodawk
-        # doctor` works immediately after the install instead of exit 127.
+        # --agent all runs every target and closes with ONE per-target
+        # summary banner after the reconFTW setup. Standalone runs FIRST — it
+        # creates the managed venv and links rhodawk/rhodawk-agent onto PATH,
+        # so install_claude registers the venv interpreter (not bare python3)
+        # and `rhodawk doctor` works immediately after the install.
         SETUP_BURP="no"
         DONE_BANNER=1
         install_standalone
@@ -1163,13 +1143,13 @@ esac
 # override the default location. A missing clone is NOT an error: the fork
 # runs exactly as upstream without it (gap-fill silently skipped).
 
-# B-3: fast shallow fetch of the exact pinned reconFTW commit. The old
-# full-history `git clone` dragged the entire reconFTW history over the wire
-# on every fresh install. GitHub serves arbitrary reachable SHAs
-# (uploadpack.allowAnySHA1InWant), so `git fetch --depth 1 origin <pin>` +
-# `checkout FETCH_HEAD` gets the verified snapshot in one round trip; the
-# plain fetch below is the clean fallback for remotes that reject direct-SHA
-# fetches (older git servers / proxies).
+# Fast shallow fetch of the exact pinned reconFTW commit: GitHub serves
+# arbitrary reachable SHAs (uploadpack.allowAnySHA1InWant), so
+# `git fetch --depth 1 origin <pin>` + `checkout FETCH_HEAD` gets the
+# verified snapshot in one round trip instead of dragging the entire
+# reconFTW history over the wire. The plain fetch below is the clean
+# fallback for remotes that reject direct-SHA fetches (older git servers /
+# proxies).
 _rtw_shallow_fetch() {
     local dest="$1" pin="$2"
     git init -q "$dest" || return 1
@@ -1188,7 +1168,7 @@ _rtw_shallow_fetch() {
 install_rtw_capability_delegation() {
     local rtw_home="${RTW_HOME:-$HOME/Tools/reconftw}"
     local rtw_pin="39252113a854bdac0b785f144b9fae1fa8ca35fc"
-    # QA Stage 2-4 (Fix 4B — host rtw_home leak): an RTW_HOME inherited from
+    # RTW_HOME leak guard: an RTW_HOME inherited from
     # the surrounding environment (e.g. /root/Tools/reconftw from an earlier
     # root install) must never leak into an install whose HOME was overridden
     # to a sandbox. ONLY a path inside ANOTHER user's home directory counts
@@ -1207,7 +1187,7 @@ install_rtw_capability_delegation() {
             esac
         done < <(getent passwd | cut -d: -f6 | sort -u)
     fi
-    # B-3: air-gapped / offline opt-out — --no-rtw or RHODAWK_SKIP_RTW=1 skips
+    # Air-gapped / offline opt-out — --no-rtw or RHODAWK_SKIP_RTW=1 skips
     # the external reconFTW fetch entirely. A missing clone is NOT an error:
     # the fork runs exactly as upstream (gap-fill silently skipped).
     if [ "$SKIP_RTW" = "yes" ] || [ "${RHODAWK_SKIP_RTW:-0}" = "1" ]; then
@@ -1258,11 +1238,11 @@ import json
 import os
 from pathlib import Path
 
-# QA Stage 2-4 (Fix 4B): persist to the path the runtime actually reads —
+# Persist to the path the runtime actually reads —
 # $RHODAWK_HOME/config.json when RHODAWK_HOME is set (mirrors
-# engine._config_file_path), else ~/.rhodawk/config.json. The old
-# unconditional Path.home()/.rhodawk ignored an overridden RHODAWK_HOME, so
-# the sandboxed runtime never saw the persisted rtw_home.
+# engine._config_file_path), else ~/.rhodawk/config.json: an
+# unconditional Path.home()/.rhodawk would ignore an overridden RHODAWK_HOME, so
+# the sandboxed runtime would never see the persisted rtw_home.
 _rh = os.environ.get("RHODAWK_HOME", "").strip()
 if os.environ.get("RHODAWK_CONFIG_FILE"):
     cfg_path = Path(os.environ["RHODAWK_CONFIG_FILE"]).expanduser()
@@ -1287,8 +1267,8 @@ print(f"[+] rtw_home persisted to {cfg_path}")
 PY
     fi
     # Build the single source of truth every runtime reads. --summary keeps
-    # the install log to one human-readable line — the old rebuild call
-    # dumped a raw 9-line JSON state dict into stdout on non-TTY installs.
+    # the install log to one human-readable line — never a raw JSON state
+    # dump on non-TTY installs.
     if command -v python3 >/dev/null 2>&1; then
         python3 "$(cd "$(dirname "$0")" && pwd)/rhodawk/tools/capability_registry.py" --rebuild --summary \
             || echo "[!] capability_registry --rebuild failed — run it manually before hunting"
@@ -1296,17 +1276,16 @@ PY
 }
 install_rtw_capability_delegation
 
-# ── Multi-platform credential bootstrap (Commit 1) ────────────────────────────
+# ── Multi-platform credential bootstrap ──────────────────────────────────────
 # At the end of ./install.sh, new users configure every supported
 # platform/tool credential (HackerOne, Bugcrowd, Intigriti, YesWeHack, PDCP,
 # Chaos, LLM keys) right at bootstrap. The wizard writes the managed vault
 # ($RHODAWK_HOME/.env when set, else ~/.rhodawk/.env) (chmod 600, dir 700);
 # skipped fields are saved blank so the file can be edited later. Skipped
 # when --non-interactive is passed, when EITHER stdin OR stdout is not a TTY
-# (QA Stage 2-4 Fix 4A: a redirected stdout with a TTY stdin used to launch
-# the wizard and hang forever on the first prompt), or when the module is
-# missing — `python3 rhodawk/tools/credentials.py --setup` can be run at any
-# time.
+# (a redirected stdout with a TTY stdin would hang the wizard forever on the
+# first prompt), or when the module is missing — `python3
+# rhodawk/tools/credentials.py --setup` can be run at any time.
 if [ "$NONINTERACTIVE" != "1" ] && [ -t 0 ] && [ -t 1 ] \
    && command -v python3 >/dev/null 2>&1 \
    && [ -f "$SCRIPT_DIR/rhodawk/tools/credentials.py" ]; then
@@ -1314,25 +1293,25 @@ if [ "$NONINTERACTIVE" != "1" ] && [ -t 0 ] && [ -t 1 ] \
     echo "─────────────────────────────────────────────"
     echo "  Credential bootstrap (platform API keys)"
     echo "─────────────────────────────────────────────"
-    # QA Stage 2-4 (Fix 4A): print the ACTUAL resolved vault path — a
-    # hardcoded ~/.rhodawk/.env lied whenever $RHODAWK_HOME was overridden.
-    # QA Batch 2 (B1-08): a bare [ -n "$RHODAWK_HOME" ] died with
-    # "RHODAWK_HOME: unbound variable" under set -u whenever the override
-    # was simply absent (the default standalone run) — use the
-    # parameter-expansion default like every other read of this variable.
+    # Print the ACTUAL resolved vault path — a hardcoded ~/.rhodawk/.env
+    # would lie whenever $RHODAWK_HOME is overridden. A bare
+    # [ -n "$RHODAWK_HOME" ] dies with "RHODAWK_HOME: unbound variable" under
+    # set -u whenever the override is simply absent (the default standalone
+    # run) — use the parameter-expansion default like every other read of
+    # this variable.
     if [ -n "${RHODAWK_HOME:-}" ]; then
         _vault_display="${RHODAWK_HOME}/.env"
     else
         _vault_display="$HOME/.rhodawk/.env"
     fi
-    # BUG-5 (v2.3.4 QA): re-running ./install.sh --agent <target> forced the
-    # user through the full 22-field credential wizard on EVERY invocation
-    # even though the vault was already populated (standalone → claude
-    # --project → mcp = 3 identical wizard rounds back to back). With an
-    # existing non-empty vault, ask ONCE and default to No: the vault is
-    # preserved and `rhodawk setup` reconfigures at any time. Interactive
-    # TTY runs only — --yes / --non-interactive (both set NONINTERACTIVE=1)
-    # and non-TTY runs never reach this branch (guard above is unchanged).
+    # An existing non-empty vault means ask ONCE and default to No —
+    # re-running ./install.sh --agent <target> must not force the user
+    # through the full 22-field credential wizard on EVERY invocation
+    # (standalone → claude --project → mcp = 3 identical wizard rounds back
+    # to back). The vault is preserved and `rhodawk setup` reconfigures at
+    # any time. Interactive TTY runs only — --yes / --non-interactive (both
+    # set NONINTERACTIVE=1) and non-TTY runs never reach this branch (guard
+    # above is unchanged).
     _run_credential_wizard=1
     if [ -s "$_vault_display" ]; then
         echo "  Existing credential vault found: $_vault_display"
@@ -1363,21 +1342,16 @@ if [ "$NONINTERACTIVE" != "1" ] && [ -t 0 ] && [ -t 1 ] \
 fi
 
 # ── Final closing summary — always the LAST block printed ─────────────────────
-# v2.0.5 UX fix: the old banner was printed from inside install_standalone
-# BEFORE the reconFTW clone/pin and the capability-registry rebuild ran, so
-# "Done!" was followed by a page of clone output and a raw JSON dump. All of
-# that now happens first; this banner is genuinely last.
-# Layer 1 polish (audit item 5): EVERY agent target now closes with exactly
-# one banner here (standalone, mcp, claude, all), instead of claude/all
-# ending abruptly on the reconFTW capability line.
+# The banner prints AFTER the reconFTW clone/pin and the capability-registry
+# rebuild, so "Done!" is never followed by more install output. Every
+# banner-gated agent target (standalone, mcp, claude, all) closes with
+# exactly one banner here.
 if [ "${DONE_BANNER:-0}" = "1" ]; then
     echo ""
     echo "════════════════════════════════════════════════════"
     if [ "$AGENT" = "mcp" ]; then
-        # Layer 1B Issue #4: --agent mcp gets its final "Done." here too —
-        # i.e. AFTER the reconFTW capability-delegation setup that runs post-
-        # dispatch, instead of the old mid-function "Done." followed by a
-        # page of clone output.
+        # --agent mcp gets its final "Done." here too — AFTER the reconFTW
+        # capability-delegation setup that runs post-dispatch.
         echo "  Done. rhodawk MCP is ready:"
         echo ""
         echo "    rhodawk mcp serve"
@@ -1386,7 +1360,7 @@ if [ "${DONE_BANNER:-0}" = "1" ]; then
     elif [ "$AGENT" = "claude" ]; then
         echo "  Done. RhodawkAI Bounty Hunter is ready for Claude Code:"
         echo ""
-        # BUG-6 (v2.3.4 QA): 'claude recon/hunt' are not valid Claude Code
+        # 'claude recon/hunt' are not valid Claude Code
         # CLI subcommands — the skills are slash commands inside a session.
         echo "    claude                       # then run inside the session:"
         echo "      /recon target.com"

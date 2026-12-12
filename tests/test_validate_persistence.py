@@ -1,4 +1,4 @@
-"""D8 (v2.2.1) regression — standalone `rhodawk validate` / `triage` runs
+"""D8 regression — standalone `rhodawk validate` / `triage` runs
 must persist their verdict to
 $RHODAWK_HOME/findings/validate_history.jsonl (one JSON object per line),
 so the README's "parsed and persisted in code" claim is 100% true for

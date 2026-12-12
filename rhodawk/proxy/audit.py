@@ -16,7 +16,7 @@ Durability: writes are guarded by a threading.Lock, flushed, and
 ``os.fsync``-ed when ``fsync=True``. The ledger file is created ``0600``
 inside a ``0700`` directory under ``$RHODAWK_HOME/proxy/<handle>/audit/``.
 
-Multi-plane ledger (v2.2.0): every entry carries a ``plane`` field
+Multi-plane ledger: every entry carries a ``plane`` field
 (``"http"`` Plane 1, ``"dns"`` Plane 2, ``"l4"`` Plane 3) and an optional
 ``action`` code (e.g. ``DNS_BLOCK`` / ``L4_ALLOW``). The SHA-256 chain
 spans ALL planes. Since the mitmdump process (Plane 1) and the asyncio
@@ -60,7 +60,7 @@ __all__ = [
 AUDIT_GENESIS_HASH = "0" * 64
 AUDIT_DECISIONS = ("BOOT", "ALLOW", "BLOCK", "BLOCK_REDIRECT",
                    "RATE_LIMITED", "SHUTDOWN")
-# v2.2.0 unified 3-plane ledger. An entry WITHOUT a plane field (pre-2.2.0
+# unified 3-plane ledger. An entry WITHOUT a plane field (pre-2.2.0
 # chains) is treated as plane="http" — 100% backward compatible.
 AUDIT_PLANES = ("http", "dns", "l4")
 AUDIT_PATH_MAX = 512   # request paths are truncated to this many chars
@@ -185,7 +185,7 @@ class AuditChainWriter:
     """Append-only, thread-safe AND cross-process-safe, fsync-durable
     hash-chain writer.
 
-    Cross-process safety (v2.2.0): when the ``flock`` module is available,
+    Cross-process safety: when the ``flock`` module is available,
     every append takes an exclusive ``fcntl.flock`` spanning the tail
     re-read + write. The writer re-reads the file tail under the lock and
     adopts whatever ANOTHER process (e.g. the mitmdump Plane-1 child while

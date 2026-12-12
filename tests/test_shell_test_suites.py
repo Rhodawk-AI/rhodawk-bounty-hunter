@@ -1,6 +1,6 @@
 """Audit R-13: shell-based test suites under tests/*.sh are invisible to
-pytest collection — they silently stopped running (and silently broke) when
-paths moved in the v2.0.0 rename. Each suite runs here as a subprocess; a
+pytest collection — they would silently stop running (and silently break)
+when paths move. Each suite runs here as a subprocess; a
 non-zero exit fails the pytest build, and CI therefore covers them too.
 """
 

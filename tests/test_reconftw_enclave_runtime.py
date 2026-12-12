@@ -1,4 +1,4 @@
-"""test_reconftw_enclave_runtime.py — v2.2.0 live-Docker runtime-fix suite.
+"""test_reconftw_enclave_runtime.pylive-Docker runtime-fix suite.
 
 The live Ubuntu 24.04 + Docker verification of
 ``rhodawk recon example.com --sandbox --engine reconftw --mode p``
@@ -203,7 +203,7 @@ class TestRunReconftwExecWiring:
             "-x", f"{CONTAINER_RUN_DIR}/out_of_scope.txt",
         ], "every -f/-i/-x path must be the IN-CONTAINER mount path " \
            "(mount root + rel), not the host-side runner-home path"
-        # v2.3.3 (Issue 4): -o is NEVER on the argv — upstream modes.sh
+        # o is NEVER on the argv — upstream modes.sh
         # output() deletes the /reconftw/Recon/<domain> workspace BEFORE its
         # post-run writers (hotlist/.log/report + RESULTS) run. The output
         # dir travels via the exec env for the shim-side sync instead.
@@ -217,7 +217,7 @@ class TestRunReconftwExecWiring:
         assert captured["extra_env"] == {
             "RHODAWK_RECONFTW_PROXYCHAINS_CONF":
                 f"{CONTAINER_RUN_DIR}/proxychains.conf",
-            # v2.3.3 (Issue 4): the bind-mounted out dir for the shim-side
+            # the bind-mounted out dir for the shim-side
             # workspace sync (the argv no longer passes -o).
             "RHODAWK_RECONFTW_OUTPUT_DIR":
                 f"{CONTAINER_RUN_DIR}/out",
@@ -293,7 +293,7 @@ class TestExecInRunnerEnvDelivery:
                 return 0
 
         monkeypatch.setattr(enclave_mod.subprocess, "Popen", FakePopen)
-        # v2.3.4 QA (Issue 1): exec_in_runner now runs a fail-closed runner CA
+        # QA: exec_in_runner now runs a fail-closed runner CA
         # guard via subprocess.run BEFORE the user command — stub it healthy
         # so this test keeps pinning the env-delivery plumbing of the exec.
         monkeypatch.setattr(
@@ -459,7 +459,7 @@ class TestDockerfileRunnerOwnedCheckout:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  Live-Docker Fix 1/2/3 (final round): PID 1 keep-alive dispatch, $HOME/Tools
+# (final round): PID 1 keep-alive dispatch, $HOME/Tools
 #  discovery, profile-aware teardown.
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -505,7 +505,7 @@ class TestDockerfileHomeToolDiscovery:
 
 
 class TestDownTeardownProfile:
-    """Live-Docker Fix 3 (v2.2.0): compose profiles are NOT persisted
+    """compose profiles are NOT persisted
     state — `docker compose up --profile reconftw` starts the reconftw
     runner, and a default-profile `docker compose down --remove-orphans`
     would leave it RUNNING, orphaned on the deleted pentest_net. down()

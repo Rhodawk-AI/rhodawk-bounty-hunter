@@ -1,15 +1,16 @@
-"""v2.3.3 QA — BUG-002 / BUG-003 regressions: failed LLM calls must never
+"""Failed-LLM-call hygiene regressions: failed LLM calls must never
 clobber valid artifacts or fake success.
 
-BUG-002: `rhodawk recon` on an LLM HTTP 500 / timeout / empty response used
-to overwrite an existing valid `recon_brief.md` + `brain/01_recon_analysis.md`
-with a blank 56-byte timestamp/model header, print "[+] Saved:" and exit 0.
-Now the prior files are preserved untouched, the success line is suppressed
-and a clear "[!]" explains the skip (a missing file is not created either).
+`rhodawk recon` on an LLM HTTP 500 / timeout / empty response must never
+overwrite an existing valid `recon_brief.md` +
+`brain/01_recon_analysis.md` with a blank 56-byte timestamp/model header,
+print "[+] Saved:" and exit 0. Prior files are preserved untouched, the
+success line is suppressed and a clear "[!]" explains the skip (a missing
+file is not created either).
 
-BUG-003: `rhodawk chain` with all LLM calls failing (HTTP 500, 410 Gone, SSL
-error, timeout) used to write an empty 54-byte header to
-`03_exploit_chains.md`, print "[+] Saved:" and exit 0. Now `build_chains`
+`rhodawk chain` with all LLM calls failing (HTTP 500, 410 Gone, SSL
+error, timeout) must never write an empty 54-byte header to
+`03_exploit_chains.md`, print "[+] Saved:" or exit 0. `build_chains`
 writes nothing on an empty response (existing artifacts preserved) and
 `cmd_chain` fails closed (exit 1) with a clear error; a DISABLED brain still
 falls through to the legacy standalone prompt mode.
@@ -172,7 +173,7 @@ class TestBug003ChainFailClosed:
         with the setup hint when no client is available — NOT the new
         fail-closed LLM-failure path.
 
-        Test isolation (v2.3.3 QA follow-up): on a real dev VPS the test
+        Test isolation: on a real dev VPS the test
         only unset three API keys, so `_get_client()` picked up the host's
         real /root/.rhodawk config (nvidia + NVIDIA_API_KEY) or a RUNNING
         local Ollama and made a live LLM call instead of exiting. Isolate

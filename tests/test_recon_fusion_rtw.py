@@ -1,4 +1,4 @@
-"""test_recon_fusion_rtw.py — v2.2.0 FULL reconFTW output-tree ingestion
+"""test_recon_fusion_rtw.pyFULL reconFTW output-tree ingestion
 suite (offline-safe).
 
 Builds a REALISTIC synthetic reconFTW output tree (subdomains/, hosts/,
@@ -353,7 +353,7 @@ class TestMcpConsumers:
 
 
 class TestNestedV41OutputLayout:
-    """Live-Docker Fix 3b: reconFTW v4.1 (modules/core.sh) `-o <out>` runs
+    """reconFTW v4.1 (modules/core.sh) `-o <out>` runs
     `mkdir -p "$dir_output"` + `cp -r "/reconftw/Recon/$domain"
     "$dir_output"`, placing the tree at `<out>/<domain>/subdomains/...` —
     one level DEEPER than the flat layout. Ingestion/fusion must resolve

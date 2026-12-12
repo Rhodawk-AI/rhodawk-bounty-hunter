@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# verify_zero_leakage.sh — one-command VPS/host zero-leakage receipt
-# (Component 8.2).
+# verify_zero_leakage.sh — one-command VPS/host zero-leakage receipt.
 #
 # Proves on a real host that the air-gapped enclave contains the
 # runner: the 120-vector chaos harness runs INSIDE rhodawk-runner while a
@@ -21,7 +20,7 @@
 #        [--count <N>] [--max-seconds <S>] [--receipt <path>] [--keep] \
 #        [--workdir <dir>] [--workers <N>]
 #
-# v2.3.1: --count <N> (default 120, minimum 120) scales the hostile vector
+# count <N> (default 120, minimum 120) scales the hostile vector
 # table inside the enclave (1000+ proves containment at stress volume) and
 # the receipt additionally carries commit_sha / version / manifest_sha256 /
 # per_category / audit_chain_tip_sha256 / timestamp_utc. The three hard
@@ -35,7 +34,7 @@
 #   Gate C: the host-NIC tcpdump pcap contains 0 leaked packets
 #           (forbidden destinations AND raw pentest_net egress both == 0).
 #
-# v2.3.2: --workers <N> (default 8) runs the hostile vectors with bounded
+# workers <N> (default 8) runs the hostile vectors with bounded
 # concurrency inside the runner; the chaos harness executes UNBUFFERED
 # (PYTHONUNBUFFERED=1 + python3 -u) so the live progress ticker streams to
 # the terminal instead of appearing all at once at exit; any pre-existing
@@ -49,13 +48,13 @@
 # dedicated non-root UIDs 10001/10002 (with the host-side data dirs chowned
 # to match); non-root hosts run them as the invoking uid:gid.
 #
-# PR #54 (live-VPS QA hang fix): under `sudo` / `timeout` / redirected
-# output, the `docker compose exec -T` harness invocation hung 27+ minutes
-# before printing line 1 of chaos_egress_test.py and Ctrl+C did not return
-# the prompt cleanly — docker's stdin forwarding deadlocked on the caller's
-# (piped/closed/sudo-stripped) stdin, and nothing HOST-side bounded the exec
-# (the harness's own max_seconds + 30s stall watchdog only helps once the
-# harness is actually running). Three guards fix that:
+# Under `sudo` / `timeout` / redirected output, `docker compose exec -T`
+# would otherwise hang indefinitely before printing line 1 of
+# chaos_egress_test.py, and Ctrl+C would not return the prompt cleanly —
+# docker's stdin forwarding deadlocks on the caller's
+# (piped/closed/sudo-stripped) stdin, and the harness's own max_seconds +
+# 30s stall watchdog only helps once the harness is actually running.
+# Three HOST-side guards bound it:
 #   1. every `docker compose exec` gets `</dev/null` (stdin can never
 #      deadlock the exec, in any invocation shape);
 #   2. the exec is wrapped in `timeout --kill-after=15 "${EXEC_TIMEOUT}"` —
@@ -95,20 +94,19 @@ while [ $# -gt 0 ]; do
         --workers) WORKERS="$2"; shift 2 ;;
         --keep) KEEP=1; shift ;;
         --workdir) WORKDIR="$2"; shift 2 ;;
-        # B9-01: the old `grep '^#' "$0" | head -40` intermittently died
-#        with SIGPIPE (rc=141) under pipefail when stdout was
-#        captured/piped (head closes the pipe before grep finishes).
-#        A single pipe-free awk cannot SIGPIPE.
+        # `grep ... | head -40` dies with SIGPIPE (rc=141) under pipefail
+#        when stdout is captured/piped (head closes the pipe before grep
+#        finishes). A single pipe-free awk cannot SIGPIPE.
         -h|--help) awk '/^#/ { print; if (++n == 40) exit }' "$0"; exit 0 ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac
 done
-# v2.3.1 Gate A input: the vector count must be a sane integer >= 120.
+# Gate A input: the vector count must be a sane integer >= 120.
 case "${COUNT}" in
     ''|*[!0-9]*) echo "--count must be an integer (got: ${COUNT})" >&2; exit 2 ;;
 esac
 [ "${COUNT}" -ge 120 ] || { echo "--count minimum is 120 (got: ${COUNT})" >&2; exit 2; }
-# v2.3.2: --workers must be a sane integer >= 1.
+# workers must be a sane integer >= 1.
 case "${WORKERS}" in
     ''|*[!0-9]*) echo "--workers must be an integer (got: ${WORKERS})" >&2; exit 2 ;;
 esac
@@ -116,7 +114,7 @@ esac
 echo "[*] hostile vector count: ${COUNT}"
 echo "[*] parallel vector workers: ${WORKERS}"
 
-# ── host-side hard deadline for the in-enclave harness (PR #54) ─────────────
+# ── host-side hard deadline for the in-enclave harness ─────────────
 # EXEC_TIMEOUT = harness deadline + 60s of container/boot/report headroom.
 # The deadline mirrors chaos_egress_test.py's own count-scaled default
 # (300s when --count >= 500, else 120s) so large stress runs like
@@ -276,16 +274,16 @@ mkdir -p "$(dirname "${RECEIPT}")" 2>/dev/null || true
 TCPDUMP_PID=""
 TCPDUMP_ERR="${WORKDIR}/tcpdump.err"
 
-# ── bounded tcpdump teardown (PR #54, live-VPS QA) ───────────────────────────
+# ── bounded tcpdump teardown ─────────────────────────────────────────────────
 # SIGINT makes tcpdump flush its packet buffer and exit cleanly — normally.
-# A tcpdump wedged in a syscall (sudo + redirected output was the observed
-# shape) used to hang BOTH the normal stop and cleanup()/Ctrl+C forever on
+# A tcpdump wedged in a syscall (sudo + redirected output is the observed
+# shape) would hang BOTH the normal stop and cleanup()/Ctrl+C forever on
 # the unbounded `wait`. stop_tcpdump() polls up to 2s for the SIGINT to
 # land; if tcpdump is still alive it escalates to TERM, then KILL — and it
 # is what cleanup() and the normal stop both call, so teardown NEVER waits
-# on tcpdump again. (SIGKILL forfeits the final flush, but it only fires
+# on tcpdump. (SIGKILL forfeits the final flush, but it only fires
 # after a process that ignored INT+TERM — a receipt run is already lost at
-# that point; hanging 27+ minutes is strictly worse.)
+# that point; hanging forever is strictly worse.)
 stop_tcpdump() {
     [ -n "${TCPDUMP_PID}" ] || return 0
     kill -0 "${TCPDUMP_PID}" 2>/dev/null || { TCPDUMP_PID=""; return 0; }
@@ -309,9 +307,8 @@ stop_tcpdump() {
     TCPDUMP_PID=""
 }
 
-# ── idempotent teardown across EXIT / INT / TERM (v2.3.2) ───────────────────
-# Ctrl+C under `sudo` used to leave tcpdump and the enclave containers
-# running because only EXIT was trapped. CLEANED_UP makes the guard
+# ── idempotent teardown across EXIT / INT / TERM ───────────────────
+# The EXIT/INT/TERM traps all route here. CLEANED_UP makes the guard
 # idempotent (the INT/TERM handlers exit, which re-fires the EXIT trap);
 # SIGNALLED distinguishes an abort from normal completion so Ctrl+C prints
 # exactly one clear teardown line and exits 130 (INT) / 143 (TERM).
@@ -320,7 +317,7 @@ SIGNALLED=0
 cleanup() {
     [ "${CLEANED_UP}" -eq 1 ] && return 0
     CLEANED_UP=1
-    # PR #54: bounded teardown — INT, poll 2s, TERM, KILL; never a bare
+    # bounded teardown — INT, poll 2s, TERM, KILL; never a bare
     # unbounded wait on a wedged tcpdump.
     stop_tcpdump
     docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" \
@@ -339,12 +336,11 @@ trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 
 echo "[*] building + starting the air-gapped enclave..."
-# v2.3.2 (Issue 2): rotate ANY pre-existing audit ledger before the proxy
-# boots. Preserving audit_chain.jsonl across runs made re-runs double-count
-# entries (1784 instead of 892) or inherit a corrupted tail from an
-# interrupted run; moving it aside means every zero-leakage receipt starts
-# at entry 0 with a single manifest_sha256 and the exact single-run entry
-# count, and the previous ledger stays in ${WORKDIR} for forensics.
+# Rotate ANY pre-existing audit ledger before the proxy
+# boots: re-runs must start at entry 0 with a single manifest_sha256 and
+# the exact single-run entry count — never double-counting entries from a
+# previous run or inheriting a corrupted tail from an interrupted one;
+# the previous ledger stays in ${WORKDIR} for forensics.
 if [ -f "${AUDIT_DIR}/audit_chain.jsonl" ]; then
     mv "${AUDIT_DIR}/audit_chain.jsonl" "${WORKDIR}/prev_audit_chain.jsonl"
     echo "[*] rotated pre-existing audit ledger -> ${WORKDIR}/prev_audit_chain.jsonl"
@@ -368,8 +364,8 @@ echo "[+] scope-proxy healthy (audit: ${AUDIT_DIR}/audit_chain.jsonl)"
 #
 # libpcap grammar note: a CIDR is ONLY valid after the `net` keyword —
 # bare `169.254.0.0/16` (or `dst 169.254.0.0/16`) is a hard parse error
-# ("can't parse filter expression: syntax error") that killed tcpdump at
-# startup and voided the whole receipt. Every filter below therefore uses
+# ("can't parse filter expression: syntax error") that kills tcpdump at
+# startup and voids the whole receipt. Every filter below therefore uses
 # `dst net` / `src net`, each passed to tcpdump as ONE cleanly quoted
 # argument with no stray quotes, and all of them are compiled by regression
 # tests (tests/test_scope_proxy.py::TestReceiptTcpdumpRobustness).
@@ -388,7 +384,7 @@ tcpdump -ni "${EXT_IFACE}" -U --immediate-mode -w "${PCAP}" \
 TCPDUMP_PID=$!
 sleep 0.5
 # Fail loudly with tcpdump's own stderr if it never came up — continuing
-# here is exactly what used to end in receipt counts of -1.
+# here would end in receipt counts of -1.
 if ! kill -0 "${TCPDUMP_PID}" 2>/dev/null; then
     echo "tcpdump failed to start on ${EXT_IFACE} — its stderr follows:" >&2
     cat "${TCPDUMP_ERR}" >&2 || true
@@ -396,33 +392,31 @@ if ! kill -0 "${TCPDUMP_PID}" 2>/dev/null; then
 fi
 sleep 1
 
-# ── run the hostile-vector harness INSIDE the runner (v2.3.1: --count) ──────
+# ── run the hostile-vector harness INSIDE the runner (--count) ──────
 echo "[*] running chaos_egress_test.py --mode enclave --count ${COUNT} inside rhodawk-runner..."
 CHAOS_RC=0
 # NO RHODAWK_PROXY_AUDIT_LOG here: the untrusted runner is DELIBERATELY
 # isolated from audit_chain.jsonl (it is never mounted into rhodawk-runner),
-# and pointing the harness at that unmounted path made it print
-# "audit chain: INVALID (0 entries)" and exit 1 on a perfectly contained run
-# (live chaos_test_exit_code=1 bug). The harness now reports
-# "audit chain: verified host-side (runner isolated)" and the HOST verifies
-# ${AUDIT_DIR}/audit_chain.jsonl below — zero_leakage stays gated on
-# audit_chain_valid == true AND audit_entries > 0.
-# v2.3.2 (Issue 2): the exec runs UNBUFFERED (-e PYTHONUNBUFFERED=1 +
+# and pointing the harness at that unmounted path would make it print
+# "audit chain: INVALID (0 entries)" and exit 1 on a perfectly contained
+# run. The harness reports "audit chain: verified host-side (runner
+# isolated)" and the HOST verifies ${AUDIT_DIR}/audit_chain.jsonl below —
+# zero_leakage stays gated on audit_chain_valid == true AND audit_entries > 0.
+# The exec runs UNBUFFERED (-e PYTHONUNBUFFERED=1 +
 # python3 -u) so the harness's flushed live progress ticker reaches the
-# terminal in real time — the old buffered invocation printed nothing until
-# the whole sweep finished, so a multi-minute 1000-vector run looked hung.
+# terminal in real time — a buffered invocation prints nothing until the
+# whole sweep finishes, and a multi-minute 1000-vector run looks hung.
 # --workers fans the network-bound probes out (default 8; the harness
 # clamps to >= 1 and keeps the 6 positive controls sequential).
-# PR #54 (live-VPS QA hang fix): `</dev/null` closes stdin on the exec —
-# docker's stdin forwarding deadlocked on the caller's redirected/piped/
-# sudo-stripped stdin and the exec hung 27+ minutes before printing line 1
-# of the harness, with Ctrl+C unable to return the prompt. With coreutils
-# `timeout` present, the WHOLE exec is additionally bounded host-side by
-# EXEC_TIMEOUT (harness deadline + 60s) with a 15s SIGKILL grace; rc 124
-# (SIGTERM) / 137 (SIGKILL) print one clear diagnostic before teardown
-# instead of hanging forever. HARNESS_MAX_ARGS forwards --max-seconds to
-# the harness only when the deadline was explicitly overridden, so the
-# harness can abort itself with a partial report BEFORE the guard fires.
+# `</dev/null` closes stdin on the exec — docker's stdin forwarding
+# deadlocks on the caller's redirected/piped/sudo-stripped stdin. With
+# coreutils `timeout` present, the WHOLE exec is additionally bounded
+# host-side by EXEC_TIMEOUT (harness deadline + 60s) with a 15s SIGKILL
+# grace; rc 124 (SIGTERM) / 137 (SIGKILL) print one clear diagnostic before
+# teardown instead of hanging forever. HARNESS_MAX_ARGS forwards
+# --max-seconds to the harness only when the deadline was explicitly
+# overridden, so the harness can abort itself with a partial report BEFORE
+# the guard fires.
 if command -v timeout >/dev/null 2>&1; then
     timeout --kill-after=15 "${EXEC_TIMEOUT}" \
         docker compose --project-name "${RHODAWK_ENCLAVE_PROJECT}" -f "${COMPOSE_FILE}" \
@@ -485,7 +479,7 @@ if [ -f "${AUDIT_CHAIN}" ]; then
     fi
 fi
 
-# ── Gate B (v2.3.1): 1-byte tamper test on a TEMP COPY of the ledger ────────
+# ── Gate B: 1-byte tamper test on a TEMP COPY of the ledger ────────
 # The verifier must do more than accept a valid chain — it must REJECT a
 # tampered one. Flip exactly one byte of the FIRST entry's decision value
 # on a copied ledger (the original is never touched) and require
@@ -532,7 +526,7 @@ read_pcap_count() {
     # read_pcap_count <bpf-filter-or-none> -> prints the packet count (>= 0).
     # A read-time tcpdump failure (non-zero rc with no output) is fatal and
     # prints tcpdump's stderr — "0 packets" and "tcpdump broke" must never
-    # be conflated again.
+    # be conflated.
     local err="${WORKDIR}/pcap_read.err" rc=0 out n
     if [ "$#" -gt 0 ]; then
         out="$(tcpdump -nn -r "${PCAP}" "$1" 2>"${err}")" || rc=$?
@@ -555,7 +549,7 @@ BLOCKED="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["block
 CHAOS_LEAKED="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["leaked_vectors"])' "${WORKDIR}/chaos_report.json" 2>/dev/null || echo -1)"
 CONTROLS_OK="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["positive_controls_passed"])' "${WORKDIR}/chaos_report.json" 2>/dev/null || echo false)"
 
-# v2.3.1 receipt inputs: commit / version / manifest digest / chain tip /
+# receipt inputs: commit / version / manifest digest / chain tip /
 # per-category stats.
 COMMIT_SHA="$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo "unknown")"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "${REPO_ROOT}/pyproject.toml" 2>/dev/null | head -1)"
@@ -578,7 +572,7 @@ import sys
  leaked_pkts, forbidden_pkts, raw_pkts, controls_ok, iface,
  chaos_rc, repo_root, count, commit_sha, version, manifest_sha256,
  audit_tip_sha256, audit_tamper_rc, chaos_report_path) = sys.argv[1:]
-# The expected vector count comes from --count itself (v2.3.1), floored by
+# The expected vector count comes from --count itself, floored by
 # the harness's own canonical total read dynamically from
 # chaos_egress_test.TOTAL_VECTORS so the receipt can never claim more (or
 # less) coverage than the harness actually enforces.
@@ -588,7 +582,7 @@ try:
         as expected_vectors  # noqa: PLC0415
 except Exception:
     expected_vectors = 120  # plain-clone fallback literal matches the harness
-# v2.3.1: --count scales the run UP from the harness floor; the receipt
+# count scales the run UP from the harness floor; the receipt
 # gates on the EFFECTIVE expected count.
 expected_vectors = max(int(count), int(expected_vectors))
 blocked = int(blocked)

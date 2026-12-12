@@ -83,7 +83,7 @@ def test_now_ns_helper_returns_positive_integer():
     assert val.isdigit() and int(val) > 0, f"_now_ns returned {val!r}"
 
 
-# ── Issue #6 (v2.0.5): Recon Summary must stay silent on missing files ───────
+# ── Recon Summary must stay silent on missing files ─────────────────
 
 def _summary_lines(path: Path, labels: tuple[str, ...]) -> list[str]:
     """Exact `echo "  <label> … $(wc -l …)"` lines from the Recon Summary."""
@@ -95,7 +95,7 @@ def _summary_lines(path: Path, labels: tuple[str, ...]) -> list[str]:
 
 
 def test_recon_summary_missing_files_count_zero_with_zero_stderr(tmp_path):
-    """Issue #6 regression: the Recon Summary counts missing optional files
+    """regression: the Recon Summary counts missing optional files
     (live/urls.txt, subdomains/all.txt, urls/all.txt) as 0 with ZERO stderr.
 
     The old ordering `wc -l < f 2>/dev/null || echo 0` still leaked a shell
@@ -120,7 +120,7 @@ def test_recon_summary_missing_files_count_zero_with_zero_stderr(tmp_path):
 
 def test_live_urls_count_sites_use_leak_proof_redirect_order():
     """Every live/urls.txt wc -l counting site in recon_engine.sh must apply
-    2>/dev/null BEFORE the input redirect (the v2.0.4 defect ordering)."""
+    2>/dev/null BEFORE the input redirect."""
     engine = REPO / "rhodawk" / "tools" / "recon_engine.sh"
     sites = [
         ln for ln in engine.read_text().splitlines()

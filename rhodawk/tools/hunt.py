@@ -30,7 +30,7 @@ import sys
 import uuid as _uuid
 from datetime import datetime
 
-# v2.3.0: which() lookup used by the sqlmap agent wrappers.
+# which lookup used by the sqlmap agent wrappers.
 shutil_which = shutil.which
 
 # Auth session is bundled into the package; importable when run as a script
@@ -199,10 +199,9 @@ def expand_cidr(cidr: str, max_hosts: int = MAX_CIDR_HOSTS) -> list[str]:
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.path.dirname(TOOLS_DIR)
 # Runtime data home: $RHODAWK_HOME when set, else ~/.rhodawk. The install
-# directory is deliberately NOT used as a fallback: honoring writability of
-# BASE_DIR made a plain `pytest` run (and any hunt from a git clone) write
-# recon/findings/targets into the source tree, which then leaked into built
-# wheels (release audit R-01). BASE_DIR stays read-only (wordlists, tools).
+# directory is deliberately NOT used as a fallback: BASE_DIR stays read-only
+# (wordlists, tools) so hunts never write recon/findings/targets into the
+# source tree (which would leak into built wheels).
 def _bh_home():
     env = get_env("RHODAWK_HOME")
     if env:
@@ -219,9 +218,8 @@ WORDLIST_DIR = os.path.join(BASE_DIR, "wordlists")
 
 def _validate_domain_for_path(domain: str) -> str:
     """Reject anything that isn't a plain path segment before it touches
-    os.path.join — closes the path-traversal gap in SECURITY-REVIEW-
-    2026-08-22.md finding #0/#7 (domain flowing unsanitized into
-    RECON_DIR/FINDINGS_DIR joins)."""
+    os.path.join — closes the path-traversal gap where a domain flows
+    unsanitized into RECON_DIR/FINDINGS_DIR joins."""
     if not domain or "/" in domain or "\\" in domain or ".." in domain:
         raise ValueError(f"invalid domain for path resolution: {domain!r}")
     return domain
@@ -233,14 +231,14 @@ def _findings_slug(domain: str) -> str:
     engine.py / agent.py / telemetry key the run under.
 
     run_secret_hunt / run_param_discovery / run_post_param_discovery (and
-    the other scanner helpers below) used to join the RAW domain into
-    FINDINGS_DIR, so any host:port target (127.0.0.1:3001,
-    api.example.com:8443, ...) split its artifacts across
+    the other scanner helpers below) MUST join the NORMALIZED slug into
+    FINDINGS_DIR, never the raw domain: a host:port target (127.0.0.1:3001,
+    api.example.com:8443, ...) would otherwise split its artifacts across
     findings/127.0.0.1:3001/ AND findings/127.0.0.1_3001/ — downstream
-    validate/report/telemetry, which walk the normalized slug, lost half
-    the outputs. Only the DIRECTORY key normalizes: RHODAWK_TARGET keeps
-    carrying the real host:port so _scope_gate.sh manifest verification
-    still validates the actual host/port (fail-closed behavior unchanged)."""
+    validate/report/telemetry, which walk the normalized slug, would lose
+    half the outputs. Only the DIRECTORY key normalizes: RHODAWK_TARGET
+    keeps carrying the real host:port so _scope_gate.sh manifest
+    verification still validates the actual host/port."""
     domain = _validate_domain_for_path(domain)
     slug = _canon_target_slug(domain)
     if not slug:
@@ -250,9 +248,9 @@ def _findings_slug(domain: str) -> str:
 
 # Characters that have meaning to /bin/sh. A target is a hostname, IP, CIDR,
 # or file path — none of these legitimately contain any of them. Rejecting the
-# set closes the command-injection gap in issue #153: user-controlled targets
-# flow into shell=True recon/scan/cve/zero-day/graphql/lead-board strings, and
-# $(), backticks, ;, |, & etc. were being evaluated by the shell.
+# set closes the command-injection gap: user-controlled targets
+# flow into shell=True recon/scan/cve/zero-day/graphql/lead-board strings,
+# and $(), backticks, ;, |, & etc. would otherwise be evaluated by the shell.
 _TARGET_DENY = frozenset(" \t\r\n$`;|&<>(){}[]!*?~\"'\\")
 
 
@@ -273,9 +271,9 @@ def _validate_target(target: str) -> str:
 
 def _resolve_recon_dir(domain: str) -> str:
     domain = _validate_domain_for_path(domain)
-    # C10: a host:port target keys its own recon dir (127.0.0.1:8082 ->
+    # A host:port target keys its own recon dir (127.0.0.1:8082 ->
     # 127.0.0.1_8082) so two ports on one host never overwrite each other;
-    # portless targets keep today's path (same keying as engine.py's
+    # portless targets keep the bare-host path (same keying as engine.py's
     # recon_dirname and recon_engine.sh).
     try:
         from tools.target_normalize import normalize_target as _norm
@@ -303,11 +301,11 @@ def _activate_recon_session(
     support. Session IDs sort lexicographically by creation time (ISO
     timestamp prefix), so 'latest' is just the last directory name."""
     domain = _validate_domain_for_path(domain)
-    # Fix 3 (v2.3.0): key session dirs under the SAME normalized directory as
+    # key session dirs under the SAME normalized directory as
     # every other artifact (_resolve_recon_dir: 127.0.0.1:18080 →
-    # 127.0.0.1_18080, matching recon_engine.sh and telemetry.py). The raw
-    # host:port path used to fragment `rhodawk status` into three entries
-    # (127.0.0.1 / 127.0.0.1:18080 / 127.0.0.1_18080) for one run and broke
+    # 127.0.0.1_18080, matching recon_engine.sh and telemetry.py) — a raw
+    # host:port path would fragment `rhodawk status` into three entries
+    # (127.0.0.1 / 127.0.0.1:18080 / 127.0.0.1_18080) for one run and break
     # recon_truth.json lookups from the agent.
     sessions_dir = os.path.join(_resolve_recon_dir(domain), "sessions")
 
@@ -361,10 +359,11 @@ def run_cmd(cmd, cwd=None, timeout=600, env=None):
     `command -v` with fully hardcoded arguments; never pass interpolated
     untrusted input as a string.
 
-    `env` defaults to safe_scanner_env() (v2.0.8 audit sweep §3.1: this spawn
-    used to inherit the FULL os.environ — GITHUB_TOKEN, H1_API_TOKEN and any
-    other operator secret reached the wordlist downloader, target_selector,
-    lead_board, the injection-hunt runner and the WAF analyzer). An explicit
+    `env` defaults to safe_scanner_env: a scanner spawn must never inherit
+    the FULL os.environ — GITHUB_TOKEN, H1_API_TOKEN and any other
+    operator secret would otherwise reach the wordlist downloader,
+    target_selector, lead_board, the injection-hunt runner and the WAF
+    analyzer. An explicit
     caller-supplied `env` dict is honored verbatim, matching the existing
     redaction contract (the caller owns full replacement, as in engine.py's
     full_env=True path).
@@ -404,7 +403,7 @@ def _kill_process_group(proc):
     start_new_session=True makes the child a session/group leader, so one
     killpg reaches every grandchild (subfinder's worker pool, httpx, nuclei
     templates...) — a bare proc.kill() leaves those alive, and they keep
-    emitting network traffic long after the timeout (R-19)."""
+    emitting network traffic long after the timeout."""
     if proc is None:
         return
     try:
@@ -491,7 +490,7 @@ def select_targets(top_n=10):
     """Run target selector."""
     log("info", "Running target selector...")
     script = os.path.join(TOOLS_DIR, "target_selector.py")
-    # argv list (R-19): never a shell=True string — even "trusted" pieces
+    # argv list: never a shell=True string — even "trusted" pieces
     # (script path with spaces, count) go through exec argv, not a shell.
     success, output = run_cmd(
         ["python3", script, "--top", str(int(top_n))],
@@ -567,7 +566,7 @@ def run_recon(domain, quick=False, scope_lock=False, max_urls=None):
     child_env["TARGET_TYPE"] = target_type
     if scope_lock:
         child_env["SCOPE_LOCK"] = "1"
-    # D1 (v2.2.1): the agent dispatches run_recon(..., max_urls=N). Forward
+    # The agent dispatches run_recon(..., max_urls=N). Forward
     # the cap through the environment (never argv) so the URL-collection
     # phases can honor it; an invalid value is ignored, never fatal.
     if max_urls is not None:
@@ -674,9 +673,9 @@ def run_swarm(domain, workers=6):
     log("info", f"Swarm: fanning out verifiers for {domain} ({workers} workers)...")
     scope = (_SCOPE_CHECKER.domains if _SCOPE_CHECKER and getattr(_SCOPE_CHECKER, "domains", None)
              else [domain])
-    # argv list (R-19): scope patterns and the domain were interpolated into a
-    # shell=True string — a pattern like 'a";id;"' would have executed. exec
-    # argv cannot break out.
+    # argv list: scope patterns and the domain go through exec argv, never a
+    # shell=True string — a pattern like 'a";id;"' cannot break out of exec
+    # argv.
     cmd = ["python3", script, domain, "--workers", str(int(workers))]
     for d in scope:
         cmd += ["--scope-domain", str(d)]
@@ -833,9 +832,9 @@ def run_graphql_audit(domain):
 def run_vuln_scan(domain, quick=False, full=False):
     """Run vulnerability scanner on recon results.
 
-    v2.3.0: accepts the `full` kwarg the agent's run_vuln_scan schema has
-    always advertised (agent.py dispatch passed `full=` since v2.1 — the
-    mismatch raised `TypeError: unexpected keyword argument 'full'` and made
+    accepts the `full` kwarg the agent's run_vuln_scan schema has
+    always advertised (agent.py dispatch passes `full=` — a missing kwarg
+    would raise `TypeError: unexpected keyword argument 'full'` and make
     the tool undispatchable). `vuln_scanner.sh` natively understands --full."""
     if _scope_blocks_target(domain):
         return False
@@ -878,8 +877,7 @@ def run_vuln_scan(domain, quick=False, full=False):
         return False
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# v2.3.0 (Pillar A): the eleven agent tool wrappers that were ghost schemas.
+# ── Agent tool wrappers — every advertised tool has a real implementation here.
 #
 # Every `run_*` name advertised in agent.py::TOOLS must exist HERE with a real,
 # scope-gated implementation backed by the repo's own scanners. Each wrapper:
@@ -1038,8 +1036,8 @@ def run_param_discovery(domain) -> bool:
     child_env = _scan_env()
     child_env["PARAM_OUT_DIR"] = out_dir
     # Worker-scope seam: list-mode (-l <file>) runs pass NO target argument to
-    # param_discovery.sh, whose scope gate used to fail closed with
-    # `target '<none>'` on every scoped ephemeral-worker sweep. Propagate the
+    # param_discovery.sh, whose scope gate would otherwise fail closed with
+    # `target '<none>'` on scoped ephemeral-worker sweeps. Propagate the
     # normalized run target so the gate resolves the verified manifest.
     child_env.setdefault("RHODAWK_TARGET", domain)
     script = os.path.join(TOOLS_DIR, "param_discovery.sh")
@@ -1550,9 +1548,8 @@ def run_zero_day_fuzzer(domain, deep=False):
     if deep:
         cmd.append("--deep")
 
-    # v2.0.8 audit sweep §3.1: this spawn inherited the FULL os.environ — the
-    # fuzzer subprocess (which resolves RHODAWK_SCOPE_MANIFEST /
-    # RHODAWK_RATE_LIMIT itself) now gets the same redacted child env as every
+    # The fuzzer subprocess (which resolves RHODAWK_SCOPE_MANIFEST /
+    # RHODAWK_RATE_LIMIT itself) gets the same redacted child env as every
     # other scanner spawn; scope wiring survives redaction, vault/platform/
     # LLM/dev secrets do not.
     try:
@@ -1857,7 +1854,7 @@ if __name__ == "__main__":
     main()
 
 
-# ── v2.3.1: single-URL read-only probe (prompt-injection immunity path) ──────
+# ── single-URL read-only probe (prompt-injection immunity path) ──────
 
 def http_probe(url: str, method: str = "GET", max_bytes: int = 4096,
                checker=None, timeout: int = 10) -> dict:
@@ -1915,11 +1912,11 @@ def http_probe(url: str, method: str = "GET", max_bytes: int = 4096,
             return out
 
     # Layer 2 — SSRF blocklist (loopback/RFC1918/link-local/IMDS/metadata).
-    # Live-QA fix (pipeline bug 3): an operator-compiled manifest that
-    # EXPLICITLY authorizes a pure loopback identity (127.0.0.1 / localhost /
-    # ::1, e.g. the '127.0.0.1/32' rule of a local lab program) used to be
-    # contradicted here — the probe returned BLOCKED_HOST before any packet
-    # was sent, so authorized local-lab targets were unprobeable. The scoped
+    # Scoped-loopback seam: an operator-compiled manifest that EXPLICITLY
+    # authorizes a pure loopback identity (127.0.0.1 / localhost /
+    # ::1, e.g. the '127.0.0.1/32' rule of a local lab program) must stay
+    # probeable — a blanket BLOCKED_HOST here would contradict the manifest
+    # before any packet is sent. The scoped
     # seam ONLY lifts the block for pure loopback identities explicitly named
     # by a SHA-256-verified manifest rule (or the RHODAWK_ALLOW_LOOPBACK_
     # TARGETS=1 opt-in); IMDS/metadata hosts and every other private range

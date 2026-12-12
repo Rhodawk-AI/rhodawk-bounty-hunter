@@ -1,6 +1,6 @@
 """Regression checks for the 403/401 bypass probe's confidence model.
 
-PR #40 replaced the earlier token-normalizing body comparison
+replaced the earlier token-normalizing body comparison
 (`_normalize_body` + `[CONFIRMED]/[POSSIBLE]/[INFORMATIONAL]` tiers) with a
 broader WAF-aware verdict pipeline: sample a block baseline, reject responses
 that match a WAF block signature, require the body length to diverge from the

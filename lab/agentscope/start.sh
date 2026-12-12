@@ -67,7 +67,7 @@ while [ $# -gt 0 ]; do
 done
 
 # ── Locate the interpreter ───────────────────────────────────────────────────
-# v2.3.4 QA (Issue 3): the pinned SDK set pulls av==19.0.2 via aiortc, and
+# QA: the pinned SDK set pulls av==19.0.2 via aiortc, and
 # av/aiortc 19.x publishes wheels ONLY for Python >= 3.12 — on 3.11 the SDK
 # install fails with "No matching distribution found for av==19.0.2
 # (Requires-Python >=3.12)". The version gate below refuses older interpreters
@@ -85,8 +85,8 @@ fi
 # reserved for `rhodawk proxy start`, loopback-only bind, 1-65535 range)
 # WITHOUT importing the SDK — so a bad port fails fast (exit 2) on EVERY
 # interpreter (3.11 and 3.12+ alike), before the version gate or any venv/pip
-# work. QA Issue 3 (Python 3.11 verification): the gate used to run first, so
-# `--port 8080` on 3.11 exited 1 with the SDK-floor message instead of the
+# work. The port-probe gate runs BEFORE the version gate so
+# `--port 8080` on 3.11 exits with the reserved-port message instead of the
 # reserved-port message. Skipped for --install-only (no server is started).
 if [ "$INSTALL_ONLY" = 0 ]; then
   "$PY" "$SCRIPT_DIR/serve_lab.py" --print-bind "$@" >/dev/null || exit $?

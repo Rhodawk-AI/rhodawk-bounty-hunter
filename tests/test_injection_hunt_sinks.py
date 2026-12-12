@@ -1,10 +1,10 @@
 """Command-injection regression tests for hunt.py's remaining shell sinks.
 
-run_cve_hunt, run_zero_day_fuzzer, run_vuln_scan and the shared run_cmd all
-used to build shell=True command strings with the target/domain interpolated,
-so a domain like `x$(touch pwned)` executed. Each must now use an argv list
-(shell=False). These tests drive each entry point with a shell-metacharacter
-domain and assert the marker file is never created.
+run_cve_hunt, run_zero_day_fuzzer, run_vuln_scan and the shared run_cmd
+must all build argv lists (shell=False), never shell=True command strings
+with the target/domain interpolated (a domain like `x$(touch pwned)` would
+otherwise execute). These tests drive each entry point with a
+shell-metacharacter domain and assert the marker file is never created.
 """
 
 from __future__ import annotations

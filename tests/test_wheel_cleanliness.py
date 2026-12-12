@@ -1,10 +1,10 @@
 """Release audit R-01 hard gate: built distributions stay free of runtime
 artifacts.
 
-Background: pytest (and hunts launched from a git clone) used to write
-recon/, findings/, hunt-memory/ etc. INTO the source tree, and packaging
-(packages.find on the whole repo + a "**/*" package-data wildcard) shipped
-those artifacts in the wheel and sdist. Output homes are now pinned to
+Background: pytest (and hunts launched from a git clone) must never write
+recon/, findings/, hunt-memory/ etc. INTO the source tree, or packaging
+(packages.find on the whole repo + a "**/*" package-data wildcard) ships
+those artifacts in the wheel and sdist. Output homes are pinned to
 $RHODAWK_HOME / ~/.rhodawk (rtw_adapter, hunt, engine, memory modules), the
 conftest pins them per-test, and MANIFEST.in prunes the runtime directories.
 
@@ -156,7 +156,7 @@ class TestSourceTreeNotPrePolluted:
 
 
 class TestSdistGate:
-    """v2.0.1: the gate covers .tar.gz / .tgz sdists too — the usage line
+    """the gate covers .tar.gz / .tgz sdists too — the usage line
     always advertised <wheel-or-sdist>, but only zipfile was wired, so a
     plain `python3 tests/check_wheel_clean.py dist/*` crashed with
     zipfile.BadZipFile on the sdist."""

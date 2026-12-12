@@ -110,8 +110,8 @@ _RECON_URL_FILES = (
 
 
 def _recon_dir_for(target: str) -> Path:
-    """BUG-008 (v2.3.3 QA): the MCP server used to key recon dirs on the RAW
-    caller-supplied target string, so `127.0.0.1:8080` landed in
+    """Recon dirs MUST key on the SANITIZED target slug, never the RAW
+    caller-supplied target string (otherwise `127.0.0.1:8080` lands in
     ``recon/127.0.0.1:8080`` while the CLI keyed ``recon/127.0.0.1_8080`` —
     the same target, two different artifact trees. Route EVERY derivation
     through the ONE shared canonical slug (tools.target_normalize.target_slug,

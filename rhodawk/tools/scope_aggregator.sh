@@ -48,9 +48,8 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-# B-9: the default cache lives under the RhodawkAI home (~/.rhodawk/cache/scope,
-# movable via RHODAWK_HOME) — the retired pre-2.0 dot-cache location under the
-# old package name is gone. RHODAWK_CACHE_DIR still wins as the explicit override.
+# The default cache lives under the RhodawkAI home (~/.rhodawk/cache/scope,
+# movable via RHODAWK_HOME). RHODAWK_CACHE_DIR wins as the explicit override.
 CACHE_DIR="${RHODAWK_CACHE_DIR:-${RHODAWK_HOME:-$HOME/.rhodawk}/cache/scope}"
 mkdir -p "$CACHE_DIR"
 
