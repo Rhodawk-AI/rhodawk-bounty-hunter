@@ -30,7 +30,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, unquote
 
 # Byte budgets (hard caps — the ephemeral-worker contract).
 SKILL_SLICE_MAX_BYTES = 2048
@@ -54,6 +54,20 @@ _NOISE_LINE_RE = re.compile(
 # dispatch point); the raw corpus stays untouched on disk for jsmax /
 # run_js_analysis mining.
 #
+# Live VPS testing surfaced four MORE universal crawler-noise classes that
+# no framework-name allowlist can cover (any SPA, any host:port):
+#   4. static client-side SCRIPT files of any name (.js/.mjs/.cjs/.ts/.tsx/
+#      .jsx — /Zone.js, /about.component-IIQZi-j4.js, /application/scripts.js)
+#      — mined offline by the JS analyzers, never interactive endpoints,
+#      while .map source maps stay fanned out (source-leak signal);
+#   5. recursive relative-path crawler loops (/.well-known/csaf/3000/
+#      .well-known/csaf/..., /assets/i18n/assets/public/assets/public/...)
+#      from resolving relative <script>/<link> paths against nested routes;
+#   6. minified-JS member-access tokens used as paths (/a.number/t.do);
+#   7. IANA MIME-type strings scraped from JS strings as paths
+#      (/application/vnd.ms-word.do, /text/plain, /multipart/form-data,
+#      /image/png, ...).
+#
 # 1. Template-expression artifacts: encoded/ literal {{ }} braces, encoded
 #    backticks (` %60), encoded backslashes (%5C) and ${...} interpolations.
 _TEMPLATE_EXPR_RE = re.compile(
@@ -72,11 +86,128 @@ _FRAMEWORK_BUNDLE_RE = re.compile(
     r"(?:chunk|main|runtime|polyfills?|vendor|common|styles|bootstrap|lazy)"
     r"(?:[-.~][\w.~-]+)?\.(?:js|mjs)$",
     re.IGNORECASE)
+# 4. Static client-side SCRIPT files of ANY name (universal, not just the
+#    framework-bundle names above): /Zone.js, /about.component-IIqZi-j4.js,
+#    /application/scripts.js, /inline.mjs, /util.cjs, /app.ts(x), /x.jsx.
+#    Client-side JS/TS is already mined offline by secrets_hunter.sh and the
+#    JS analyzers — it is never an interactive HTTP endpoint for a worker to
+#    hunt. Deliberately NOT matching .map: source maps are a source-leak
+#    signal (hunt-source-leak) and stay fanned out. Anchored on the final
+#    extension, so main.js.map survives while bundle.js does not.
+_SCRIPT_EXT_RE = re.compile(r"\.(?:mjs|cjs|tsx|jsx|js|ts)$", re.IGNORECASE)
+
+# 5. Recursive crawler path loops: a headless crawler resolving relative
+#    <script>/<link> paths against NESTED SPA routes emits paths that repeat
+#    a block of segments — /.well-known/csaf/3000/.well-known/csaf/... or
+#    /assets/i18n/assets/public/assets/public/.... Two universal detectors:
+#      (a) any single segment appearing >= 3 times,
+#      (b) any adjacent segment PAIR appearing twice (a repeated contiguous
+#          block of any length always repeats at least one pair).
+# 6. Minified-JS member-access token artifacts: single-letter receiver
+#    dotted tokens scraped out of bundles ("a.number", "t.do") — never a
+#    real route. Segments carrying a real file extension (x.json, robots.txt
+#    style) stay exempt so legit file-ish paths keep working.
+_JS_MEMBER_TOKEN_RE = re.compile(r"^[a-z]\.[a-z]{1,12}$")
+_JS_TOKEN_FILE_EXTS = frozenset({
+    "js", "mjs", "cjs", "ts", "tsx", "jsx", "map", "json", "xml", "txt",
+    "html", "htm", "php", "pdf", "css", "png", "jpg", "jpeg", "svg", "ico",
+    "csv", "md", "yaml", "yml", "env", "conf", "cfg", "ini", "log", "sql",
+    "bak", "zip", "gz", "tar", "wasm", "webmanifest"})
+
+# 7. IANA MIME-type path artifacts scraped out of minified JS strings:
+#    /application/vnd.ms-word.do, /text/plain, /multipart/form-data,
+#    /image/png, ... — a MIME top-level type segment directly followed by a
+#    subtype-ish segment. Strictly PAIR-based (top-level + subtype), so real
+#    routes like /api/image/upload, /application/settings or /rest/text/search
+#    stay huntable while genuine MIME strings never do.
+_MIME_TOP_LEVEL = frozenset({
+    "application", "text", "multipart", "image", "audio", "video", "font",
+    "message", "model", "example"})
+_MIME_VENDOR_PREFIXES = ("vnd.", "prs.", "x-")
+_MIME_KNOWN_SUBTYPES: dict[str, frozenset] = {
+    "application": frozenset({
+        "json", "xml", "pdf", "octet-stream", "xhtml+xml", "atom+xml",
+        "rss+xml", "soap+xml", "zip", "gzip", "x-tar", "x-gzip", "msword",
+        "rtf", "x-www-form-urlencoded", "javascript", "ecmascript",
+        "graphql", "ld+json", "geo+json", "hal+json", "problem+json",
+        "wasm", "x-shockwave-flash", "x-httpd-php", "pkcs7-signature",
+        "pgp-encrypted", "pgp-signature"}),
+    "text": frozenset({
+        "plain", "html", "css", "javascript", "ecmascript", "xml", "csv",
+        "calendar", "markdown", "richtext", "tab-separated-values",
+        "event-stream"}),
+    "multipart": frozenset({
+        "form-data", "byteranges", "mixed", "related", "alternative",
+        "encrypted", "signed"}),
+    "image": frozenset({
+        "png", "jpeg", "jpg", "gif", "bmp", "webp", "tiff", "svg+xml",
+        "avif", "heic", "heif", "apng", "x-icon", "vnd.microsoft.icon",
+        "emf", "wmf"}),
+    "audio": frozenset({
+        "mpeg", "ogg", "wav", "webm", "aac", "flac", "mp4", "x-wav",
+        "vnd.wave"}),
+    "video": frozenset({
+        "mp4", "mpeg", "webm", "ogg", "quicktime", "x-msvideo", "x-flv",
+        "h264"}),
+    "font": frozenset({
+        "woff", "woff2", "ttf", "otf", "sfnt", "collection",
+        "vnd.ms-fontobject"}),
+    "message": frozenset({"rfc822", "http", "global", "news"}),
+    "model": frozenset({"gltf-binary", "obj", "mesh", "step", "stl",
+                        "vnd.collada+xml"}),
+    "example": frozenset({"json", "xml"}),
+}
+
+
+def _path_segments(path: str) -> list[str]:
+    """URL path split into decoded, lowercased non-empty segments."""
+    return [seg for seg in (unquote(str(path or "")).lower().split("/"))
+            if seg]
+
+
+def _is_recursive_path_loop(path: str) -> bool:
+    """True for crawler loop paths: a segment block repeats (see #5 above)."""
+    segs = _path_segments(path)
+    if len(segs) < 2:
+        return False
+    from collections import Counter
+    seg_counts = Counter(segs)
+    if seg_counts.most_common(1)[0][1] >= 3:  # (a) same segment >= 3 times
+        return True
+    pair_counts = Counter(zip(segs, segs[1:]))
+    return pair_counts.most_common(1)[0][1] >= 2  # (b) repeated adjacent pair
+
+
+def _is_mime_type_artifact(path: str) -> bool:
+    """True for IANA MIME-type strings that ended up as URL paths (#7)."""
+    segs = _path_segments(path)
+    for top, sub in zip(segs, segs[1:]):
+        if top not in _MIME_TOP_LEVEL:
+            continue
+        if sub.startswith(_MIME_VENDOR_PREFIXES):
+            return True
+        if sub in _MIME_KNOWN_SUBTYPES.get(top, frozenset()):
+            return True
+    return False
+
+
+def _is_js_member_token_path(path: str) -> bool:
+    """True for minified-JS member-access tokens used as paths (#6):
+    single-letter receiver dotted tokens like a.number / t.do that a scraper
+    lifted out of a bundle — never a real route."""
+    for seg in _path_segments(path):
+        if not _JS_MEMBER_TOKEN_RE.match(seg):
+            continue
+        ext = seg.split(".", 1)[1]
+        if ext not in _JS_TOKEN_FILE_EXTS:
+            return True
+    return False
 
 
 def is_worker_noise_url(url: str) -> bool:
-    """True when a captured URL is template-literal junk or a non-interactive
-    static asset — never dispatched to ephemeral workers.
+    """True when a captured URL is template-literal junk, a non-interactive
+    static asset, a crawler path loop, a MIME-type artifact or a JS-token
+    artifact — never dispatched to ephemeral workers.
 
     Checks run against the PATH component only: a real endpoint such as
     /redirect?to=/x.png (open-redirect candidate) or /search?q={{7*7}}
@@ -97,6 +228,14 @@ def is_worker_noise_url(url: str) -> bool:
     if _TEMPLATE_EXPR_RE.search(path):
         return True
     if _STATIC_ASSET_EXT_RE.search(path):
+        return True
+    if _SCRIPT_EXT_RE.search(path.rstrip("/") or path):
+        return True
+    if _is_recursive_path_loop(path):
+        return True
+    if _is_mime_type_artifact(path):
+        return True
+    if _is_js_member_token_path(path):
         return True
     return bool(_FRAMEWORK_BUNDLE_RE.search(path))
 
@@ -404,8 +543,12 @@ def prioritized_endpoints(truth: dict[str, Any] | None,
     ``limit`` rows.
 
     Worker-sweep URL hygiene: template-expression artifacts (%7B%7B…,
-    %60…, %5C/…), non-interactive static assets (.css/.png/.svg/.woff*/.ico)
-    and framework bundle files (chunk-*.js, main/runtime/vendor bundles) are
+    %60…, %5C/…), non-interactive static assets (.css/.png/.svg/.woff*/.ico),
+    static client-side scripts of ANY name (.js/.mjs/.cjs/.ts/.tsx/.jsx —
+    mined offline instead; .map source maps stay), recursive crawler path
+    loops (/.well-known/csaf/…/.well-known/csaf/…-style repeated segment
+    blocks), minified-JS member-access tokens (/a.number/t.do) and IANA
+    MIME-type path artifacts (/application/vnd.…, /text/plain, …) are
     dropped, and the remaining rows are deduplicated on their normalized
     endpoint path BEFORE fan-out — a katana crawl over an Angular SPA used to
     burn every worker slot on /%7B%7Bhref%7D%7D/socket.io/main.js-style
@@ -476,7 +619,8 @@ def prioritized_endpoints(truth: dict[str, Any] | None,
             s += 5
         if any(k in route for k in ("auth", "login", "jwt", "token", "session")):
             s += 4
-        if any(k in route for k in ("api", "graphql", "gql", "/v1", "/v2", "/v3")):
+        if any(k in route for k in ("api", "graphql", "gql", "/v1", "/v2",
+                                    "/v3", "/rest/")):
             s += 3
         # OpenAPI/Swagger structured rows (feat/openapi-surface-ingestion):
         # mutating operations, {id}-style IDOR candidates and auth / admin /

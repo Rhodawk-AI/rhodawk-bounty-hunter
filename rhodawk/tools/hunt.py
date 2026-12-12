@@ -40,6 +40,10 @@ from tools.auth_session import AuthSession, add_cli_args, session_from_args  # n
 from tools.banner import print_banner  # noqa: E402
 from tools.credentials import safe_scanner_env  # noqa: E402
 from tools.scope_checker import ScopeChecker, ScopeError  # noqa: E402
+try:  # THE canonical target -> artifact-slug mapping (host:port -> host_port)
+    from tools.target_normalize import target_slug as _canon_target_slug
+except ImportError:  # package-qualified (`from rhodawk.tools import hunt`)
+    from rhodawk.tools.target_normalize import target_slug as _canon_target_slug  # noqa: E402
 try:
     from rhodawk._compat import get_env, ensure_home_migrated
 except ImportError:  # flat / script execution — resolve package dir
@@ -223,6 +227,27 @@ def _validate_domain_for_path(domain: str) -> str:
     return domain
 
 
+def _findings_slug(domain: str) -> str:
+    """THE canonical findings-directory slug — tools.target_normalize.
+    target_slug, the same host:port -> host_port mapping recon_engine.sh /
+    engine.py / agent.py / telemetry key the run under.
+
+    run_secret_hunt / run_param_discovery / run_post_param_discovery (and
+    the other scanner helpers below) used to join the RAW domain into
+    FINDINGS_DIR, so any host:port target (127.0.0.1:3001,
+    api.example.com:8443, ...) split its artifacts across
+    findings/127.0.0.1:3001/ AND findings/127.0.0.1_3001/ — downstream
+    validate/report/telemetry, which walk the normalized slug, lost half
+    the outputs. Only the DIRECTORY key normalizes: RHODAWK_TARGET keeps
+    carrying the real host:port so _scope_gate.sh manifest verification
+    still validates the actual host/port (fail-closed behavior unchanged)."""
+    domain = _validate_domain_for_path(domain)
+    slug = _canon_target_slug(domain)
+    if not slug:
+        raise ValueError(f"invalid domain for path resolution: {domain!r}")
+    return slug
+
+
 # Characters that have meaning to /bin/sh. A target is a hostname, IP, CIDR,
 # or file path — none of these legitimately contain any of them. Rejecting the
 # set closes the command-injection gap in issue #153: user-controlled targets
@@ -263,8 +288,8 @@ def _resolve_recon_dir(domain: str) -> str:
 
 
 def _resolve_findings_dir(domain: str, create: bool = False) -> str:
-    domain = _validate_domain_for_path(domain)
-    path = os.path.join(FINDINGS_DIR, domain)
+    slug = _findings_slug(domain)
+    path = os.path.join(FINDINGS_DIR, slug)
     if create:
         os.makedirs(path, exist_ok=True)
     return path
@@ -880,7 +905,14 @@ def _scan_env(extra_headers: str | None = None) -> dict:
 def _write_pointer(findings_dir: str, tool: str, lines: list[str]) -> str:
     """Persist a small human-readable summary file for the agent's
     _summarize_findings() keyword walker; returns the file path."""
-    out_dir = os.path.join(FINDINGS_DIR, findings_dir)
+    try:
+        slug = _findings_slug(findings_dir)
+    except ValueError:
+        # Never crash the hunt on a garbage pointer target — mirror the
+        # telemetry slug fallback (sanitize instead of trust).
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_",
+                      str(findings_dir or "adhoc")).strip("._") or "adhoc"
+    out_dir = os.path.join(FINDINGS_DIR, slug)
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{tool}_summary.txt")
     with open(path, "w", encoding="utf-8") as fh:
@@ -948,7 +980,9 @@ def run_secret_hunt(domain) -> bool:
         return False
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_dir = os.path.join(FINDINGS_DIR, domain, "secrets", ts)
+    # Canonical findings slug (host:port -> host_port) — same directory the
+    # recon dir / agent / telemetry already key this run under.
+    out_dir = os.path.join(_resolve_findings_dir(domain), "secrets", ts)
     child_env = _scan_env()
     child_env["SECRETS_OUT_DIR"] = out_dir
     # Worker-scope seam: secrets_hunter.sh calls the scope gate with an empty
@@ -1000,7 +1034,7 @@ def run_param_discovery(domain) -> bool:
         return False
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_dir = os.path.join(FINDINGS_DIR, domain, "params", ts)
+    out_dir = os.path.join(_resolve_findings_dir(domain), "params", ts)
     child_env = _scan_env()
     child_env["PARAM_OUT_DIR"] = out_dir
     # Worker-scope seam: list-mode (-l <file>) runs pass NO target argument to
@@ -1063,7 +1097,7 @@ def run_post_param_discovery(domain, cookies="") -> bool:
         return False
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_dir = os.path.join(FINDINGS_DIR, domain, "params", f"post_{ts}")
+    out_dir = os.path.join(_resolve_findings_dir(domain), "params", f"post_{ts}")
     child_env = _scan_env(f"Cookie: {cookies}" if cookies else None)
     child_env["PARAM_OUT_DIR"] = out_dir
     # Worker-scope seam (see run_param_discovery): list-mode runs pass no
@@ -1173,7 +1207,7 @@ def run_cors_check(domain, cookies="") -> bool:
     # cors_scanner exits 2 when non-INFO findings exist — that's SUCCESS for
     # a hunting agent (the scan ran and found things), not an error.
     found = bool(output) and ("finding" in output.lower() or ok is False)
-    out_dir = os.path.join(FINDINGS_DIR, domain, "cors")
+    out_dir = os.path.join(_resolve_findings_dir(domain), "cors")
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as fh:
         fh.write(output or "{\"results\": []}")
@@ -1207,7 +1241,7 @@ def run_cms_exploit(domain) -> bool:
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     child_env = _scan_env()
-    child_env["CVE_OUT_DIR"] = os.path.join(FINDINGS_DIR, domain, "cms", ts)
+    child_env["CVE_OUT_DIR"] = os.path.join(_resolve_findings_dir(domain), "cms", ts)
     script = os.path.join(TOOLS_DIR, "cve_scan.sh")
     proc = subprocess.Popen(["bash", script, domain], shell=False, cwd=BASE_DIR,
                             env=child_env, start_new_session=True)
@@ -1263,7 +1297,7 @@ def run_sqlmap_targeted(domain) -> bool:
         targets = [ln.strip() for ln in fh if ln.strip().startswith("http")][:5]
     if not targets:
         return False
-    out_dir = os.path.join(FINDINGS_DIR, domain, "sqlmap")
+    out_dir = os.path.join(_resolve_findings_dir(domain), "sqlmap")
     os.makedirs(out_dir, exist_ok=True)
     any_found = False
     for i, url in enumerate(targets):
@@ -1290,8 +1324,11 @@ def run_sqlmap_request_file(request_file, domain="", level=5, risk=3) -> bool:
     if not sqlmap:
         log("err", "sqlmap is not installed — install_tools.sh or apt install sqlmap.")
         return False
-    slug = domain or "adhoc"
-    out_dir = os.path.join(FINDINGS_DIR, slug, "sqlmap")
+    if domain:
+        findings_root = _resolve_findings_dir(domain)
+    else:
+        findings_root = os.path.join(FINDINGS_DIR, "adhoc")
+    out_dir = os.path.join(findings_root, "sqlmap")
     os.makedirs(out_dir, exist_ok=True)
     cmd = [sqlmap, "-r", request_file, "--batch",
            f"--level={int(level)}", f"--risk={int(risk)}",
@@ -1347,7 +1384,7 @@ def run_jwt_audit(domain) -> bool:
         return False
 
     script = os.path.join(TOOLS_DIR, "jwt_scanner.py")
-    out_dir = os.path.join(FINDINGS_DIR, domain, "jwt")
+    out_dir = os.path.join(_resolve_findings_dir(domain), "jwt")
     os.makedirs(out_dir, exist_ok=True)
     report_lines = [f"JWT audit for {domain}: {len(tokens)} unique token(s)"]
     for i, tok in enumerate(tokens[:10]):

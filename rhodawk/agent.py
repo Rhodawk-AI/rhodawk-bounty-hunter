@@ -2935,6 +2935,109 @@ def _worker_tools() -> list[dict]:
             if t.get("function", {}).get("name") not in WORKER_EXCLUDED_TOOLS]
 
 
+# ── Provider-agnostic 429 cooldown & circuit breaker (universal worker fix) ───
+# Workers iterate endpoints sequentially; on any rate-limited provider the
+# old loop caught the 429, dropped the endpoint and IMMEDIATELY fired the
+# next one — a cascade of 14+ consecutive 429s burned the whole sweep. The
+# knobs below are 100% provider- and target-agnostic:
+#   RHODAWK_WORKER_429_COOLDOWN_S        base cooldown (default 5)
+#   RHODAWK_WORKER_429_COOLDOWN_CAP_S    cooldown ceiling (default 30)
+#   RHODAWK_WORKER_MAX_CONSECUTIVE_429   circuit-breaker threshold (default 3)
+#   RHODAWK_WORKER_PACE_S                inter-endpoint pacing (default 0)
+# Escalation multipliers (1, 3, 6) × the 5 s base = the 5s → 15s → 30s ladder;
+# capped at RHODAWK_WORKER_429_COOLDOWN_CAP_S.
+_WORKER_429_BACKOFF_STEPS = (1, 3, 6)
+
+# Detection is message/attribute based so ANY provider surfaces correctly:
+# HTTP 429 status attributes (requests/urllib3/openai/anthropic SDK shapes),
+# "HTTP 429" in the text, or rate-limit wording ("rate limit", "rate-limited",
+# "too many requests") — whatever a provider's error string happens to be.
+_RATE_LIMIT_MSG_RE = re.compile(
+    r"\b429\b|rate[-_ ]?limit(?:ed|ing)?|too[-_ ]?many[-_ ]?requests",
+    re.IGNORECASE)
+
+# Upper bound for an operator-supplied Retry-After so a hostile/broken
+# provider header cannot stall the sweep forever (mirrors the provider
+# layer's own MAX_RETRY_SLEEP_SECS philosophy).
+_WORKER_429_RETRY_AFTER_CAP_S = 120.0
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return val if val >= 0 else default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(float(raw))
+    except ValueError:
+        return default
+    return val if val >= 1 else default
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    """True when an LLM-call failure is a provider rate limit — provider
+    agnostic: checks duck-typed HTTP-status attributes first (``status`` /
+    ``status_code`` / ``code`` as used across requests/httpx/SDK exception
+    shapes), then the exception text. ``\\b429\\b`` avoids false positives on
+    unrelated numbers containing the digits (HTTP 1429, 4290 ms, ...)."""
+    if exc is None:
+        return False
+    for attr in ("status", "status_code", "code"):
+        val = getattr(exc, attr, None)
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            continue
+        if isinstance(val, int) and int(val) == 429:
+            return True
+        if isinstance(val, str) and val.strip() == "429":
+            return True
+    return bool(_RATE_LIMIT_MSG_RE.search(str(exc)))
+
+
+def _rate_limit_retry_after(exc: BaseException) -> float | None:
+    """Honor ``Retry-After`` when the exception carries one (duck-typed, so
+    it works for any provider that attaches a response/headers object or a
+    ``retry_after`` attribute). Returns seconds clamped to a sane ceiling, or
+    None when absent/unparseable."""
+    val = getattr(exc, "retry_after", None)
+    if val is None:
+        resp = getattr(exc, "response", None)
+        headers = getattr(resp, "headers", None)
+        if headers is not None:
+            try:
+                val = (headers.get("Retry-After") or headers.get("retry-after"))
+            except Exception:  # noqa: BLE001 - header access is best-effort
+                val = None
+    if val is None:
+        return None
+    try:
+        seconds = float(val)
+    except (TypeError, ValueError):
+        return None
+    if seconds < 0:
+        return None
+    return min(seconds, _WORKER_429_RETRY_AFTER_CAP_S)
+
+
+def _worker_429_cooldown(consecutive: int, base: float, cap: float) -> float:
+    """Escalating cooldown for the Nth consecutive 429: base × (1, 3, 6)
+    (5s → 15s → 30s with the defaults), clamped to ``cap``."""
+    step = _WORKER_429_BACKOFF_STEPS[
+        min(max(1, int(consecutive)), len(_WORKER_429_BACKOFF_STEPS)) - 1]
+    return min(max(0.0, base) * step, max(0.0, cap))
+
+
 class EphemeralEndpointWorker:
     """One worker per endpoint — a FRESH message history that never sees
     another endpoint's raw output.
@@ -2955,7 +3058,15 @@ class EphemeralEndpointWorker:
         self.log = agent.memory
 
     def run(self) -> dict:
-        """Iterate prioritized endpoints; return a summary dict."""
+        """Iterate prioritized endpoints; return a summary dict.
+
+        Rate-limit hygiene (universal, provider-agnostic): a 429 from ANY
+        provider cools the sweep down before the next endpoint (escalating
+        backoff, ``Retry-After`` honored when the exception carries one), and
+        a provider that keeps answering 429 trips a circuit breaker that
+        stops the sweep cleanly — ``rate_limited_abort: True`` in the summary
+        so the main ReAct loop regains control instead of 40 endpoints
+        marching into a wall of 429s."""
         if self.endpoint_budget <= 0:
             return {"enabled": False, "reason": "endpoint_budget=0"}
         truth = _load_recon_truth(self.agent.domain)
@@ -2975,8 +3086,14 @@ class EphemeralEndpointWorker:
         visited = 0
         total_turns = 0
         synthesized = []
-        for ep in endpoints:
-            if visited >= self.max_endpoints or self.agent.done:
+        consecutive_429 = 0
+        rate_limited_abort = False
+        cooldown_base = _env_float("RHODAWK_WORKER_429_COOLDOWN_S", 5.0)
+        cooldown_cap = _env_float("RHODAWK_WORKER_429_COOLDOWN_CAP_S", 30.0)
+        max_consecutive_429 = max(1, _env_int("RHODAWK_WORKER_MAX_CONSECUTIVE_429", 3))
+        pace_s = _env_float("RHODAWK_WORKER_PACE_S", 0.0)
+        for ep_idx, ep in enumerate(endpoints):
+            if visited >= self.max_endpoints or self.agent.done or rate_limited_abort:
                 break
             signals = _endpoint_signals(ep) if _SKILLS_OK else str(ep.get("route", ""))
             skill_name, skill_excerpt = ("", "")
@@ -3010,7 +3127,29 @@ class EphemeralEndpointWorker:
                           flush=True)
                     # BUG-007: failed worker turns are recorded at $0.0.
                     self.agent._log_failed_call(str(exc), tier="workhorse")
+                    if _is_rate_limit_error(exc):
+                        # Provider-agnostic 429 handling: cool down before the
+                        # next endpoint, then let the circuit breaker decide
+                        # whether continuing is worth it at all.
+                        consecutive_429 += 1
+                        retry_after = _rate_limit_retry_after(exc)
+                        cooldown = (retry_after if retry_after is not None
+                                    else _worker_429_cooldown(
+                                        consecutive_429, cooldown_base, cooldown_cap))
+                        print(f"{YELLOW}[Workers] rate-limited (429) — cooling down "
+                              f"{cooldown:g}s "
+                              f"(consecutive {consecutive_429}/{max_consecutive_429})"
+                              f"{NC}", flush=True)
+                        if consecutive_429 >= max_consecutive_429:
+                            rate_limited_abort = True
+                        if cooldown > 0:
+                            time.sleep(cooldown)
                     break
+                # A successful turn proves the provider recovered — reset the
+                # consecutive-429 streak (recovery contract). Non-429 errors
+                # leave the streak intact on purpose: a struggling provider
+                # that mixes 429s and 500s is still rate-limited in practice.
+                consecutive_429 = 0
                 self.agent._log_turn_telemetry(resp, tier="workhorse")
                 total_turns += 1
                 if resp.tool_calls:
@@ -3060,12 +3199,27 @@ class EphemeralEndpointWorker:
                             synthesized.append({"endpoint": ep.get("route", ""),
                                                 "hypothesis": synthesis[:400]})
                     break  # no tool call → this endpoint is done
+            # Optional inter-endpoint pacing hook (RHODAWK_WORKER_PACE_S,
+            # default 0 = off): lets operators throttle ANY provider without
+            # touching code. Skipped once the sweep is over or no endpoints
+            # remain.
+            if (pace_s > 0 and ep_idx < len(endpoints) - 1
+                    and not rate_limited_abort and not self.agent.done
+                    and visited < self.max_endpoints):
+                time.sleep(pace_s)
 
+        if rate_limited_abort:
+            print(f"{YELLOW}[Workers] rate-limited sweep aborted after "
+                  f"{consecutive_429} consecutive 429 cooldowns — {visited} "
+                  f"endpoints visited; handing control back to the main loop{NC}",
+                  flush=True)
         print(f"{GREEN}[Workers] Ephemeral per-endpoint sweep: {visited} endpoints, "
-              f"{total_turns} turns, {len(synthesized)} synthesized hypotheses{NC}",
+              f"{total_turns} turns, {len(synthesized)} synthesized hypotheses"
+              f"{' — ABORTED (rate limited)' if rate_limited_abort else ''}{NC}",
               flush=True)
         return {"enabled": True, "endpoints_visited": visited, "turns": total_turns,
-                "synthesized": synthesized}
+                "synthesized": synthesized,
+                "rate_limited_abort": rate_limited_abort}
 
 
 # ──────────────────────────────────────────────────────────────────────────────
