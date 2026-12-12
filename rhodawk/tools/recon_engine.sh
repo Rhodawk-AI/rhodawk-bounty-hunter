@@ -1663,30 +1663,57 @@ echo ""
 log_info "Phase 5: JavaScript Analysis"
 
 if [ -s "$RECON_DIR/urls/js_files.txt" ]; then
-    log_step "Extracting endpoints from JS files (top 50)..."
+    # Universal JS endpoint extractor (tools/js_extract.py). The legacy
+    # line-oriented `sed` over `curl -s` output broke on modern minified SPA
+    # bundles (any framework, any host:port): a greedy .* keeps at most ONE
+    # match per line (minified bundles are one line), curl sent no
+    # Accept-Encoding and never checked Content-Type/body (SPA catch-all
+    # index.html polluted parsing), each file was downloaded TWICE, and the
+    # old regex demanded 2+ slashes (missing /graphql, template literals,
+    # ${...} routes) while feeding unfiltered junk into js/endpoints.txt.
+    # The helper fetches every unique bundle EXACTLY ONCE (--compressed,
+    # 5 MB cap, 10 s timeout, RHODAWK_AUTH_ARGS honored via a NUL-separated
+    # handoff — a bash array cannot cross into argv as one string), skips
+    # HTML fallback pages, scans the FULL text with re.findall (identical on
+    # minified and formatted bundles), normalizes ${...} interpolations to
+    # {param}, filters every candidate through the universal
+    # skills_loader.is_worker_noise_url() rules, and runs the same
+    # potential-secrets regex over the already-downloaded body.
+    log_step "Extracting endpoints from JS files (top 50, universal extractor)..."
     mkdir -p "$RECON_DIR/js"
 
-    head -50 "$RECON_DIR/urls/js_files.txt" | while IFS= read -r js_url; do
-        curl -s --max-time 10 ${RHODAWK_AUTH_ARGS[@]+"${RHODAWK_AUTH_ARGS[@]}"} "$js_url" 2>/dev/null | \
-            sed -nE 's/.*["'"'"']([a-zA-Z0-9_/.-]*(\/[a-zA-Z0-9_/.-]+)+)["'"'"'].*/\1/p' \
-            >> "$RECON_DIR/js/endpoints_raw.txt" 2>/dev/null || true
-    done
+    _JS_AUTH_FILE="$RECON_DIR/js/.auth_args.bin"
+    : > "$_JS_AUTH_FILE"
+    if [ "${#RHODAWK_AUTH_ARGS[@]}" -gt 0 ]; then
+        printf '%s\0' "${RHODAWK_AUTH_ARGS[@]}" > "$_JS_AUTH_FILE"
+    fi
+    head -50 "$RECON_DIR/urls/js_files.txt" > "$RECON_DIR/js/.js_urls.txt"
 
-    if [ -f "$RECON_DIR/js/endpoints_raw.txt" ]; then
-        sort -u "$RECON_DIR/js/endpoints_raw.txt" > "$RECON_DIR/js/endpoints.txt"
+    if "$RHODAWK_PY" "$BASE_DIR/tools/js_extract.py" \
+            --list "$RECON_DIR/js/.js_urls.txt" \
+            --endpoints-out "$RECON_DIR/js/endpoints.txt" \
+            --secrets-out "$RECON_DIR/js/potential_secrets.txt" \
+            --auth-file "$_JS_AUTH_FILE" \
+            --timeout 10 --max-bytes 5242880 --limit 50; then
         log_done "JS endpoints: $(wc -l < "$RECON_DIR/js/endpoints.txt" 2>/dev/null || echo 0)"
-
-        # Extract potential secrets from JS
-        head -50 "$RECON_DIR/urls/js_files.txt" | while IFS= read -r js_url; do
-            curl -s --max-time 10 ${RHODAWK_AUTH_ARGS[@]+"${RHODAWK_AUTH_ARGS[@]}"} "$js_url" 2>/dev/null | \
-                grep -oiE '(api[_-]?key|api[_-]?secret|access[_-]?token|auth[_-]?token|client[_-]?secret|password|secret[_-]?key)["\s]*[:=]["\s]*[a-zA-Z0-9_\-]{8,}' \
-                >> "$RECON_DIR/js/potential_secrets.txt" 2>/dev/null || true
-        done
         if [ -s "$RECON_DIR/js/potential_secrets.txt" ]; then
-            sort -u "$RECON_DIR/js/potential_secrets.txt" -o "$RECON_DIR/js/potential_secrets.txt"
             log_warn "Potential secrets found in JS: $(wc -l < "$RECON_DIR/js/potential_secrets.txt")"
         fi
+    else
+        # Legacy best-effort fallback: a broken helper (missing interpreter,
+        # unwritable disk) must not silently empty the JS surface. Same
+        # outputs, old known-weak extraction.
+        log_warn "js_extract.py failed — falling back to legacy sed extraction"
+        head -50 "$RECON_DIR/urls/js_files.txt" | while IFS= read -r js_url; do
+            curl -s --max-time 10 ${RHODAWK_AUTH_ARGS[@]+"${RHODAWK_AUTH_ARGS[@]}"} "$js_url" 2>/dev/null | \
+                sed -nE 's/.*["'"'"']([a-zA-Z0-9_/.-]*(\/[a-zA-Z0-9_/.-]+)+)["'"'"'].*/\1/p' \
+                >> "$RECON_DIR/js/endpoints_raw.txt" 2>/dev/null || true
+        done
+        sort -u "$RECON_DIR/js/endpoints_raw.txt" \
+            > "$RECON_DIR/js/endpoints.txt" 2>/dev/null || true
+        log_done "JS endpoints (legacy): $(wc -l < "$RECON_DIR/js/endpoints.txt" 2>/dev/null || echo 0)"
     fi
+    rm -f "$_JS_AUTH_FILE"
 else
     log_warn "No JS files found — skipping JS analysis"
 fi

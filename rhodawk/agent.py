@@ -2158,9 +2158,20 @@ class ReActAgent:
     # is no interactive approval handler in the dispatch path — the message
     # always ends in "Not executed."), and turns that fail to advance the
     # step counter (approval/scope/time-budget blocks, loop must-break,
-    # provider errors) are capped so one stuck step can never burn the run.
+    # non-rate-limit provider errors) are capped so one stuck step can
+    # never burn the run. Rate-limit turns are NOT counted here: they cool
+    # down and carry their own circuit breaker (_handle_rate_limit_error).
     APPROVAL_BLOCK_TAG = "REQUIRES APPROVAL"
     MAX_BLOCKED_RETRIES_PER_STEP = 2   # tolerated retries before the counter advances
+    # Live-VPS fix (universal 429 bug): the MAIN ReAct loop used to hit a
+    # rate-limited provider with ZERO sleep ("LLM error ... HTTP 429" x14,
+    # whole step budget burned in ~2 minutes). Same provider-agnostic
+    # contract as the ephemeral-worker fix, with agent-level knobs:
+    #   RHODAWK_AGENT_429_COOLDOWN_S          base cooldown (default 5)
+    #   RHODAWK_AGENT_429_COOLDOWN_CAP_S      cooldown ceiling (default 30)
+    #   RHODAWK_AGENT_MAX_CONSECUTIVE_429     circuit-breaker threshold (default 5)
+    # The 5s -> 15s -> 30s escalation reuses the PR #62 helper ladder.
+    AGENT_RATE_LIMITED_STATUS = "rate_limited"
 
     def __init__(self, domain: str, memory: HuntMemory,
                  dispatcher: ToolDispatcher,
@@ -2184,7 +2195,8 @@ class ReActAgent:
         self.done       = False
         self.verdict    = ""
         # "running" | "budget_halted" | "early_exit_loop" |
-        # "early_exit_no_actionable_targets" — surfaced in the hunt result
+        # "early_exit_no_actionable_targets" | "rate_limited" (universal 429
+        # circuit breaker) — surfaced in the hunt result
         self.status     = "running"
         # Live-QA fix (pipeline bug 4): blocked-finish bookkeeping for the
         # graceful early-termination paths.
@@ -2202,6 +2214,18 @@ class ReActAgent:
         # After MAX_BLOCKED_RETRIES_PER_STEP the counter is force-advanced
         # so the run always converges within max_steps.
         self._blocked_turn_streak = 0
+        # Live-VPS fix (universal 429 bug): consecutive rate-limited LLM
+        # calls in the MAIN loop (reset to 0 on any successful response —
+        # the recovery contract mirrors the ephemeral workers). When the
+        # provider stays completely unavailable, the dedicated circuit
+        # breaker exits the loop cleanly instead of letting the zero-sleep
+        # cascade burn the remaining steps.
+        self._consecutive_429 = 0
+        # True only when the turn JUST RETURNED was a cooled-down 429 turn;
+        # run() consults it so rate-limit retries never consume the per-step
+        # blocked-retry cap above (two independent breakers, one failure
+        # mode each).
+        self._last_turn_rate_limited = False
         # Pre-filter approval-gated tools: the dispatch path has no
         # interactive approval handler, so tools whose STATIC method the
         # policy refuses are dead weight from turn 0 (see
@@ -2475,10 +2499,62 @@ class ReActAgent:
             pass
         return None
 
+    def _handle_rate_limit_error(self, exc: BaseException) -> str:
+        """Provider-agnostic 429 handling for the MAIN loop — mirrors the
+        ephemeral-worker fix exactly (same helpers, same ladder semantics):
+
+        * escalating cooldown (RHODAWK_AGENT_429_COOLDOWN_S 5 -> 15 -> 30,
+          capped at RHODAWK_AGENT_429_COOLDOWN_CAP_S=30) with Retry-After
+          honored (clamped to 120 s) whenever the exception carries one;
+        * the observation the loop already tolerates, so the NEXT turn is a
+          genuine retry rather than a zero-sleep cascade;
+        * a dedicated circuit breaker (RHODAWK_AGENT_MAX_CONSECUTIVE_429,
+          default 5) that ends the run cleanly with a clear rate-limit
+          status when the provider remains completely unavailable — the
+          blocked-retry cap below must never be the thing that burns the
+          step budget on a rate-limited provider.
+
+        ``BudgetExceededError`` never reaches this path (it propagates from
+        the caller untouched) and failed calls are logged at $0.00 before
+        it is invoked."""
+        self._consecutive_429 += 1
+        max_consecutive = _env_int("RHODAWK_AGENT_MAX_CONSECUTIVE_429", 5)
+        cooldown = _rate_limit_retry_after(exc)
+        if cooldown is None:
+            cooldown = _worker_429_cooldown(
+                self._consecutive_429,
+                _env_float("RHODAWK_AGENT_429_COOLDOWN_S", 5.0),
+                _env_float("RHODAWK_AGENT_429_COOLDOWN_CAP_S", 30.0))
+        print(f"{YELLOW}[Agent] rate-limited (429) — cooling down {cooldown:g}s "
+              f"(consecutive {self._consecutive_429}/{max_consecutive}){NC}",
+              flush=True)
+        if cooldown > 0:
+            time.sleep(cooldown)
+        if self._consecutive_429 >= max_consecutive:
+            self.done = True
+            self.status = self.AGENT_RATE_LIMITED_STATUS
+            self.verdict = (
+                f"Provider rate limit persisted across {self._consecutive_429} "
+                "consecutive LLM calls — circuit breaker halted the run "
+                "cleanly instead of burning the remaining steps.")
+            print(f"{RED}[Agent] Rate-limit circuit breaker tripped after "
+                  f"{self._consecutive_429} consecutive 429s — stopping "
+                  f"cleanly.{NC}", flush=True)
+            if self.tracer:
+                self.tracer.bump("rate_limited_circuit_breaker",
+                                 self.memory.step_count)
+            return ("[SYSTEM] Rate-limit circuit breaker tripped: the provider "
+                    f"returned 429 for {self._consecutive_429} consecutive "
+                    "calls. The hunt ends here cleanly.")
+        return f"LLM error: {exc}"
+
     def step(self) -> str | None:
         """Execute one ReAct step. Returns observation string or None if finished."""
         if self.done:
             return None
+        # Every turn starts as a non-rate-limit turn; only the 429 recovery
+        # path below flips this before returning.
+        self._last_turn_rate_limited = False
 
         time_left = self.time_budget_secs - (time.time() - self.time_start)
         if time_left < 60:
@@ -2528,6 +2604,16 @@ class ReActAgent:
             # BUG-007: the failed call lands in the ledger at $0.0 (visible,
             # never billable) before any recovery path runs.
             self._log_failed_call(str(e), tier="workhorse")
+            # Universal 429 fix: a rate-limited provider is cooled down with
+            # the SAME provider-agnostic helpers the ephemeral workers use —
+            # escalating ladder / Retry-After, dedicated circuit breaker —
+            # before the loop's next turn. Checked BEFORE the first-turn
+            # fatal guard: a 429 is a transient capacity signal, not the
+            # unresolved-model/rejected-request shape that guard exists for,
+            # and the dedicated breaker bounds exactly how long we wait.
+            if _is_rate_limit_error(e):
+                self._last_turn_rate_limited = True
+                return self._handle_rate_limit_error(e)
             # Fix 2 (v2.3.0): a provider failure on the FIRST turn (zero
             # completed tools, zero telemetry turns) is FATAL. Swallowing it
             # as an observation used to burn the remaining steps, print
@@ -2539,6 +2625,11 @@ class ReActAgent:
                 ) from e
             return f"LLM error: {e}"
 
+        # A successful turn proves the provider recovered — reset the
+        # consecutive-429 streak (recovery contract, mirrors the workers;
+        # non-429 errors keep the streak on purpose: a struggling provider
+        # mixing 429s and 500s is still rate-limited in practice).
+        self._consecutive_429 = 0
         self._log_turn_telemetry(response, tier="workhorse")
 
         # ── Native tool calling path (normalized across providers) ───────
@@ -2819,26 +2910,34 @@ class ReActAgent:
 
             # ── Bug 4: strict per-step retry cap ────────────────────────────
             # A turn that neither executed a tool nor finished cleanly
-            # (approval/scope/time-budget blocks, loop must-break, provider
-            # errors) leaves the step counter untouched. Cap the streak:
-            # after MAX_BLOCKED_RETRIES_PER_STEP consecutive non-advancing
-            # turns the counter is force-advanced so one stuck step can
-            # never burn the whole run (live defect: run_api_fuzz was
-            # refused 8 consecutive turns at Step 38 while the counter
+            # (approval/scope/time-budget blocks, loop must-break, non-
+            # rate-limit provider errors) leaves the step counter untouched.
+            # Cap the streak: after MAX_BLOCKED_RETRIES_PER_STEP consecutive
+            # non-advancing turns the counter is force-advanced so one stuck
+            # step can never burn the whole run (live defect: run_api_fuzz
+            # was refused 8 consecutive turns at Step 38 while the counter
             # never moved — every one of those LLM calls was pure waste).
+            # RATE-LIMIT turns are excluded: they already paid an escalating
+            # cooldown and are counted by the dedicated 429 circuit breaker
+            # (RHODAWK_AGENT_MAX_CONSECUTIVE_429) — letting them ALSO feed
+            # this cap would force-advance the step counter with zero
+            # progress and burn the run before the real breaker trips.
             if not self.done and self.memory.step_count == steps_before:
-                self._blocked_turn_streak += 1
-                if self._blocked_turn_streak > self.MAX_BLOCKED_RETRIES_PER_STEP:
-                    self._blocked_turn_streak = 0
-                    self.memory.step_count += 1
-                    print(f"{YELLOW}[Agent] {self.MAX_BLOCKED_RETRIES_PER_STEP + 1} "
-                          f"consecutive blocked/rejected turns — step counter "
-                          f"force-advanced to keep the run converging.{NC}",
-                          flush=True)
-                    try:
-                        self.memory.save()
-                    except Exception:  # noqa: BLE001 - progress note is best-effort
-                        pass
+                if self._last_turn_rate_limited:
+                    pass  # cooled-down 429 turn — owned by the 429 breaker
+                else:
+                    self._blocked_turn_streak += 1
+                    if self._blocked_turn_streak > self.MAX_BLOCKED_RETRIES_PER_STEP:
+                        self._blocked_turn_streak = 0
+                        self.memory.step_count += 1
+                        print(f"{YELLOW}[Agent] {self.MAX_BLOCKED_RETRIES_PER_STEP + 1} "
+                              f"consecutive blocked/rejected turns — step counter "
+                              f"force-advanced to keep the run converging.{NC}",
+                              flush=True)
+                        try:
+                            self.memory.save()
+                        except Exception:  # noqa: BLE001 - progress note is best-effort
+                            pass
             else:
                 self._blocked_turn_streak = 0
 
