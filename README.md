@@ -215,7 +215,7 @@ pipx install --force 'rhodawk-bounty-hunter[mcp,proxy]'
 # h11>=0.16, so pipx fails with "resolution-too-deep" and uv SILENTLY
 # downgrades the package to 2.0.8 (both extras missing). On 3.11 either point
 # the install at a 3.12+ interpreter or keep [mcp] and [proxy] in separate venvs:
-pipx install --force --python python3.12 'rhodawk-bounty-hunter[mcp,proxy]'
+pipx reinstall 'rhodawk-bounty-hunter[mcp,proxy]' --python python3.12
 
 # npm — a thin wrapper that chains to the pipx/pip-installed `rhodawk`
 # binary (or falls back to `pipx run`); it does NOT bundle the tool itself.
@@ -430,6 +430,17 @@ rhodawk --provider nvidia --model "nvidia/nemotron-3-ultra-550b-a55b" hunt targe
 ```bash
 export CHAOS_API_KEY="..."   # ProjectDiscovery Chaos subdomain dataset
 export PDCP_API_KEY="..."    # ProjectDiscovery Cloud (subfinder/httpx sources)
+```
+
+🌍 **Provider & brain environment variables** (all optional; `config.json` keys
+of the same name work too):
+```bash
+export BRAIN_PROVIDER="nvidia"            # force one provider; auto-detect is the default
+export BRAIN_MODEL="qwen2.5:14b"          # one-off model override (per-provider saved choice: rhodawk setup)
+export RHODAWK_BRAIN_TIMEOUT="300"        # chat read timeout in seconds (config.json: "brain_timeout";
+                                          #   reasoning models always get a >=300s floor when unset)
+export RHODAWK_ALLOW_UNVALIDATED_REPORT=1 # generate a report even with zero passed gate validations
+                                          #   (legacy manual-review flows; findings stay marked unverified)
 ```
 
 ---

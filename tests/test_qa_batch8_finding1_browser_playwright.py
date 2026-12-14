@@ -232,9 +232,11 @@ class TestPhase575Wiring:
         assert '_js_py="$(_select_js_crawl_python' in src, \
             "Phase 5.75 must select the interpreter via _select_js_crawl_python"
         crawl_call = re.search(
-            r'elif "\$_js_py" "\$BASE_DIR/tools/js_crawl\.py"', src)
+            r'elif timeout "\$\(\(JS_CRAWL_STAGE_TIMEOUT \+ 30\)\)" '
+            r'"\$_js_py" "\$BASE_DIR/tools/js_crawl\.py"', src)
         assert crawl_call, \
-            "js_crawl.py must run under the probed interpreter ($_js_py)"
+            "js_crawl.py must run under the probed interpreter ($_js_py), " \
+            "inside the stage timeout wrapper"
 
     def test_no_playwright_candidate_warns_with_fix_hint(self):
         src = ENGINE.read_text(encoding="utf-8")

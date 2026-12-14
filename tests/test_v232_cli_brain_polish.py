@@ -112,8 +112,9 @@ def test_triage_finding_retries_truncated_reasoning(capsys):
     verdict, explanation = b.triage_finding("IDOR on /api/users/2")
     assert verdict == "SUBMIT"
     assert len(b._llm.calls) == 2
-    # reasoning floor applies to BOTH calls (nemotron ≥4096)
-    assert all(c["max_tokens"] == 4096 for c in b._llm.calls)
+    # The retry must double the effective (floored) first budget.
+    assert b._llm.calls[0]["max_tokens"] == 4096
+    assert b._llm.calls[1]["max_tokens"] == 8192
     assert "VERDICT" in explanation
     brain_mod._BRAIN_TELEMETRY["ledger"] = None
 

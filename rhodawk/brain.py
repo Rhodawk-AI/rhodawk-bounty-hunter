@@ -1675,10 +1675,11 @@ Keep it under 80 words total."""
         triage model for the rest of the Brain instance's life — and
         reasoning-capable triage models get a ≥4096 completion budget."""
         orig = self.model
-        self.model = self.triage_model
+        # A missing triage model must make the swap a no-op.
+        self.model = self.triage_model or orig
         try:
             return self._stream(user_prompt, label, _reasoning_token_budget(
-                max_tokens, self.triage_model or self.model))
+                max_tokens, self.triage_model or orig))
         finally:
             self.model = orig
 
@@ -2742,14 +2743,9 @@ VERDICT REASONING: Why this verdict in 2-3 sentences
 IF CHAIN: What other finding would elevate this to SUBMIT?
 IF DROP: What would need to change for this to become viable?"""
 
-        # v2.3.2 (fix 14): reasoning-capable models get a ≥4096 budget via
-        # _stream_fast; a run still truncated mid-reasoning (finish_reason
-        # "length", or a reasoning-only response with an empty answer
-        # channel) retries ONCE with a doubled budget before the gate
-        # degrades to UNKNOWN — the live NVIDIA NIM run burned all 1,000
-        # tokens inside reasoning_content and every verdict came back
-        # UNKNOWN.
-        result = self._stream_fast(prompt, "Finding Triage", 1000)
+        # Retry once with double the EFFECTIVE first budget on truncation.
+        gate_budget = _reasoning_token_budget(1000, self.triage_model or self.model)
+        result = self._stream_fast(prompt, "Finding Triage", gate_budget)
         verdict, _matched = _parse_gate_verdict(result)
         if verdict is None and (
                 getattr(self._llm, "_last_finish_reason", "") == "length"
@@ -2761,7 +2757,7 @@ IF DROP: What would need to change for this to become viable?"""
                 or _has_unclosed_think(result)):
             result = self._stream_fast(prompt, "Finding Triage (retry — "
                                        "completion truncated, 2× budget)",
-                                       2000)
+                                       gate_budget * 2)
             verdict, _matched = _parse_gate_verdict(result)
         verdict = verdict or "UNKNOWN"
 

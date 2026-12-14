@@ -764,8 +764,17 @@ class HuntMemory:
     All layers are persisted to a JSON session file.
     """
 
-    def __init__(self, session_file: str):
+    def __init__(self, session_file: str, *,
+                 target: str | None = None,
+                 scope_manifest: str | None = None,
+                 domain_patterns: list[str] | None = None,
+                 exclude_patterns: list[str] | None = None):
         self.session_file    = session_file
+        # Run identity, persisted for --resume.
+        self.target          = target or ""
+        self.scope_manifest  = scope_manifest or ""
+        self.domain_patterns = list(domain_patterns or [])
+        self.exclude_patterns = list(exclude_patterns or [])
         self.working_memory  = ""
         self.findings_log:   list[dict] = []
         # candidate_leads = unverified scanner hits. They are NOT findings until
@@ -787,12 +796,20 @@ class HuntMemory:
                 self.observation_buf  = data.get("observation_buf", [])[-10:]
                 self.completed_steps  = data.get("completed_steps", [])
                 self.step_count       = data.get("step_count", 0)
+                self.target           = data.get("target") or self.target
+                self.scope_manifest   = data.get("scope_manifest") or self.scope_manifest
+                self.domain_patterns  = data.get("domain_patterns") or self.domain_patterns
+                self.exclude_patterns = data.get("exclude_patterns") or self.exclude_patterns
             except Exception:
                 pass
 
     def save(self) -> None:
         Path(self.session_file).parent.mkdir(parents=True, exist_ok=True)
         data = {
+            "target":          self.target,
+            "scope_manifest":  self.scope_manifest,
+            "domain_patterns": self.domain_patterns,
+            "exclude_patterns": self.exclude_patterns,
             "working_memory":  self.working_memory,
             "findings_log":    self.findings_log[-MAX_FINDINGS_LOG:],
             "candidate_leads": self.candidate_leads[-MAX_FINDINGS_LOG:],
@@ -2552,6 +2569,13 @@ class ReActAgent:
         """Execute one ReAct step. Returns observation string or None if finished."""
         if self.done:
             return None
+        # Budget is total across the session: stop before any LLM call.
+        if self.memory.step_count >= self.max_steps:
+            print(f"{YELLOW}[Agent] Step budget exhausted "
+                  f"({self.memory.step_count}/{self.max_steps}) — stopping.{NC}",
+                  flush=True)
+            self.done = True
+            return None
         # Every turn starts as a non-rate-limit turn; only the 429 recovery
         # path below flips this before returning.
         self._last_turn_rate_limited = False
@@ -2879,7 +2903,8 @@ class ReActAgent:
         )
 
         for i in range(self.max_steps):
-            if self.done:
+            if self.done or self.memory.step_count >= self.max_steps:
+                # The step budget is TOTAL across a resumed session.
                 break
 
             steps_before = self.memory.step_count
@@ -3015,6 +3040,35 @@ def _target_fs_slug(target: str) -> str:
     except Exception:  # noqa: BLE001 - fall through to the ledger normalizer
         pass
     return _ledger_target_slug(target)
+
+
+def _session_meta_path(target: str | None, session_id: str) -> Path | None:
+    """Locate agent_session.json for a resumed session (by slug, or by scan)."""
+    _home = Path(os.environ.get("RHODAWK_HOME", "").strip()
+                 or (Path.home() / ".rhodawk")).expanduser()
+    _recon_root = _home / "recon"
+    if target:
+        _cand = _recon_root / _target_fs_slug(target) / "sessions" / session_id \
+            / "agent_session.json"
+        return _cand if _cand.is_file() else None
+    if _recon_root.is_dir():
+        for _tdir in sorted(_recon_root.iterdir()):
+            _cand = _tdir / "sessions" / session_id / "agent_session.json"
+            if _cand.is_file():
+                return _cand
+    return None
+
+
+def _load_resume_metadata(target: str | None, session_id: str) -> dict:
+    """Load the persisted run identity (original target + scope authority)."""
+    path = _session_meta_path(target, session_id)
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 # QA batch 8 (Finding 3): a finished recon sweep stays trustworthy for this
@@ -3657,6 +3711,9 @@ def run_agent_hunt(
     sandbox_runner=None,
     provider_client=None,
     operator_bump: str = "",
+    scope_manifest: str | None = None,
+    domain_patterns: list[str] | None = None,
+    exclude_patterns: list[str] | None = None,
 ) -> dict:
     """
     Main entry point for agent-driven autonomous hunting.
@@ -3685,6 +3742,17 @@ def run_agent_hunt(
     session_dir  = recon_dir
     session_file = os.path.join(session_dir, "agent_session.json")
 
+    # Restore the persisted run identity before any tool runs.
+    memory = HuntMemory(
+        session_file,
+        target=domain,
+        scope_manifest=scope_manifest,
+        domain_patterns=domain_patterns,
+        exclude_patterns=exclude_patterns,
+    )
+    if memory.target and memory.target != domain:
+        domain = memory.target
+
     print(f"{GREEN}[Agent] Session: {session_id} → {recon_dir}{NC}", flush=True)
 
     # ── Init memory + dispatcher ──────────────────────────────────────────
@@ -3693,7 +3761,6 @@ def run_agent_hunt(
     # the same clock ReActAgent.time_start is about to be set to just below
     # — both mark "now" at hunt start, a few instructions apart.
     hunt_start_time = time.time()
-    memory     = HuntMemory(session_file)
     evidence   = EvidenceStore(session_dir)
     dispatcher = ToolDispatcher(
         domain, memory,
@@ -3722,7 +3789,7 @@ def run_agent_hunt(
         # ── Run ─────────────────────────────────────────────────────────────
         if use_langgraph and _LANGGRAPH_OK:
             print(f"{GREEN}[Agent] Using real LangGraph backend.{NC}", flush=True)
-            picked_model = model or (_pick_model() if _BRAIN_OK else None) or "qwen2.5:32b"
+            picked_model = model or (_pick_model() if _BRAIN_OK else None) or "qwen2.5:14b"
             try:
                 graph   = build_langgraph_agent(domain, dispatcher, memory, picked_model, max_steps)
                 initial = {"messages": [HumanMessage(content=f"Hunt {domain}. Begin.")]}
@@ -3858,7 +3925,7 @@ def _probe_ollama_server() -> None:
         print(f"{RED}[Agent] Cannot reach the Ollama server at {host}: "
               f"{exc}{NC}")
         print(f"{YELLOW}[Agent] Fix: start it with `ollama serve`, pull a "
-              f"model (`ollama pull qwen2.5:32b`), or check OLLAMA_HOST.{NC}")
+              f"model (`ollama pull qwen2.5:14b`), or check OLLAMA_HOST.{NC}")
         sys.exit(1)
 
 
@@ -3887,7 +3954,7 @@ def _resolve_ollama_model_or_fail(provider_cfg: dict) -> str:
         print(f"{RED}[Agent] Cannot resolve an Ollama model: listing models "
               f"at {host}/api/tags failed: {exc}{NC}")
         print(f"{YELLOW}[Agent] Fix: pass -m/--model explicitly, or pull a "
-              f"model (`ollama pull qwen2.5:32b`) and run `rhodawk setup`.{NC}")
+              f"model (`ollama pull qwen2.5:14b`) and run `rhodawk setup`.{NC}")
         sys.exit(1)
     if not models:
         print(f"{RED}[Agent] Ollama is reachable at {host} but has NO pulled "
@@ -3895,7 +3962,7 @@ def _resolve_ollama_model_or_fail(provider_cfg: dict) -> str:
               f"(Ollama would reject every request with HTTP 400 "
               f"'model is required').{NC}")
         print(f"{YELLOW}[Agent] Fix: `ollama pull <model>` (e.g. a "
-              f"tool-calling model like qwen2.5:32b) or run `rhodawk setup`, "
+              f"tool-calling model like qwen2.5:14b) or run `rhodawk setup`, "
               f"or pass -m/--model explicitly.{NC}")
         sys.exit(1)
     picked = models[0]
@@ -4098,7 +4165,8 @@ def _start_sandbox_enclave(scope_value: str, target: str):
     manifest_arg = scope_value or target
     orch = EnclaveOrchestrator()
     try:
-        session = orch.up(manifest_arg)
+        # The agent's only scope flag is --scope.
+        session = orch.up(manifest_arg, flag_hint="--scope")
         return orch, session
     except Exception as exc:  # noqa: BLE001 - includes EnclaveError
         raise _ScopeRefusal(f"could not boot the 3-plane enclave: {exc}") from exc
@@ -4443,6 +4511,28 @@ Token budget:
                   f"with --resume.{NC}")
             sys.exit(2)
 
+    if args.resume:
+        # Restore the persisted run identity; CLI-passed scope wins.
+        _meta = _load_resume_metadata(args.target, args.resume)
+        _orig_target = _meta.get("target")
+        if _orig_target:
+            if not args.target or _target_fs_slug(_orig_target) == _target_fs_slug(args.target):
+                args.target = _orig_target
+            print(f"{DIM}[Agent] Resumed session {args.resume} — original "
+                  f"target: {args.target}{NC}", flush=True)
+        if not args.scope and _meta.get("scope_manifest"):
+            args.scope = str(_meta["scope_manifest"])
+            print(f"{DIM}[Agent] Restored scope authority: --scope {args.scope}{NC}",
+                  flush=True)
+        if not args.domain and _meta.get("domain_patterns"):
+            args.domain = [str(p) for p in _meta["domain_patterns"]]
+            print(f"{DIM}[Agent] Restored scope authority: "
+                  f"-d {' '.join(args.domain)}{NC}", flush=True)
+        if not args.exclude_domain and _meta.get("exclude_patterns"):
+            args.exclude_domain = [str(p) for p in _meta["exclude_patterns"]]
+            print(f"{DIM}[Agent] Restored scope authority: "
+                  f"-x {' '.join(args.exclude_domain)}{NC}", flush=True)
+
     if not args.target:
         parser.print_help()
         sys.exit(1)
@@ -4575,8 +4665,17 @@ Token budget:
         if scope_checker is None:
             print(f"{YELLOW}[Agent] No --scope / --domain given — every tool that "
                   f"sends traffic will be blocked (fail-closed).{NC}")
+            # Wildcards are meaningless for IP / host:port targets.
+            try:
+                from tools.target_normalize import detect_target_type  # noqa: PLC0415
+                _ttype = detect_target_type(args.target)
+            except Exception:  # noqa: BLE001 - hint only, never fatal
+                _ttype = "domain"
+            _scope_hint = f"-d {args.target}"
+            if _ttype == "domain":
+                _scope_hint += f" -d '*.{args.target}'"
             print(f"{YELLOW}[Agent] Pass scope explicitly, e.g.: "
-                  f"--scope <handle>  or  -d {args.target} -d '*.{args.target}'{NC}")
+                  f"--scope <handle>  or  {_scope_hint}{NC}")
 
         _apply_proxy_flag(args.proxy)
     except _ScopeRefusal as exc:
@@ -4677,6 +4776,9 @@ Token budget:
             max_cost_usd=max_cost_usd,
             endpoint_budget=args.endpoint_budget,
             sandbox_runner=sandbox_runner,
+            scope_manifest=args.scope,
+            domain_patterns=_split_patterns(args.domain),
+            exclude_patterns=_split_patterns(args.exclude_domain),
         )
     except BudgetExceededError as exc:
         # v2.3.0 Component 3: the budget circuit breaker can fire from the

@@ -49,6 +49,7 @@ import json
 import math
 import os
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -352,6 +353,38 @@ def _text_of(content: Any) -> str:
     return str(content)
 
 
+# Chat read-timeout resolution mirrors brain.py's precedence chain.
+HTTP_TIMEOUT_DEFAULT_S = 120
+HTTP_TIMEOUT_REASONING_FLOOR_S = 300
+REASONING_MODEL_RE = re.compile(
+    r"nemotron.*reasoning|ultra|r1|o1|thinking|omni", re.IGNORECASE)
+
+
+def resolve_http_timeout(model: str | None = None,
+                         config_path: str | None = None) -> float:
+    """Resolve the chat POST read timeout like brain.py's chat contract.
+
+    Precedence: $RHODAWK_BRAIN_TIMEOUT env → config.json ``brain_timeout``
+    (then the legacy ``BRAIN_TIMEOUT`` spelling) → reasoning-model floor →
+    default. ReadTimeout still gets the bounded backoff retry inside
+    ``_request`` (max_retries), never an unbounded stall.
+    """
+    raw = os.environ.get("RHODAWK_BRAIN_TIMEOUT", "").strip()
+    if not raw:
+        cfg = load_saved_config(config_path)
+        raw = str(cfg.get("brain_timeout") or cfg.get("BRAIN_TIMEOUT") or "").strip()
+    if raw:
+        try:
+            explicit = float(raw)
+        except (TypeError, ValueError):
+            explicit = None
+        if explicit is not None and explicit > 0:
+            return explicit
+    if model and REASONING_MODEL_RE.search(str(model).lower()):
+        return float(max(HTTP_TIMEOUT_DEFAULT_S, HTTP_TIMEOUT_REASONING_FLOOR_S))
+    return float(HTTP_TIMEOUT_DEFAULT_S)
+
+
 class ToolCallingClient:
     """One provider-agnostic tool-calling client for the ReAct loop.
 
@@ -367,7 +400,7 @@ class ToolCallingClient:
         model: str | None = None,
         base_url: str | None = None,
         config_path: str | None = None,
-        timeout: float = 120.0,
+        timeout: float | None = None,
         max_retries: int = 4,
         session: Any = None,
     ):
@@ -377,7 +410,10 @@ class ToolCallingClient:
         self.base_url      = cfg["base_url"]
         self.api_key       = cfg["api_key"]
         self.key_env       = cfg["key_env"]
-        self.timeout       = timeout
+        self.timeout       = (
+            float(timeout) if timeout is not None
+            else resolve_http_timeout(self.model, config_path)
+        )
         self.max_retries   = max(1, int(max_retries))
         self.session       = session if session is not None else (
             requests.Session() if _REQUESTS_OK else None
