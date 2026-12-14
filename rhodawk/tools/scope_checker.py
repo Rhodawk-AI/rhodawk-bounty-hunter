@@ -783,7 +783,8 @@ def _prefers_primary(a: Path, b: Path) -> bool:
 
 
 def resolve_scope_manifest(target: str, explicit_manifest: str | None = None,
-                           data_home=None) -> "tuple[Path | None, str]":
+                           data_home=None,
+                           flag_hint: str = "--scope-manifest") -> "tuple[Path | None, str]":
     """Deterministically resolve the compiled scope manifest for a target.
 
     Precedence (fail closed — a listed authority is never silently skipped):
@@ -801,6 +802,9 @@ def resolve_scope_manifest(target: str, explicit_manifest: str | None = None,
           preferring the primary recon copy over the mirror) is returned
           cleanly; more than one distinct manifest raises an actionable
           ambiguity error naming the matching paths.
+
+    flag_hint names the CLI flag the CALLER accepts, so each entrypoint
+    (rhodawk vs rhodawk-agent) points at the flag it actually has.
 
     Returns (path_or_None, note). (None, "no matching manifest found")
     means no authority applied — callers keep their fail-closed default.
@@ -911,7 +915,7 @@ def resolve_scope_manifest(target: str, explicit_manifest: str | None = None,
     raise ScopeManifestResolutionError(
         f"{len(unique)} distinct compiled scope manifests cover '{target}': "
         + ", ".join(str(p) for p in unique)
-        + " — pass --scope-manifest <path> to disambiguate (fail-closed)")
+        + f" — pass {flag_hint} <path> to disambiguate (fail-closed)")
 
 
 def _split_patterns(values: list[str]) -> list[str]:

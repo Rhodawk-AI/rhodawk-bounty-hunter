@@ -1308,28 +1308,16 @@ def _apex_wildcard_hint(target: str, allow_patterns) -> str:
 
 
 def _metadata_target_preflight(args, target: str) -> None:
-    """v2.1.4 Bug #2: hard-block link-local/cloud metadata targets BEFORE any
-    spawn (exit 3, 0 packets, 0 tools) — even when a scope flag or manifest
-    names them. The ONLY override is an explicit unsafe opt-in
-    (RHODAWK_SCOPE_UNSAFE=1 or --no-scope-check), which warns loudly on
-    stderr instead of failing silently."""
+    """Hard-block link-local/cloud metadata targets BEFORE any spawn
+    (exit 3, 0 packets, 0 tools), unconditionally — even when a scope
+    flag or manifest names them (same contract as rhodawk-agent)."""
     reason = _metadata_target_block_reason(target)
     if not reason:
-        return
-    if (get_env("RHODAWK_SCOPE_UNSAFE", default="").strip() == "1"
-            or getattr(args, "no_scope_check", False)):
-        warn(f"SCOPE: link-local/cloud metadata target '{target}' is "
-             f"FORBIDDEN ({reason}) — proceeding ONLY because an explicit "
-             "RHODAWK_SCOPE_UNSAFE=1 / --no-scope-check opt-out is set "
-             "(authorized lab testing; this may hit your own cloud "
-             "metadata endpoint)")
         return
     err(f"SCOPE BLOCK: link-local/cloud metadata target forbidden: "
         f"{target} ({reason}). Cloud metadata endpoints (169.254.169.254, "
         "fd00:ec2::254, metadata.google.internal, fe80::/10) are never a "
         "scan target — 0 packets sent, 0 tools executed.")
-    info("Authorized-lab override (explicit): RHODAWK_SCOPE_UNSAFE=1 or "
-         "--no-scope-check")
     sys.exit(3)
 
 
@@ -1468,7 +1456,8 @@ def cmd_recon(args):
         # recon_engine.sh, whose QUICK_MODE skips amass and shrinks fuzz coverage.
         # Everything scope-relevant stays on: pre-flight gate, SCOPE_ENFORCED
         # redirect suppression, and AI surface analysis.
-        quick_argv = ["--quick"] if getattr(args, "quick", False) else []
+        quick_argv = ["--quick"] if (getattr(args, "quick", False)
+                                     or getattr(args, "fast", False)) else []
 
         script = TOOLS / "recon_engine.sh"
         if script.exists():
@@ -1659,7 +1648,8 @@ def cmd_hunt(args):
         # argv flag to recon_engine.sh and vuln_scanner.sh — both natively define
         # quick mode (skip amass, shrink fuzz/dalfox budgets) WITHOUT touching the
         # scope gates, the redirect policy, or the exit contract.
-        quick_argv = ["--quick"] if getattr(args, "quick", False) else []
+        quick_argv = ["--quick"] if (getattr(args, "quick", False)
+                                     or getattr(args, "fast", False)) else []
 
         # Run recon
         script = TOOLS / "recon_engine.sh"
@@ -2231,9 +2221,11 @@ def cmd_telemetry(args):
         sys.exit(2)
     target = getattr(args, "target", None) or None
     as_json = bool(getattr(args, "json", False))
+    include_all = bool(getattr(args, "include_all", False))
     try:
         from telemetry import summarize, DEFAULT_MAX_DAILY_COST_USD  # noqa: PLC0415
-        data = summarize(home=DATA_HOME, target=target, days=days)
+        data = summarize(home=DATA_HOME, target=target, days=days,
+                         include_all=include_all)
     except Exception as exc:  # noqa: BLE001 - telemetry must not crash the CLI
         err(f"telemetry unavailable: {exc}")
         sys.exit(1)
@@ -3360,14 +3352,18 @@ def _proxy_url_from_args(args) -> str:
 def _apply_proxy_env(child_env: dict, proxy_url: str) -> None:
     """Stamp proxy transport vars onto a safe_scanner_env() child dict —
     recon_engine.sh / vuln_scanner.sh children inherit them unchanged (the
-    scripts never unset or overwrite them)."""
+    scripts never unset or overwrite them). Loopback is always exempt."""
     if not proxy_url:
         return
     for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
                 "http_proxy", "https_proxy", "all_proxy"):
         child_env[var] = proxy_url
-    child_env.setdefault("NO_PROXY", "localhost,127.0.0.1")
-    child_env.setdefault("no_proxy", "localhost,127.0.0.1")
+    _LOOPBACK_EXEMPT = "localhost,127.0.0.1,::1"
+    for var in ("NO_PROXY", "no_proxy"):
+        inherited = [h.strip() for h in (child_env.get(var) or "").split(",")
+                     if h.strip()]
+        merged = list(dict.fromkeys(inherited + _LOOPBACK_EXEMPT.split(",")))
+        child_env[var] = ",".join(merged)
 
 
 def _effective_engine(args) -> str:
@@ -4058,6 +4054,9 @@ def build_arg_parser():
                              help="Rolling window in days (default 1 = 24h)")
     p_telemetry.add_argument("--json", action="store_true",
                              help="Machine-readable JSON output")
+    p_telemetry.add_argument("--all", action="store_true", dest="include_all",
+                             help="Include zero-turn (stale) target directories "
+                                  "that the default report hides")
 
     # ── Scope-enforcement proxy group (v2.1.0) ─────────────────────────────────────
     p_proxy = sub.add_parser(
@@ -4300,6 +4299,8 @@ def main():
                  or getattr(args, "provider", None)
                  or getattr(args, "model", None))):
         quiet_cmds |= {"setup"}
+    # Argument errors must exit before the ASCII banner paints.
+    _reconftw_requires_sandbox(args)
     if (not getattr(args, "no_banner", False)
             and args.command not in quiet_cmds
             and "--json" not in sys.argv):

@@ -332,6 +332,26 @@ if [ "$INSTALL_RTW_DEPS" = "true" ]; then
     exit 0
 fi
 
+# AgentScope lab fast path (like --browser / --rtw-deps): provision only.
+if [ "$INSTALL_AGENTSCOPE_LAB" = "true" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+    echo ""
+    echo "============================================="
+    echo "  AgentScope lab target (--agentscope-lab)"
+    echo "============================================="
+    if [ ! -f "$SCRIPT_DIR/lab/agentscope/start.sh" ]; then
+        log_err "--agentscope-lab requested, but lab/agentscope/start.sh is missing (a git clone checkout is required — the PyPI wheel/npm package does not ship the lab)."
+        exit 1
+    elif bash "$SCRIPT_DIR/lab/agentscope/start.sh" --install-only; then
+        log_ok "agentscope-lab: pinned agentscope SDK provisioned in lab/agentscope/.venv"
+        log_ok "agentscope-lab: launch with ./lab/agentscope/start.sh → http://127.0.0.1:3028 (loopback-only)"
+        exit 0
+    else
+        log_err "agentscope-lab: provisioning FAILED (see errors above — a first run without network is expected to fail; re-run once online)."
+        exit 1
+    fi
+fi
+
 # ── Homebrew: only macOS auto-installs it (Layer 1B Issue #6) ────────────────
 # The old code piped the Homebrew install script into bash on ANY OS — on
 # Ubuntu 24.04 as root that downloaded/built Linuxbrew under /home/linuxbrew
@@ -1083,15 +1103,13 @@ for tool in "${ALL_TOOLS[@]}"; do
     fi
  done
 
-echo ""
-echo "============================================="
-echo "  AgentScope lab target (--agentscope-lab)"
-echo "============================================="
-# Provision ONLY (isolated venv + pinned SDK) — launching the service stays an
-# explicit operator action: ./lab/agentscope/start.sh (binds 127.0.0.1:3028,
-# loopback-only; port 8080 refused — rhodawk proxy start owns it).
 AGENTSCOPE_LAB_OK=0
 if [ "$INSTALL_AGENTSCOPE_LAB" = true ]; then
+    echo ""
+    echo "============================================="
+    echo "  AgentScope lab target (--agentscope-lab)"
+    echo "============================================="
+    # Provision only; launching stays an explicit operator action.
     SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
     if [ ! -f "$SCRIPT_DIR/lab/agentscope/start.sh" ]; then
         log_err "--agentscope-lab requested, but lab/agentscope/start.sh is missing (a git clone checkout is required — the PyPI wheel/npm package does not ship the lab)."

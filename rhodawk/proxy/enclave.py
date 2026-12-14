@@ -244,7 +244,8 @@ def _prefers_primary_manifest(a: Path, b: Path) -> bool:
     return len(a.parts) <= len(b.parts)
 
 
-def resolve_manifest_arg(value: str, home: Path | None = None) -> Path:
+def resolve_manifest_arg(value: str, home: Path | None = None,
+                         flag_hint: str = "--scope-manifest") -> Path:
     """Resolve ``--scope <handle_or_manifest>`` to a verified manifest path.
 
     Order:
@@ -346,7 +347,8 @@ def resolve_manifest_arg(value: str, home: Path | None = None) -> Path:
             raise EnclaveError(
                 f"cannot import the scope resolver: {exc}") from exc
     try:
-        path, note = resolve_scope_manifest(value, data_home=home)
+        path, note = resolve_scope_manifest(value, data_home=home,
+                                            flag_hint=flag_hint)
     except ScopeManifestResolutionError as exc:
         raise EnclaveError(str(exc)) from exc
     if path is None:
@@ -773,10 +775,12 @@ class EnclaveOrchestrator:
            port: int | None = None, project: str | None = None,
            quiet: bool = False, profile: str | None = None,
            dns_port: int | None = None, socks_port: int | None = None,
+           flag_hint: str = "--scope-manifest",
            ) -> EnclaveSession:
         """Bring up scope-proxy (+ rhodawk-runner, + the reconFTW runner
         when ``profile="reconftw"``) and wait for a healthy 3-plane PEP."""
-        manifest = resolve_manifest_arg(str(manifest_path), self._home)
+        manifest = resolve_manifest_arg(str(manifest_path), self._home,
+                                        flag_hint=flag_hint)
         manifest_obj = _load_manifest_strict(manifest)   # fail-closed, again
         handle = manifest_obj.program_handle or "default"
 

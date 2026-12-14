@@ -112,7 +112,8 @@ Standalone (no subscription needed):
                                     rhodawk h target.com
 
 Examples:
-  ./install.sh --agent antigravity Install Antigravity / Gemini skills, rules & agents globally (~/.gemini/config)
+  ./install.sh --agent antigravity
+                                  Install Antigravity / Gemini skills, rules & agents globally (~/.gemini/config)
   ./install.sh --agent opencode    Install OpenCode skills + commands globally
   ./install.sh --agent pi          Install Pi skills + prompt templates globally
   ./install.sh --agent agents      Install shared Agent Skills to ~/.agents/skills

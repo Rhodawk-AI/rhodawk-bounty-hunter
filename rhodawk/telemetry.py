@@ -415,8 +415,12 @@ class TokenLedger:
 
 
 def summarize(home: Path | str | None = None, target: str | None = None,
-              days: int = 1) -> dict:
-    """Aggregate telemetry across targets (or one target) for the CLI."""
+              days: int = 1, include_all: bool = False) -> dict:
+    """Aggregate telemetry across targets (or one target) for the CLI.
+
+    Zero-turn ledgers (a directory created before the first row landed, or
+    whose rows aged out of the window) are stale noise — excluded unless
+    include_all is set."""
     root = (Path(home) if home else data_home()) / "telemetry"
     if not root.is_dir():
         return {"targets": [], "total_cost_usd": 0.0, "days": int(days)}
@@ -426,7 +430,10 @@ def summarize(home: Path | str | None = None, target: str | None = None,
         ledger = TokenLedger(slug, home=home)
         if not ledger.path.exists():
             continue
-        targets.append(ledger.summary(days=days))
+        summary = ledger.summary(days=days)
+        if not include_all and not summary.get("turns"):
+            continue
+        targets.append(summary)
     return {
         "targets": targets,
         "total_cost_usd": round(sum(t["estimated_cost_usd"] for t in targets), 6),
@@ -437,7 +444,7 @@ def summarize(home: Path | str | None = None, target: str | None = None,
 def format_spend_line(target: str | None = None, days: int = 1,
                       home: Path | str | None = None) -> str | None:
     """One-line 24h spend summary for `rhodawk status` (None when no data)."""
-    data = summarize(home=home, target=target, days=days)
+    data = summarize(home=home, target=target, days=days, include_all=True)
     if not data["targets"]:
         return None
     total = data["total_cost_usd"]

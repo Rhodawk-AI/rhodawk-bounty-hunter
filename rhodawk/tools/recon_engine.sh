@@ -389,6 +389,12 @@ TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 THREADS="${RHODAWK_THREADS:-50}"
 RATE_LIMIT="${RHODAWK_RATE_LIMIT:-150}"  # requests per second
 
+# Per-stage wall-clock caps in seconds (env-overridable).
+HTTPX_STAGE_TIMEOUT="${RHODAWK_HTTPX_TIMEOUT:-$([ "$QUICK_MODE" = "--quick" ] && echo 60 || echo 180)}"
+NMAP_STAGE_TIMEOUT="${RHODAWK_NMAP_TIMEOUT:-$([ "$QUICK_MODE" = "--quick" ] && echo 60 || echo 180)}"
+KATANA_STAGE_TIMEOUT="${RHODAWK_KATANA_TIMEOUT:-$([ "$QUICK_MODE" = "--quick" ] && echo 90 || echo 300)}"
+JS_CRAWL_STAGE_TIMEOUT="${RHODAWK_JS_CRAWL_TIMEOUT:-$([ "$QUICK_MODE" = "--quick" ] && echo 60 || echo 180)}"
+
 # shellcheck source=tools/banner.sh
 . "$(dirname "$0")/banner.sh"
 print_banner "Recon Engine · Bug Bounty" "$TARGET" \
@@ -491,27 +497,14 @@ _rhodawk_audit_scope_block() {
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$TARGET" "$1" >> "$_hm/audit.jsonl" 2>/dev/null || true
 }
 
-# ── v2.1.4 Bug #2: link-local / cloud metadata targets are FORBIDDEN ────────
-# _detect_target_type classified 169.254.x as "local" and the self-scoping
-# path happily scanned the AWS/GCP metadata endpoint. Hard-block BEFORE the
-# scope gate (0 packets, 0 tools): 169.254.0.0/16, IPv6 link-local fe80::/10,
-# fd00:ec2::254 and metadata.google.internal are never a scan target — even
-# when a scope flag or manifest names them. The ONLY override is an explicit
-# authorized-lab opt-in (--no-scope-check or RHODAWK_SCOPE_UNSAFE=1), which
-# warns loudly instead of failing silently.
-if [ "$SCOPE_OPT_OUT" != "1" ] && [ "${RHODAWK_SCOPE_UNSAFE:-}" != "1" ] \
-   && command -v python3 >/dev/null 2>&1 \
+# Link-local / cloud metadata targets are unconditionally forbidden.
+if command -v python3 >/dev/null 2>&1 \
    && "$RHODAWK_PY" "$BASE_DIR/tools/scope_checker.py" \
         --forbidden-target-check "$TARGET" >/dev/null 2>&1; then
     log_err "SCOPE BLOCK: link-local/cloud metadata target forbidden: $TARGET (169.254.0.0/16, fe80::/10, fd00:ec2::254, metadata.google.internal are never scan targets)"
-    log_err "0 packets sent, 0 tools executed. Explicit authorized-lab override: RHODAWK_SCOPE_UNSAFE=1 or --no-scope-check."
+    log_err "0 packets sent, 0 tools executed."
     _rhodawk_audit_scope_block "link-local/cloud metadata target forbidden: $TARGET"
     exit 3
-elif [ "$SCOPE_OPT_OUT" = "1" ] || [ "${RHODAWK_SCOPE_UNSAFE:-}" = "1" ]; then
-    if "$RHODAWK_PY" "$BASE_DIR/tools/scope_checker.py" \
-            --forbidden-target-check "$TARGET" >/dev/null 2>&1; then
-        log_warn "SCOPE: link-local/cloud metadata target '$TARGET' is FORBIDDEN — proceeding ONLY because --no-scope-check / RHODAWK_SCOPE_UNSAFE=1 is set (authorized lab testing; this may hit your own cloud metadata endpoint)"
-    fi
 fi
 
 # ── v2.0.7 P0: program-handle → target manifest auto-match ───────────────
@@ -1211,7 +1204,7 @@ if [ -x "$HTTPX_BIN" ] && [ -s "$RECON_DIR/subdomains/all.txt" ]; then
     # fused a zeroed recon_truth.json over the previous good one.
     HTTPX_RAN_OK=0
     _httpx_rc=0
-    "$HTTPX_BIN" -l "$RECON_DIR/subdomains/all.txt" \
+    timeout "$HTTPX_STAGE_TIMEOUT" "$HTTPX_BIN" -l "$RECON_DIR/subdomains/all.txt" \
         -silent \
         -status-code \
         -title \
@@ -1224,7 +1217,7 @@ if [ -x "$HTTPX_BIN" ] && [ -s "$RECON_DIR/subdomains/all.txt" ]; then
         -o "$RECON_DIR/live/httpx_full.txt" 2>/dev/null || _httpx_rc=$?
     [ "$_httpx_rc" -eq 0 ] && HTTPX_RAN_OK=1
     if [ "$_httpx_rc" -ne 0 ]; then
-        log_warn "httpx exited non-zero (rc=$_httpx_rc) — scanner failure recorded (live/.scanner_failure)"
+        log_warn "httpx exited non-zero (rc=$_httpx_rc; 124 = ${HTTPX_STAGE_TIMEOUT}s stage cap) — scanner failure recorded (live/.scanner_failure)"
         printf 'scanner=httpx rc=%s date=%s\n' "$_httpx_rc" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             > "$RECON_DIR/live/.scanner_failure" 2>/dev/null || true
     fi
@@ -1320,7 +1313,7 @@ if [ -x "$HTTPX_BIN" ] && [ -s "$RECON_DIR/subdomains/all.txt" ]; then
         if [ -s "$RECON_DIR/live/redirects_inscope.txt" ]; then
             log_step "Probing in-scope redirect destinations only..."
             sort -u -o "$RECON_DIR/live/redirects_inscope.txt" "$RECON_DIR/live/redirects_inscope.txt"
-            "$HTTPX_BIN" -l "$RECON_DIR/live/redirects_inscope.txt" \
+            timeout "$HTTPX_STAGE_TIMEOUT" "$HTTPX_BIN" -l "$RECON_DIR/live/redirects_inscope.txt" \
                 -silent -status-code -threads "$THREADS" -rate-limit "$RATE_LIMIT" \
                 ${RHODAWK_AUTH_ARGS[@]+"${RHODAWK_AUTH_ARGS[@]}"} \
                 -o "$RECON_DIR/live/httpx_redirect_probe.txt" 2>/dev/null || true
@@ -1431,7 +1424,7 @@ if command -v nmap &>/dev/null; then
         else
             log_step "Running nmap (top 1000 ports) on FIRST_PARTY_ORIGIN target(s) only: $(wc -l < "$ORIGIN_TARGETS" | tr -d ' ')"
         fi
-        nmap -sV -T4 --open ${NMAP_SCAN_ARGS[@]+"${NMAP_SCAN_ARGS[@]}"} \
+        timeout "$NMAP_STAGE_TIMEOUT" nmap -sV -T4 --open ${NMAP_SCAN_ARGS[@]+"${NMAP_SCAN_ARGS[@]}"} \
             -iL "$ORIGIN_TARGETS" \
             -oN "$RECON_DIR/ports/nmap_results.txt" \
             -oG "$RECON_DIR/ports/nmap_greppable.txt" 2>/dev/null || true
@@ -1445,7 +1438,7 @@ if command -v nmap &>/dev/null; then
         else
             log_step "Running nmap (top 1000 ports) on $TARGET..."
         fi
-        nmap -sV -T4 --open ${NMAP_SCAN_ARGS[@]+"${NMAP_SCAN_ARGS[@]}"} \
+        timeout "$NMAP_STAGE_TIMEOUT" nmap -sV -T4 --open ${NMAP_SCAN_ARGS[@]+"${NMAP_SCAN_ARGS[@]}"} \
             "$TARGET" \
             -oN "$RECON_DIR/ports/nmap_results.txt" \
             -oG "$RECON_DIR/ports/nmap_greppable.txt" 2>/dev/null || true
@@ -1533,7 +1526,7 @@ if [ -n "$CHROMIUM_PATH" ] && [ -x "$CHROMIUM_PATH" ]; then
 fi
 
 if command -v katana &>/dev/null && [ -s "$RECON_DIR/live/urls.txt" ]; then
-    log_step "Running katana (active crawl, 5min cap, top 50 hosts)..."
+    log_step "Running katana (active crawl, ${KATANA_STAGE_TIMEOUT}s cap, top 50 hosts)..."
     if [ ${#KATANA_BROWSER_ARGS[@]} -eq 0 ]; then
         log_info "Tip: bash install_tools.sh --browser enables headless SPA crawling"
     fi
@@ -1544,7 +1537,7 @@ if command -v katana &>/dev/null && [ -s "$RECON_DIR/live/urls.txt" ]; then
     # on disk, surface the exit status, and WARN when a target list was
     # crawled but nothing was discovered.
     _katana_rc=0
-    timeout 300 katana \
+    timeout "$KATANA_STAGE_TIMEOUT" katana \
         -list "$RECON_DIR/urls/katana_targets.txt" \
         -d 3 -jc -kf all -silent \
         -c 50 -p 20 \
@@ -1554,7 +1547,7 @@ if command -v katana &>/dev/null && [ -s "$RECON_DIR/live/urls.txt" ]; then
         -o "$RECON_DIR/urls/katana.txt" 2>"$RECON_DIR/urls/katana.stderr.log" || _katana_rc=$?
     KATANA_URLS=$(wc -l < "$RECON_DIR/urls/katana.txt" 2>/dev/null || echo 0)
     if [ "$_katana_rc" -ne 0 ]; then
-        log_warn "katana exited non-zero (rc=$_katana_rc; 124 = 5min cap) — see urls/katana.stderr.log"
+        log_warn "katana exited non-zero (rc=$_katana_rc; 124 = ${KATANA_STAGE_TIMEOUT}s cap) — see urls/katana.stderr.log"
     fi
     if [ "$KATANA_URLS" -eq 0 ]; then
         _katana_targets=$(wc -l < "$RECON_DIR/urls/katana_targets.txt" 2>/dev/null || echo 0)
@@ -1836,11 +1829,11 @@ if [ "$JS_CRAWL" = "1" ]; then
             _js_py="$(_select_js_crawl_python || true)"
             if [ -z "$_js_py" ]; then
                 log_warn "Headless JS crawl skipped: playwright not installed (fix: bash install_tools.sh --browser)"
-            elif "$_js_py" "$BASE_DIR/tools/js_crawl.py" \
+            elif timeout "$((JS_CRAWL_STAGE_TIMEOUT + 30))" "$_js_py" "$BASE_DIR/tools/js_crawl.py" \
                     ${_js_crawl_args[@]+"${_js_crawl_args[@]}"} \
                     --recon-dir "$RECON_DIR" \
                     ${_js_crawl_scope_args[@]+"${_js_crawl_scope_args[@]}"} \
-                    --max-pages 10 --timeout 180; then
+                    --max-pages 10 --timeout "$JS_CRAWL_STAGE_TIMEOUT"; then
                 if [ -s "$RECON_DIR/js_crawl/endpoints.txt" ]; then
                     # Same B3 contract as every other URL source: the crawled
                     # corpus is scope-filtered BEFORE it touches urls/all.txt.
@@ -2050,7 +2043,7 @@ if command -v nuclei &>/dev/null && [ -s "$RECON_DIR/live/urls.txt" ]; then
     mkdir -p "$NUCLEI_OUT"
     NUC_LIMIT=$([ "$QUICK_MODE" = "--quick" ] && echo 50 || echo 200)
     NUC_SEV=$([ "$QUICK_MODE" = "--quick" ] && echo "high,critical" || echo "medium,high,critical")
-    NUC_TIMEOUT=$([ "$QUICK_MODE" = "--quick" ] && echo 600 || echo 1800)
+    NUC_TIMEOUT="${RHODAWK_NUCLEI_TIMEOUT:-$([ "$QUICK_MODE" = "--quick" ] && echo 240 || echo 1800)}"
 
     head -"$NUC_LIMIT" "$RECON_DIR/live/urls.txt" > "$NUCLEI_OUT/targets.txt"
     log_step "nuclei on $(wc -l < "$NUCLEI_OUT/targets.txt" | tr -d ' ') hosts (severity=$NUC_SEV, timeout=${NUC_TIMEOUT}s)..."

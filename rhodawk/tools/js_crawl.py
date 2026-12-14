@@ -232,17 +232,20 @@ def crawl(seeds: list[str], checker: ScopeChecker, *,
 
                     # Interaction pass: fill visible text inputs with the
                     # inert placeholder (never password fields).
-                    try:
-                        for box in page.query_selector_all(
-                                "input[type=text], input[type=email], "
-                                "input[type=search], textarea")[:10]:
-                            if box.is_visible():
-                                try:
-                                    box.fill(PLACEHOLDER_TEXT, timeout=1000)
-                                except Exception:
-                                    pass
-                    except Exception:
-                        pass
+                    if _remaining() > 1.0:
+                        try:
+                            for box in page.query_selector_all(
+                                    "input[type=text], input[type=email], "
+                                    "input[type=search], textarea")[:10]:
+                                if _remaining() <= 1.0:
+                                    break
+                                if box.is_visible():
+                                    try:
+                                        box.fill(PLACEHOLDER_TEXT, timeout=1000)
+                                    except Exception:
+                                        pass
+                        except Exception:
+                            pass
 
                     # Click visible buttons/submit controls whose form has no
                     # password field, waiting briefly for the network after each.
@@ -251,6 +254,8 @@ def crawl(seeds: list[str], checker: ScopeChecker, *,
                         for btn in page.query_selector_all(
                                 "button, [role=button], input[type=submit]"):
                             if clicks >= MAX_CLICKS_PER_PAGE:
+                                break
+                            if _remaining() <= 1.0:
                                 break
                             if btn.is_visible() and _safe_to_submit(btn):
                                 try:
